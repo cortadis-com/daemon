@@ -9,4 +9,6 @@ A lightweight background service that runs the agent harnesses you already have 
 
 The `cortadis` CLI (in the main repo) is a thin client: `cortadis daemon install | status | logs | restart | uninstall | enable <harness> | report <harness>` talks to this daemon over a versioned local socket. The desktop app will bundle the same daemon later.
 
+Interface: a Machines page in the Cortadis app (the design system, reached through Cortadis, so the daemon serves no web UI itself) and an interactive terminal dashboard (`cortadis daemon`) that follows the same design tokens and layout.
+
 Plan and acceptance criteria: cortadis-com/cortadis#346.
