@@ -71,7 +71,9 @@ const TYPING_EVERY: Duration = Duration::from_secs(3);
 /// Handled request IDs kept per agent.
 const KEEP_HANDLED: usize = 2000;
 const MAX_STATUS: usize = 120;
-const MAX_SUMMARY: usize = 600;
+/// A room reply longer than this (characters) is cut at a line, well under
+/// the server's 64 KiB message body.
+const MAX_REPLY: usize = 16_000;
 const NOT_SIGNED_IN: &str = "not signed in";
 /// Heard messages wait this long after the last one before they are prompted.
 pub const DEBOUNCE: Duration = Duration::from_secs(2);
@@ -326,8 +328,9 @@ struct Link {
     /// Card message ID -> card; decision ID -> card message ID.
     cards: HashMap<String, Card>,
     card_of: HashMap<String, String>,
-    /// The agent's latest reply lines in the turn, for the done line.
-    replies: HashMap<String, VecDeque<String>>,
+    /// The agent's reply lines since its last tool call in the turn, as the
+    /// harness wrote them (blank lines, indentation and fences included).
+    replies: HashMap<String, Vec<String>>,
     typed: HashMap<String, Instant>,
     machine_name: String,
     /// (local agent, room) -> what it heard there.
@@ -1607,14 +1610,12 @@ impl Link {
                 partial: false,
                 ..
             } => match stream {
-                OutputStream::Agent if !line.trim().is_empty() => {
-                    let r = self.replies.entry(name).or_default();
-                    r.push_back(line);
-                    while r.len() > 8 {
-                        r.pop_front();
-                    }
+                OutputStream::Agent => self.replies.entry(name).or_default().push(line),
+                OutputStream::Tool => {
+                    // Text before a tool call is narration; the reply is what follows.
+                    self.replies.remove(&name);
+                    self.progress(ws, &name, &line).await
                 }
-                OutputStream::Tool => self.progress(ws, &name, &line).await,
                 OutputStream::Daemon if line.starts_with(PASS_LINE) => {
                     self.passed.insert(name);
                 }
@@ -1626,13 +1627,14 @@ impl Link {
                 item,
                 ..
             } => {
-                let reply: Vec<String> = self.replies.remove(&name).unwrap_or_default().into();
+                let reply = reply_text(&self.replies.remove(&name).unwrap_or_default());
                 let passed = self.passed.remove(&name)
                     || reply
+                        .lines()
                         .last()
                         .is_some_and(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(PASS));
                 if let Some(it) = item.and_then(|i| self.items.remove(&i)) {
-                    self.done(it, &stop_reason, &reply.join("\n"), passed).await;
+                    self.done(it, &stop_reason, &reply, passed).await;
                 }
                 self.release(&name);
             }
@@ -1759,7 +1761,7 @@ impl Link {
             "Session: lives on {owner}'s machine ({}).",
             self.machine_name
         );
-        let summary = truncate(reply.trim(), MAX_SUMMARY);
+        let summary = cut_reply(reply, MAX_REPLY);
         let finished = stop_reason == "end_turn";
         if let Some(req) = &it.request {
             if finished {
@@ -1819,6 +1821,61 @@ impl Link {
             .await?;
         Ok(str_of(&v, "id").to_string())
     }
+}
+
+/// The reply as the agent wrote it: its lines joined with newlines, byte for
+/// byte, without the blank lines around it. Leading spaces stay (an indented
+/// first line may be code).
+pub fn reply_text(lines: &[String]) -> String {
+    let blank = |l: &&String| l.trim().is_empty();
+    let start = lines.iter().position(|l| !blank(&l)).unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !blank(&l))
+        .map_or(start, |i| i + 1);
+    lines[start..end.max(start)].join("\n")
+}
+
+/// `reply`, cut at a line boundary to at most about `max` characters, with an
+/// open code fence closed so the cut does not swallow the room's markup.
+pub fn cut_reply(reply: &str, max: usize) -> String {
+    if reply.chars().count() <= max {
+        return reply.to_string();
+    }
+    let mut out = String::new();
+    let mut fence: Option<String> = None;
+    for line in reply.split('\n') {
+        if out.chars().count() + line.chars().count() + 1 > max.saturating_sub(8) {
+            break;
+        }
+        let t = line.trim_start();
+        let ticks = match t.chars().next() {
+            Some(c @ ('`' | '~')) => t.len() - t.trim_start_matches(c).len(),
+            _ => 0,
+        };
+        if ticks >= 3 {
+            let mark = &t[..ticks];
+            match &fence {
+                Some(open) if mark.starts_with(open.as_str()) && t[ticks..].trim().is_empty() => {
+                    fence = None
+                }
+                None => fence = Some(mark.to_string()),
+                _ => {}
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out.is_empty() {
+        // One huge line: cut it.
+        return truncate(reply, max);
+    }
+    if let Some(open) = fence {
+        out.push_str(&open);
+        out.push('\n');
+    }
+    out.push_str("...");
+    out
 }
 
 /// A running session, the only kind heard messages reach.
@@ -1920,5 +1977,24 @@ mod tests {
         };
         assert_eq!(pick(&d, true).as_deref(), Some("once"));
         assert_eq!(pick(&d, false).as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn replies_keep_their_lines_and_cuts_close_fences() {
+        let lines = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            reply_text(&lines(&["", "  ", "```", "  a *b*", "", "```", ""])),
+            "```\n  a *b*\n\n```"
+        );
+        assert_eq!(reply_text(&lines(&["", " "])), "");
+        let short = "```\nx\n```";
+        assert_eq!(cut_reply(short, 100), short);
+        let long = format!("intro\n````md\n{}", "  line *x*\n".repeat(50));
+        let cut = cut_reply(&long, 120);
+        assert!(cut.chars().count() <= 120, "{cut}");
+        assert!(cut.starts_with("intro\n````md\n  line *x*\n"), "{cut}");
+        assert!(cut.ends_with("\n````\n..."), "{cut}");
+        let closed = format!("```\nx\n```\n{}", "word ".repeat(40));
+        assert_eq!(cut_reply(&closed, 50), "```\nx\n```\n...");
     }
 }

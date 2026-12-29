@@ -1444,3 +1444,79 @@ fn plain_messages_never_start_a_stopped_agent() {
     );
     assert_eq!(log.matches("not addressed to you").count(), 0, "{log}");
 }
+
+/// Mention the agent with `chunks`, so the fake agent streams `parts` (a
+/// `None` is a tool call), and return the text the reply posted to the room.
+fn streamed_reply(shared: &Shared, agent: &str, parts: &[Option<&str>]) -> String {
+    let n = posts(shared).len();
+    let words = format!("chunks {}", serde_json::to_string(parts).unwrap());
+    say(shared, agent, None, "@ada", &words, &[agent], "owner");
+    wait_for(30, || posts(shared).get(n).cloned())
+}
+
+#[test]
+fn a_reply_posts_byte_for_byte_markdown_and_all() {
+    let (shared, _d, agent) = listening(|_| {});
+
+    // The reply that lost its fence: a code block with indented lines and
+    // asterisks, cut mid-line and right before and after each fence.
+    let reply = "I'd commit the at-risk work first, then sort into something like:\n\n```\n~/projects/\n  cortadis/  camus/  kompy/  vennbee/\n  school/       cs-*, lab*, honors_project\n  experiments/  strudel, eye-tracker, test-giff\n  vendor/       iggy, age-viewer\n  archive/\n```\n\nMoving folders can break git worktrees and hardcoded paths, so I'd check those first. Want me to draft an exact move plan?";
+    let parts = [
+        "I'd commit the at-risk work fi",
+        "rst, then sort into something like:\n\n",
+        "``",
+        "`\n~/projects/\n ",
+        " cortadis/  camus/  kompy/  vennbee/\n  school/       cs-",
+        "*, lab*, honors_project\n  experiments/  strudel, eye-tracker, test-giff\n",
+        "  vendor/       iggy, age-viewer\n  archive/\n",
+        "```",
+        "\n",
+        "\nMoving folders can break git worktrees and hardcoded paths, so I'd check those first.",
+        " Want me to draft an exact move plan?",
+    ];
+    assert_eq!(parts.concat(), reply);
+    let parts: Vec<Option<&str>> = parts.into_iter().map(Some).collect();
+    assert_eq!(streamed_reply(&shared, &agent, &parts), reply);
+
+    // A reply that ends right after its closing fence.
+    let reply = "Here it is:\n\n```rust\n    let x = *y;\n\n    **z** = 1;\n```";
+    let parts = [
+        "Here it is:\n",
+        "\n```",
+        "rust\n    let x",
+        " = *y;\n\n",
+        "    **z** = 1;\n``",
+        "`",
+    ];
+    assert_eq!(parts.concat(), reply);
+    let parts: Vec<Option<&str>> = parts.into_iter().map(Some).collect();
+    assert_eq!(streamed_reply(&shared, &agent, &parts), reply);
+
+    // Nested backticks inline and a longer fence around a fenced example.
+    let reply =
+        "Use ``a `b` c`` or `` ` `` inline.\n\n````md\n```\n  *not emphasis*\n```\n````\nDone.";
+    let parts = [
+        "Use ``a `b",
+        "` c`` or `` ` `",
+        "` inline.\n\n``",
+        "``md\n```\n  *not",
+        " emphasis*\n```\n````\nDone.",
+    ];
+    assert_eq!(parts.concat(), reply);
+    let parts: Vec<Option<&str>> = parts.into_iter().map(Some).collect();
+    assert_eq!(streamed_reply(&shared, &agent, &parts), reply);
+
+    // Narration before a tool call is not the reply; the blank lines around
+    // the reply are dropped, its indentation kept.
+    let posted = streamed_reply(
+        &shared,
+        &agent,
+        &[
+            Some("Let me look.\n"),
+            None,
+            Some("\n    indented first\n"),
+            Some("second\n\n"),
+        ],
+    );
+    assert_eq!(posted, "    indented first\nsecond");
+}

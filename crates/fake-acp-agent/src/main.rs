@@ -22,6 +22,9 @@
 //! - `pass`: calls the Cortadis `pass` tool through the first MCP server and
 //!   says `mcp: <reply>`.
 //! - `reply <words>`: says the rest of the first line, as is.
+//! - `chunks <json array>`: says each string of the array (the rest of the
+//!   first line) as its own message chunk, byte for byte; a `null` is a tool
+//!   call in between.
 //! - `crash` / `exit`: exits with 3 / 0.
 //! - anything else: a thought, `echo: <text>` in two chunks, and a usage update.
 //!
@@ -199,6 +202,25 @@ impl Agent {
             "reply" => {
                 let line = text.lines().next().unwrap_or("");
                 line.strip_prefix("reply").unwrap_or("").trim().to_string()
+            }
+            "chunks" => {
+                let line = text.lines().next().unwrap_or("");
+                let parts: Vec<Option<String>> =
+                    serde_json::from_str(line.strip_prefix("chunks").unwrap_or("").trim())
+                        .unwrap_or_default();
+                for p in &parts {
+                    match p {
+                        Some(t) => self.say(session, t),
+                        None => {
+                            self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read README.md", "kind": "read", "status": "in_progress"}));
+                            self.update(session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}));
+                        }
+                    }
+                }
+                let said: String = parts.into_iter().flatten().collect();
+                history.push((text.to_string(), said));
+                self.save(session, &history);
+                return "end_turn";
             }
             "slow" => {
                 self.say(session, "working");
