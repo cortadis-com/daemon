@@ -47,6 +47,8 @@ struct Fake {
     queued: Vec<Value>,
     /// (method, path, body).
     http: Vec<(String, String, Value)>,
+    /// (path, the TCP connection it came on), per HTTP request.
+    http_conns: Vec<(String, u64)>,
     /// Frames from the daemon.
     frames: Vec<Value>,
     connections: u32,
@@ -115,61 +117,68 @@ fn request_frame(agent: &str, req: &Value) -> Value {
 }
 
 async fn serve_http(shared: Shared, listener: TcpListener) {
+    // Kept-alive connections, like the real API, numbered so tests can tell
+    // which requests shared one.
+    let mut next_conn = 0u64;
     loop {
         let Ok((mut sock, _)) = listener.accept().await else {
             return;
         };
+        next_conn += 1;
+        let conn = next_conn;
         let shared = shared.clone();
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
-            let head_end = loop {
-                let n = sock.read(&mut chunk).await.unwrap_or(0);
-                if n == 0 {
+            loop {
+                let head_end = loop {
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let header = |name: &str| {
+                    head.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    })
+                };
+                let len: usize = header("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let mut first = head.lines().next().unwrap_or("").split(' ');
+                let method = first.next().unwrap_or("").to_string();
+                let path = first.next().unwrap_or("").to_string();
+                let auth = header("authorization").unwrap_or_default();
+                let close = header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
+                let body: Value =
+                    serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+                buf.drain(..head_end + len);
+                shared.lock().unwrap().http_conns.push((path.clone(), conn));
+                let (status, reply) = route(&shared, &method, &path, &auth, body);
+                let text = reply.to_string();
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: {}\r\n\r\n{text}",
+                    text.len(),
+                    if close { "close" } else { "keep-alive" }
+                );
+                if sock.write_all(resp.as_bytes()).await.is_err() || close {
+                    let _ = sock.shutdown().await;
                     return;
                 }
-                buf.extend_from_slice(&chunk[..n]);
-                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break i + 4;
-                }
-            };
-            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
-            let len: usize = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse().ok())?
-                })
-                .unwrap_or(0);
-            while buf.len() < head_end + len {
-                let n = sock.read(&mut chunk).await.unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
             }
-            let mut first = head.lines().next().unwrap_or("").split(' ');
-            let method = first.next().unwrap_or("").to_string();
-            let path = first.next().unwrap_or("").to_string();
-            let auth = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("authorization")
-                        .then(|| v.trim().to_string())
-                })
-                .unwrap_or_default();
-            let body: Value =
-                serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
-            let (status, reply) = route(&shared, &method, &path, &auth, body);
-            let text = reply.to_string();
-            let resp = format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                text.len()
-            );
-            let _ = sock.write_all(resp.as_bytes()).await;
-            let _ = sock.shutdown().await;
         });
     }
 }
@@ -1519,4 +1528,228 @@ fn a_reply_posts_byte_for_byte_markdown_and_all() {
         ],
     );
     assert_eq!(posted, "    indented first\nsecond");
+}
+
+/// Wait until the agent log has `n` MCP replies.
+fn mcp_replies(d: &TestDaemon, n: usize) -> String {
+    wait_for(60, || {
+        let log = agent_log(d);
+        (log.matches("mcp: ").count() >= n).then_some(log)
+    })
+}
+
+fn prompt(d: &TestDaemon, text: &str) {
+    d.client()
+        .call::<AgentPrompt>(&PromptParams {
+            name: "rev".into(),
+            text: text.into(),
+            queue: true,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+/// cortadis-com/cortadis#390: the proxy keeps one upstream client for the
+/// daemon's lifetime, so tool calls (each from a new stdio shim) share one
+/// kept-alive connection to the API, and each call's upstream time is in
+/// the debug log.
+#[test]
+fn tool_calls_share_one_kept_alive_upstream_connection() {
+    let (shared, d, _) = linked(|_| {});
+    for n in 1..=3 {
+        prompt(&d, "mcp tools/list");
+        mcp_replies(&d, n);
+    }
+    assert_eq!(calls(&shared, "POST", "/mcp").len(), 3);
+    let conns: std::collections::BTreeSet<u64> = shared
+        .lock()
+        .unwrap()
+        .http_conns
+        .iter()
+        .filter(|(p, _)| p == "/mcp")
+        .map(|(_, c)| *c)
+        .collect();
+    assert_eq!(conns.len(), 1, "{conns:?}");
+    let daemon_log = std::fs::read_to_string(d.home.0.join("logs/daemon.log")).unwrap();
+    assert_eq!(
+        daemon_log
+            .matches("mcp proxy: rev: tools/list -> 200 in ")
+            .count(),
+        3,
+        "{daemon_log}"
+    );
+}
+
+fn raw_post(sock: &std::path::Path, secret: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(sock)?;
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    write!(
+        s,
+        "POST /mcp HTTP/1.1\r\nauthorization: Bearer {secret}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+/// cortadis-com/daemon#31: with network none the session reaches Cortadis
+/// tools through its own unix socket and nothing else; the socket takes
+/// only its session's secret and goes when the session ends.
+#[test]
+fn a_network_none_session_calls_tools_over_its_own_socket() {
+    use cortadis_daemon_protocol::agent::{Isolation, Network};
+    use cortadis_daemon_protocol::methods::AgentStop;
+    use std::os::unix::fs::PermissionsExt;
+    let (shared, d, _) = linked(|s| {
+        s.isolation = Isolation::Process;
+        s.network = Network::None;
+    });
+    prompt(&d, "mcp tools/list");
+    let log = mcp_replies(&d, 1);
+    assert!(log.contains("mcp: stdio "), "{log}");
+    assert!(
+        log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
+        "{log}"
+    );
+    assert!(
+        log.contains("Cortadis tools over the session's unix socket"),
+        "{log}"
+    );
+    assert_eq!(calls(&shared, "POST", "/mcp").len(), 1);
+
+    // Any other network still fails, even to a port on this machine.
+    let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = open.local_addr().unwrap().port();
+    prompt(&d, &format!("connect 127.0.0.1:{port}"));
+    let log = wait_for(30, || {
+        let l = agent_log(&d);
+        l.contains("connect: ").then_some(l)
+    });
+    assert!(log.contains("connect: failed"), "{log}");
+
+    // The socket: private, and only for this session's secret.
+    let session = info(&d, "rev").session.unwrap().id;
+    let dir = d.home.0.join(format!("mcp/rev/{session}"));
+    let sock = dir.join("sock");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&sock), 0o600);
+    let refused = raw_post(&sock, "another-sessions-secret").unwrap();
+    assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    assert_eq!(calls(&shared, "POST", "/mcp").len(), 1);
+
+    // Gone with the session.
+    d.client()
+        .call::<AgentStop>(&NameParams { name: "rev".into() })
+        .unwrap();
+    wait_for(30, || (!dir.exists()).then_some(()));
+    assert!(raw_post(&sock, "x").is_err());
+}
+
+/// cortadis-com/daemon#31: a tier 2 session (Docker on Linux) calls Cortadis
+/// tools through the stdio shim in its container, over the bind-mounted
+/// session socket, with network none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tier_2_session_calls_tools_over_its_socket() {
+    use cortadis_daemon_protocol::agent::{Isolation, Mount, Network, VmBackend};
+    use cortadis_daemon_protocol::methods::AgentStop;
+    if !docker_ok() {
+        return;
+    }
+    let (shared, d, _) = linked(|s| {
+        s.isolation = Isolation::Vm;
+        s.vm_backend = VmBackend::Docker;
+        s.network = Network::None;
+        // The fake harness is a host binary, mounted in.
+        s.mounts.push(Mount {
+            path: fake_agent().to_string(),
+            read_only: true,
+        });
+    });
+    prompt(&d, "mcp tools/list");
+    let log = wait_for(300, || {
+        let l = agent_log(&d);
+        l.contains("mcp: ").then_some(l)
+    });
+    assert!(
+        log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
+        "{log}"
+    );
+    assert_eq!(calls(&shared, "POST", "/mcp").len(), 1);
+    let sb = info(&d, "rev").session.unwrap().sandbox.unwrap();
+    assert_eq!(sb.isolation, Isolation::Vm);
+    d.client()
+        .call::<AgentStop>(&NameParams { name: "rev".into() })
+        .unwrap();
+}
+
+/// cortadis-com/daemon#31, Docker on macOS (a local check on OrbStack):
+/// unix sockets do not cross into the VM, so an HTTP harness in the
+/// container reaches the MCP endpoint at host.docker.internal (network
+/// full) or through the proxy sidecar (allowlist). The fake harness must be
+/// a Linux build: set CORTADIS_TEST_LINUX_FAKE_AGENT to one (for example
+/// `cargo build -p fake-acp-agent` in a rust container).
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tier_2_session_on_a_mac_calls_tools_over_http() {
+    use cortadis_daemon_protocol::agent::{Isolation, Mount, Network, VmBackend};
+    use cortadis_daemon_protocol::methods::AgentStop;
+    let Ok(linux_agent) = std::env::var("CORTADIS_TEST_LINUX_FAKE_AGENT") else {
+        eprintln!("CORTADIS_TEST_LINUX_FAKE_AGENT is not set: skipping");
+        return;
+    };
+    if !docker_ok() {
+        return;
+    }
+    for (name, network) in [("macfull", Network::Full), ("macallow", Network::Allowlist)] {
+        let (shared, http_port, ws_port) = start_fake();
+        let (home, creds) = fake_home(http_port, ws_port, true);
+        let config = std::fs::read_to_string(home.0.join("daemon.toml"))
+            .unwrap()
+            .replace(fake_agent(), &linux_agent);
+        home.write("daemon.toml", &config);
+        // The fake Cortadis is on this Mac's loopback; the allowlist proxy
+        // is not in the way of the daemon's own calls.
+        let d = start_linked(home, &creds);
+        let mut spec = AgentSpec::new(name, "fake", d.project(name));
+        spec.isolation = Isolation::Vm;
+        spec.vm_backend = VmBackend::Docker;
+        spec.network = network;
+        spec.env.insert("FAKE_ACP_MCP_HTTP".into(), "1".into());
+        spec.mounts.push(Mount {
+            path: linux_agent.clone(),
+            read_only: true,
+        });
+        d.client()
+            .call::<AgentCreate>(&CreateParams {
+                spec,
+                move_here: false,
+            })
+            .unwrap();
+        d.client()
+            .call::<AgentPrompt>(&PromptParams {
+                name: name.into(),
+                text: "mcp tools/list".into(),
+                queue: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let log = wait_for(300, || {
+            std::fs::read_to_string(d.home.0.join(format!("logs/agents/{name}.log")))
+                .ok()
+                .filter(|l| l.contains("mcp: "))
+        });
+        assert!(log.contains("mcp: http 200 "), "{log}");
+        assert!(
+            log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
+            "{log}"
+        );
+        assert_eq!(calls(&shared, "POST", "/mcp").len(), 1);
+        d.client()
+            .call::<AgentStop>(&NameParams { name: name.into() })
+            .unwrap();
+    }
 }

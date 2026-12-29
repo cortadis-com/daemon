@@ -49,6 +49,26 @@ pub const INIT_SH: &str = include_str!("../../runner/init.sh");
 pub const BRIDGE_PORT: u16 = 3128;
 /// Where the sidecar sees the daemon's proxy socket (Linux).
 const SOCK_IN_CONTAINER: &str = "/run/cortadis/proxy.sock";
+/// Port the proxy sidecar forwards to the daemon's MCP endpoint (macOS,
+/// network allowlist).
+pub const BRIDGE_MCP_PORT: u16 = 3129;
+/// Where the agent container sees its session sockets (Linux).
+pub const MCP_DIR_IN_CONTAINER: &str = "/run/cortadis/mcp";
+/// Where the agent container sees the daemon binary, for the stdio shim
+/// (Linux).
+pub const MCP_EXE_IN_CONTAINER: &str = "/run/cortadis/bin/cortadisd";
+
+/// What the container needs for Cortadis tools (the local MCP proxy).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mcp {
+    /// The agent's session socket folder, mounted at [`MCP_DIR_IN_CONTAINER`].
+    pub dir: Option<PathBuf>,
+    /// The daemon binary, mounted read-only at [`MCP_EXE_IN_CONTAINER`].
+    pub exe: Option<PathBuf>,
+    /// The MCP endpoint's port on the host, which the proxy sidecar
+    /// forwards from [`BRIDGE_MCP_PORT`] (macOS, network allowlist).
+    pub bridge_port: Option<u16>,
+}
 
 /// `cortadis-runner:<hash of the image files>`: a change to the files
 /// builds a new image, the old one stays until pruned.
@@ -349,6 +369,7 @@ pub struct Ctx<'a> {
     pub upstream: Option<Upstream>,
     /// The allowlist (`network = allowlist`).
     pub allow: Vec<String>,
+    pub mcp: Mcp,
 }
 
 impl Ctx<'_> {
@@ -616,6 +637,23 @@ fn docker_plan(sel: &Selected, c: &Ctx) -> Result<Plan, String> {
         }
         run.extend([s("--mount"), m]);
     }
+    if let Some(dir) = &c.mcp.dir {
+        mountable(dir)?;
+        run.extend([
+            s("--mount"),
+            format!("type=bind,src={},dst={MCP_DIR_IN_CONTAINER}", dir.display()),
+        ]);
+    }
+    if let Some(exe) = &c.mcp.exe {
+        mountable(exe)?;
+        run.extend([
+            s("--mount"),
+            format!(
+                "type=bind,src={},dst={MCP_EXE_IN_CONTAINER},readonly",
+                exe.display()
+            ),
+        ]);
+    }
     let (pw, gr) = passwd(c);
     for (name, body) in [("passwd", pw), ("group", gr)] {
         let host = c.state_dir.join(name);
@@ -692,8 +730,22 @@ fn docker_plan(sel: &Selected, c: &Ctx) -> Result<Plan, String> {
                 format!("CORTADIS_BRIDGE_LISTEN=0.0.0.0:{BRIDGE_PORT}"),
                 s("--env"),
                 format!("CORTADIS_BRIDGE_UPSTREAM={upstream}"),
-                tag.clone(),
             ]);
+            // The MCP endpoint, for HTTP harnesses (macOS: the sidecar
+            // reaches the host's loopback through host.docker.internal).
+            let mcp_bridge = match (c.mcp.bridge_port, up) {
+                (Some(port), Upstream::Tcp(_)) => {
+                    sc.extend([
+                        s("--env"),
+                        format!("CORTADIS_BRIDGE_MCP_LISTEN=0.0.0.0:{BRIDGE_MCP_PORT}"),
+                        s("--env"),
+                        format!("CORTADIS_BRIDGE_MCP_UPSTREAM=tcp:host.docker.internal:{port}"),
+                    ]);
+                    true
+                }
+                _ => false,
+            };
+            sc.push(tag.clone());
             steps.push(Step::Ensure {
                 what: format!("proxy sidecar {side}"),
                 check: running(&side),
@@ -723,6 +775,13 @@ fn docker_plan(sel: &Selected, c: &Ctx) -> Result<Plan, String> {
                 run.extend([s("--env"), format!("{k}={url}")]);
             }
             run.extend([s("--env"), s("NODE_USE_ENV_PROXY=1")]);
+            if mcp_bridge {
+                // The MCP endpoint is on the sidecar itself, not behind
+                // the allowlist proxy.
+                for k in ["NO_PROXY", "no_proxy"] {
+                    run.extend([s("--env"), format!("{k}={side}")]);
+                }
+            }
             let mut rm_nets = cmd(&["network", "rm"]);
             rm_nets.extend(nets);
             cleanup = vec![cmd(&["rm", "-f", &c.container, &side]), rm_nets];
@@ -1370,6 +1429,7 @@ mod tests {
             label: "1234".into(),
             upstream: up,
             allow: vec!["github.com".into(), "*.anthropic.com".into()],
+            mcp: Mcp::default(),
         }
     }
 
@@ -1474,6 +1534,24 @@ mod tests {
         let e = exec_argv(&docker(None), &c, &args(&["/bin/bash"]), true, &[]);
         assert!(joined(&e).starts_with("/usr/bin/docker exec -i -t -w"));
 
+        // Cortadis tools: the agent's socket folder and the daemon binary.
+        let mut c = ctx(&spec, &root, Os::Linux, None);
+        c.mcp = Mcp {
+            dir: Some(root.join("state/mcp/a")),
+            exe: Some("/usr/local/bin/cortadisd".into()),
+            bridge_port: None,
+        };
+        let run = joined(ensure_run(&plan(&docker(None), &c).unwrap(), "container"));
+        for want in [
+            &format!(
+                "--mount type=bind,src={}/state/mcp/a,dst=/run/cortadis/mcp ",
+                root.display()
+            ),
+            "--mount type=bind,src=/usr/local/bin/cortadisd,dst=/run/cortadis/bin/cortadisd,readonly",
+        ] {
+            assert!(run.contains(want), "missing {want:?} in {run}");
+        }
+
         // Full network: Docker's default bridge, no network flag.
         spec.network = Network::Full;
         let c = ctx(&spec, &root, Os::Linux, None);
@@ -1542,6 +1620,20 @@ mod tests {
         );
         assert!(!side.contains("--network cortadis-a-1234-1-net"), "{side}");
         assert!(side.contains("CORTADIS_BRIDGE_UPSTREAM=tcp:host.docker.internal:40123"));
+        assert!(!side.contains("CORTADIS_BRIDGE_MCP"), "{side}");
+        // With Cortadis tools: the sidecar also forwards the MCP endpoint,
+        // which the container reaches directly, not through the proxy.
+        let mut c = ctx(&spec, &root, Os::Macos, Some(Upstream::Tcp(40123)));
+        c.mcp.bridge_port = Some(40999);
+        let p = plan(&docker(None), &c).unwrap();
+        let side = joined(ensure_run(&p, "proxy sidecar"));
+        assert!(
+            side.contains("CORTADIS_BRIDGE_MCP_LISTEN=0.0.0.0:3129"),
+            "{side}"
+        );
+        assert!(side.contains("CORTADIS_BRIDGE_MCP_UPSTREAM=tcp:host.docker.internal:40999"));
+        let run = joined(ensure_run(&p, "container"));
+        assert!(run.contains("NO_PROXY=cortadis-a-1234-1-proxy"), "{run}");
         let conn = joined(ensure_run(&p, "proxy sidecar cortadis-a-1234-1-proxy on"));
         assert!(conn.ends_with("network connect cortadis-a-1234-1-net cortadis-a-1234-1-proxy"));
         assert!(

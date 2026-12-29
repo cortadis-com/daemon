@@ -122,6 +122,14 @@ pub fn profile(p: &Policy) -> String {
             q(d)
         );
     }
+    // The session's MCP socket, exactly that path, after the denies.
+    for u in &p.unix_sockets {
+        let _ = writeln!(
+            s,
+            "(allow network-outbound (remote unix-socket (path-literal {})))",
+            q(u)
+        );
+    }
     s
 }
 
@@ -175,6 +183,21 @@ mod tests {
         assert!(s.contains("(deny network*)") && s.contains(allow), "{s}");
         let s = profile_for(Network::None);
         assert!(s.contains("(deny network*)") && !s.contains(allow), "{s}");
+    }
+
+    #[test]
+    fn the_session_socket_is_reachable_in_the_hidden_folder() {
+        let p = Policy {
+            workdir: "/w".into(),
+            deny: vec!["/h/.cfg/cortadis".into()],
+            unix_sockets: vec!["/h/.cfg/cortadis/mcp/a/7/sock".into()],
+            network: Network::None,
+            ..Policy::default()
+        };
+        let s = profile(&p);
+        let deny = "(deny network-outbound (remote unix-socket (subpath \"/h/.cfg/cortadis\")))";
+        let allow = "(allow network-outbound (remote unix-socket (path-literal \"/h/.cfg/cortadis/mcp/a/7/sock\")))";
+        assert!(s.find(deny).unwrap() < s.find(allow).unwrap(), "{s}");
     }
 
     #[test]

@@ -216,9 +216,14 @@ A room should feel like a chat, so an agent hears everything said in its rooms, 
 
 With the link on, the daemon serves one local MCP endpoint (cortadis-com/daemon#7) on `127.0.0.1` at `/mcp`. Each harness session gets its own random secret in ACP `session/new` (`mcpServers`, server name `cortadis`), so no harness config file is edited. The daemon forwards a call to Cortadis's `/mcp` as exactly that session's agent, with the agent's token from the keychain: the harness never holds the token. The secret stops working when the session ends.
 
-- Harnesses that take HTTP MCP servers get the URL with an `Authorization: Bearer <secret>` header. Others get `cortadisd mcp-stdio`, a stdio shim that forwards each line with the secret (`CORTADIS_MCP_URL`, `CORTADIS_MCP_SECRET`).
+- Harnesses that take HTTP MCP servers get the URL with an `Authorization: Bearer <secret>` header. Others get `cortadisd mcp-stdio`, a stdio shim that forwards each line with the secret (`CORTADIS_MCP_URL`, `CORTADIS_MCP_SECRET`) over one kept-alive connection.
 - Refused: requests from off localhost, requests with an `Origin` header (a browser page), and requests without a live session secret.
-- With `network = allowlist` the endpoint's port is one of the sandbox's listed loopback ports, and it is in `NO_PROXY` so it does not go through the allowlist proxy. With `network = none` sessions get no Cortadis tools, and at isolation `vm` the endpoint is not forwarded yet.
+- Upstream, every call shares one HTTP client for the daemon's lifetime, so tool calls reuse kept-alive connections to the Cortadis API instead of a new TCP and TLS handshake each (idle connections are kept 240 s). With `log_level = "debug"` the daemon log has each call's upstream time (`mcp proxy: <agent>: tools/call -> 200 in 180 ms upstream`).
+- With `network = allowlist` the endpoint's port is one of the sandbox's listed loopback ports, and it is in `NO_PROXY` so it does not go through the allowlist proxy.
+- Without loopback (cortadis-com/daemon#31) a session gets its own unix socket, `<daemon dir>/mcp/<agent>/<session>/sock` (mode 0600 in a 0700 folder), speaking the same HTTP and taking only that session's secret; it closes and is removed when the session ends. The harness gets `cortadisd mcp-stdio --socket <path>` (with `CORTADIS_MCP_SECRET`), which runs inside the sandbox. The daemon's own socket stays hidden.
+  - `process` with `network = none`: Seatbelt allows outbound to exactly that socket path; Landlock (ABI 9+) allows connecting to it; bubblewrap binds it in. Every other network access still fails.
+  - `vm` with Docker on Linux: the agent's socket folder is mounted at `/run/cortadis/mcp` and the daemon binary read-only at `/run/cortadis/bin/cortadisd`, so it works in every network mode.
+  - `vm` with Docker on macOS (OrbStack, Docker Desktop): unix sockets do not cross into the VM, so HTTP harnesses get the endpoint at `http://host.docker.internal:<port>/mcp` (`network = full`) or through the proxy sidecar (`allowlist`). With `network = none`, and with gVisor, Kata, Apple `container` and Docker Sandboxes, there are no Cortadis tools yet; `session.sandbox.notes` says so.
 
 ## Login service
 

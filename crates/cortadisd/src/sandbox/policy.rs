@@ -152,6 +152,10 @@ pub struct Policy {
     /// reachable directly as well as through the proxy.
     #[serde(default)]
     pub loopback_ports: Vec<u16>,
+    /// Unix sockets the process may connect to although they sit in a
+    /// hidden folder: the session's MCP socket (network none).
+    #[serde(default)]
+    pub unix_sockets: Vec<PathBuf>,
 }
 
 /// Canonical path if it exists, else the path as given.

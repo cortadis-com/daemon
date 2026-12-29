@@ -21,6 +21,8 @@
 //!   with that JSON-RPC method and says `mcp: <reply>`.
 //! - `pass`: calls the Cortadis `pass` tool through the first MCP server and
 //!   says `mcp: <reply>`.
+//! - `connect <host:port>`: opens a TCP connection and says
+//!   `connect: ok` or `connect: failed (<why>)`.
 //! - `reply <words>`: says the rest of the first line, as is.
 //! - `chunks <json array>`: says each string of the array (the rest of the
 //!   first line) as its own message chunk, byte for byte; a `null` is a tool
@@ -199,6 +201,20 @@ impl Agent {
                     json!({"name": "pass", "arguments": {"room": "eng"}})
                 )
             ),
+            "connect" => {
+                let addr = text.split_whitespace().nth(1).unwrap_or("");
+                let r = std::net::ToSocketAddrs::to_socket_addrs(addr)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut a| a.next().ok_or_else(|| "no address".to_string()))
+                    .and_then(|a| {
+                        std::net::TcpStream::connect_timeout(&a, Duration::from_secs(5))
+                            .map_err(|e| e.to_string())
+                    });
+                match r {
+                    Ok(_) => "connect: ok".into(),
+                    Err(e) => format!("connect: failed ({e})"),
+                }
+            }
             "reply" => {
                 let line = text.lines().next().unwrap_or("");
                 line.strip_prefix("reply").unwrap_or("").trim().to_string()
@@ -528,7 +544,7 @@ fn call_mcp(method: &str, params: Value) -> String {
             return format!("cannot connect to {addr}");
         };
         let mut req = format!(
-            "POST /{path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
+            "POST /{path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
             body.len()
         );
         for h in server["headers"].as_array().into_iter().flatten() {

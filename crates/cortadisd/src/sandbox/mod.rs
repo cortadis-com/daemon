@@ -26,6 +26,7 @@ use cortadis_daemon_protocol::rpc::{RpcError, codes};
 use tokio::process::Command;
 
 use crate::daemon::Daemon;
+use crate::mcp::Reach;
 
 /// How a process joins the sandbox, beyond the spec.
 #[derive(Clone, Debug, Default)]
@@ -35,6 +36,10 @@ pub struct Opts {
     /// Variables the caller sets on the command after [`command`] returns;
     /// a tier 2 container gets them by name.
     pub env_keys: Vec<String>,
+    /// The harness session this process is for: it gets Cortadis tools
+    /// (the local MCP proxy), through the session's own socket when its
+    /// sandbox has no loopback.
+    pub session: Option<u64>,
 }
 
 /// Variables the daemon sets on every sandboxed process.
@@ -90,8 +95,9 @@ impl Backend {
                 host_proxy: None,
                 limits: true,
                 env: Vec::new(),
+                mcp: Reach::Loopback,
             }),
-            Backend::Process => process(d, spec, workdir, argv),
+            Backend::Process => process(d, spec, workdir, argv, opts),
             Backend::Vm => vm_prepare(d, spec, workdir, argv, opts),
         }
     }
@@ -109,6 +115,8 @@ struct Prepared {
     limits: bool,
     /// Extra variables for the host process.
     env: Vec<(String, String)>,
+    /// How the process reaches the MCP proxy.
+    mcp: Reach,
 }
 
 /// Keeps what the sandboxed process depends on (its allowlist proxy, its
@@ -121,6 +129,8 @@ pub struct Sandboxed {
     pub cmd: Command,
     pub guard: Guard,
     pub info: SandboxInfo,
+    /// How a harness session in it reaches the MCP proxy.
+    pub mcp: Reach,
 }
 
 /// Find `cmd` the way the sandboxed process would (the spec's PATH, else
@@ -174,7 +184,14 @@ pub fn command(
         host_proxy,
         limits: host_limits,
         env,
+        mcp,
     } = Backend::of(spec).prepare(d, spec, workdir, argv, opts)?;
+    if opts.session.is_some()
+        && d.mcp.port().is_some()
+        && let Some(n) = mcp.note()
+    {
+        info.notes.push(n);
+    }
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(workdir)
@@ -222,6 +239,7 @@ pub fn command(
         cmd,
         guard: Guard { _hold: hold },
         info,
+        mcp,
     })
 }
 
@@ -270,6 +288,7 @@ fn vm_prepare(
         )
     })?;
     let (uid, gid) = ids();
+    let (mcp, vm_mcp) = vm_reach(d, spec, &sel, os, &leased.container);
     let ctx = vm::Ctx {
         spec,
         workdir: policy::canon(std::path::Path::new(workdir)),
@@ -285,6 +304,7 @@ fn vm_prepare(
         label: vm::label(&d.paths.root),
         upstream: leased.upstream.clone(),
         allow: allow.clone(),
+        mcp: vm_mcp,
     };
     let plan = vm::plan(&sel, &ctx).map_err(|m| {
         crate::agents::spec_err(cortadis_daemon_protocol::agent::SpecError::new("dir", m))
@@ -339,7 +359,94 @@ fn vm_prepare(
         host_proxy: None,
         limits: false,
         env: creds,
+        mcp,
     })
+}
+
+/// How a session in the agent's container reaches the MCP proxy, and what
+/// the container needs for it. The container is shared by the agent's
+/// sessions and shells, so its mounts do not depend on the session:
+/// - Docker on Linux: the agent's socket folder and the daemon binary (for
+///   the stdio shim), bind-mounted; works in every network mode.
+/// - Docker on macOS (OrbStack, Docker Desktop): unix sockets do not cross
+///   into the VM, but `host.docker.internal` reaches the host's loopback:
+///   HTTP harnesses get the endpoint there (network full) or through the
+///   proxy sidecar (allowlist). Network none has no way out.
+fn vm_reach(
+    d: &Daemon,
+    spec: &AgentSpec,
+    sel: &vm::Selected,
+    os: vm::Os,
+    container: &str,
+) -> (Reach, vm::Mcp) {
+    let none = vm::Mcp::default();
+    let Some(port) = d.mcp.port() else {
+        return (Reach::Loopback, none);
+    };
+    let unavailable = |m: &str| (Reach::Unavailable(m.into()), vm::Mcp::default());
+    match (&sel.kind, os) {
+        (vm::Kind::Docker { runtime: None }, vm::Os::Linux) => {
+            let dir = crate::mcp::agent_dir(&d.paths.root, &spec.name);
+            if let Err(e) = make_private_dir(&dir) {
+                return unavailable(&format!("{}: {e}", dir.display()));
+            }
+            let Ok(exe) = std::env::current_exe() else {
+                return unavailable("the daemon binary was not found");
+            };
+            let reach = Reach::Socket {
+                inside: vm::MCP_DIR_IN_CONTAINER.into(),
+                shim: vec![vm::MCP_EXE_IN_CONTAINER.into(), "mcp-stdio".into()],
+            };
+            let m = vm::Mcp {
+                dir: Some(dir),
+                exe: Some(exe),
+                bridge_port: None,
+            };
+            (reach, m)
+        }
+        (vm::Kind::Docker { .. }, vm::Os::Linux) => {
+            unavailable("gVisor and Kata containers cannot reach a unix socket on the host")
+        }
+        (vm::Kind::Docker { .. }, _) => match spec.network {
+            Network::Full => (
+                Reach::Http {
+                    url: format!("http://host.docker.internal:{port}/mcp"),
+                },
+                none,
+            ),
+            Network::Allowlist => (
+                Reach::Http {
+                    url: format!("http://{container}-proxy:{}/mcp", vm::BRIDGE_MCP_PORT),
+                },
+                vm::Mcp {
+                    bridge_port: Some(port),
+                    ..vm::Mcp::default()
+                },
+            ),
+            Network::None => unavailable(
+                "a container with network none on macOS has no way to the daemon (unix sockets do not cross into the VM)",
+            ),
+        },
+        (vm::Kind::Apple, _) => {
+            unavailable("Apple containers cannot reach the daemon on the host yet")
+        }
+        (vm::Kind::DockerSandbox, _) => {
+            unavailable("Docker Sandboxes cannot reach the daemon on the host yet")
+        }
+    }
+}
+
+/// A folder only this user can enter, made if missing.
+fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [dir, dir.parent().unwrap_or(dir)] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -358,6 +465,7 @@ fn process(
     spec: &AgentSpec,
     workdir: &str,
     argv: &[String],
+    opts: &Opts,
 ) -> Result<Prepared, RpcError> {
     let mut pol = policy::build(spec, workdir, &policy::Machine::current(&d.paths))
         .map_err(crate::agents::spec_err)?;
@@ -381,6 +489,30 @@ fn process(
     if spec.network == Network::Allowlist {
         pol.loopback_ports.extend(d.mcp.port());
     }
+    // Network none: the session's own unix socket, and nothing else.
+    let mcp = match (spec.network, opts.session) {
+        (Network::None, Some(session)) => {
+            let root = &d.paths.root;
+            if crate::mcp::socket_fits(root, &spec.name, session) {
+                let sock = crate::mcp::session_dir(root, &spec.name, session)
+                    .join(crate::mcp::SOCKET_NAME);
+                pol.unix_sockets
+                    .push(policy::canon(root).join(sock.strip_prefix(root).unwrap_or(&sock)));
+                Reach::Socket {
+                    inside: crate::mcp::agent_dir(root, &spec.name),
+                    shim: vec![
+                        std::env::current_exe()
+                            .map(|e| e.display().to_string())
+                            .unwrap_or_else(|_| "cortadisd".into()),
+                        "mcp-stdio".into(),
+                    ],
+                }
+            } else {
+                Reach::Unavailable("the session socket's path would be too long".into())
+            }
+        }
+        _ => Reach::Loopback,
+    };
     let (argv, backend, notes) = wrap(&pol, argv)?;
     Ok(Prepared {
         argv,
@@ -398,6 +530,7 @@ fn process(
         hold: proxy.map(|p| Box::new(p) as Box<dyn Send + Sync>),
         limits: true,
         env: Vec::new(),
+        mcp,
     })
 }
 

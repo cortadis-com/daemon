@@ -67,7 +67,7 @@ pub fn wrap(p: &Policy, argv: &[String]) -> Result<Wrapped, String> {
         }
         if abi < 9 {
             notes.push(format!(
-                "UNIX sockets are not filtered by path (Landlock ABI {abi}); the daemon refuses sandboxed clients itself"
+                "UNIX sockets are not filtered by path (Landlock ABI {abi}); the daemon refuses sandboxed clients itself, and a session socket takes only its own session's secret"
             ));
         }
         let exe = std::env::current_exe().map_err(|e| format!("finding the daemon binary: {e}"))?;
@@ -149,6 +149,10 @@ fn bwrap_argv(bwrap: &Path, p: &Policy, argv: &[String]) -> Vec<String> {
         } else if !p.workdir.starts_with(d) {
             v.extend(["--ro-bind".into(), "/dev/null".into(), s(d)]);
         }
+    }
+    // The session's MCP socket, bound back over the hidden folder.
+    for u in p.unix_sockets.iter().filter(|u| u.exists()) {
+        v.extend(["--bind".into(), s(u), s(u)]);
     }
     if p.network == Network::None {
         v.push("--unshare-net".into());
@@ -262,6 +266,12 @@ fn landlock_restrict(p: &Policy) -> Result<(), Box<dyn std::error::Error>> {
             };
             rc = rc.add_rule(PathBeneath::new(fd, access))?;
         }
+    }
+    // The session's MCP socket in the hidden daemon folder (ABI 9+ filters
+    // unix socket connects by path).
+    for u in &p.unix_sockets {
+        let Ok(fd) = PathFd::new(u) else { continue };
+        rc = rc.add_rule(PathBeneath::new(fd, AccessFs::ResolveUnix))?;
     }
     if net && let Some(port) = p.proxy_port {
         rc = rc.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
@@ -444,6 +454,18 @@ mod tests {
         let tmpfs = at(&["--tmpfs".into(), s(&hidden)]);
         let bind = at(&["--bind".into(), s(&work), s(&work)]);
         assert!(tmpfs < bind, "{v:?}");
+        // The session's MCP socket is bound back too.
+        let sock = hidden.join("mcp/a/7/sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::write(&sock, "").unwrap();
+        let p = Policy {
+            unix_sockets: vec![sock.clone()],
+            network: Network::None,
+            ..p
+        };
+        let v = bwrap_argv(Path::new("/usr/bin/bwrap"), &p, &["true".into()]);
+        let at = |a: &[String]| v.windows(a.len()).rposition(|w| w == a).unwrap();
+        assert!(at(&["--tmpfs".into(), s(&hidden)]) < at(&["--bind".into(), s(&sock), s(&sock)]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
