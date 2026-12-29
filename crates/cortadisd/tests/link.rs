@@ -1087,6 +1087,14 @@ fn turns_ended(d: &TestDaemon, n: usize) -> String {
     })
 }
 
+/// Wait until the log says `n` turns passed.
+fn passed_lines(d: &TestDaemon, n: usize) -> String {
+    wait_for(10, || {
+        let log = agent_log(d);
+        (log.matches("-- passed in #eng: nothing posted").count() >= n).then_some(log)
+    })
+}
+
 fn state(d: &TestDaemon) -> AgentState {
     d.client()
         .call::<AgentGet>(&NameParams { name: "rev".into() })
@@ -1181,7 +1189,9 @@ fn a_pass_posts_nothing() {
         &[],
         "owner",
     );
-    let log = turns_ended(&d, 1);
+    turns_ended(&d, 1);
+    // The link writes its line just after the turn ends.
+    let log = passed_lines(&d, 1);
     assert!(log.contains("-- pass: rev passed in eng"), "{log}");
     assert!(
         log.contains("mcp: http 200") || log.contains("mcp: stdio"),
@@ -1195,7 +1205,8 @@ fn a_pass_posts_nothing() {
 
     // Through the sentinel, for harnesses without tools.
     say(&shared, &agent, None, "@ada", "reply PASS", &[], "owner");
-    let log = turns_ended(&d, 2);
+    turns_ended(&d, 2);
+    let log = passed_lines(&d, 2);
     assert_eq!(
         log.matches("-- passed in #eng: nothing posted").count(),
         2,
