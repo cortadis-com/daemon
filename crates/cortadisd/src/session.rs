@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1 as acp;
-use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason, Permissions};
+use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason, Origin, Permissions};
 use cortadis_daemon_protocol::decision::{Decision, DecisionContext, DecisionKind, DecisionOption};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::harness::Usage;
@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::acp::{Incoming, Peer, Reply, method};
-use crate::agents::{self, Ctl, now_unix, session_log};
+use crate::agents::{self, Ctl, Prompt, WorkItem, now_unix, session_log};
 use crate::daemon::Daemon;
 use crate::decisions;
 use crate::harness;
@@ -49,6 +49,9 @@ pub struct Start {
     pub sandbox: crate::sandbox::Guard,
     /// The folder's git settings when a sandboxed session started.
     pub git_before: Option<Vec<String>>,
+    /// The session's Cortadis tools (the local MCP proxy); the secret stops
+    /// working when the session ends.
+    pub mcp: Option<crate::mcp::Registration>,
 }
 
 enum Phase {
@@ -162,7 +165,9 @@ pub(crate) async fn supervise(
     let mut caps = acp::AgentCapabilities::default();
     let mut setup_rx = Some(peer.request(method::INITIALIZE, &harness::initialize_request()));
     let mut prompt_rx: Option<oneshot::Receiver<Reply>> = None;
-    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut queue: VecDeque<Prompt> = VecDeque::new();
+    // The work item of the turn that is running, if its prompt came with one.
+    let mut current: Option<WorkItem> = None;
     let mut lines = Lines::default();
     let mut usage = Usage::default();
     let mut replayed = 0u32;
@@ -216,7 +221,7 @@ pub(crate) async fn supervise(
                     params,
                 } if m == method::REQUEST_PERMISSION => {
                     lines.flush(&d, &s);
-                    permission(&d, &s, &peer, id, params);
+                    permission(&d, &s, &peer, id, params, current.as_ref());
                 }
                 Incoming::Request { id, method: m, .. } => {
                     // No fs or terminal capabilities were offered.
@@ -257,7 +262,7 @@ pub(crate) async fn supervise(
                         setup_at = None;
                         idle_at = idle.map(|i| Instant::now() + i);
                         if let Phase::Ready { sid } = &phase {
-                            prompt_rx = next_prompt(&peer, sid, &mut queue);
+                            prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
                         }
                         publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
                     }
@@ -294,19 +299,25 @@ pub(crate) async fn supervise(
                     session: s.session,
                     stop_reason,
                     usage: Some(usage.clone()),
+                    item: current.take().map(|w| w.id),
                 });
                 idle_at = idle.map(|i| Instant::now() + i);
                 if reason.is_none() && let Phase::Ready { sid } = &phase {
-                    prompt_rx = next_prompt(&peer, sid, &mut queue);
+                    prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
                 }
                 publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
             }
             Some(c) = ctl.recv() => match c {
-                Ctl::Prompt(text) => {
-                    session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("> {text}"));
-                    queue.push_back(text);
+                Ctl::Prompt(p) => {
+                    let from = match (&p.item, p.origin) {
+                        (Some(w), _) => format!(" [{}]", w.requested_by.as_deref().unwrap_or(&w.id)),
+                        (None, Some(o)) if o != Origin::Owner => format!(" [{o}]"),
+                        _ => String::new(),
+                    };
+                    session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!(">{from} {}", p.text));
+                    queue.push_back(p);
                     if prompt_rx.is_none() && reason.is_none() && let Phase::Ready { sid } = &phase {
-                        prompt_rx = next_prompt(&peer, sid, &mut queue);
+                        prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
                     }
                     publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
                 }
@@ -507,6 +518,11 @@ fn open(
     caps: &acp::AgentCapabilities,
     sid: Option<String>,
 ) -> oneshot::Receiver<Reply> {
+    let mcp: Vec<acp::McpServer> = s
+        .mcp
+        .iter()
+        .map(|m| m.server(caps.mcp_capabilities.http))
+        .collect();
     match sid {
         Some(sid) if caps.session_capabilities.resume.is_some() => {
             *phase = Phase::Opening {
@@ -515,7 +531,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_RESUME,
-                &acp::ResumeSessionRequest::new(sid, s.workdir.clone()),
+                &acp::ResumeSessionRequest::new(sid, s.workdir.clone()).mcp_servers(mcp),
             )
         }
         Some(sid) if caps.load_session => {
@@ -525,7 +541,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_LOAD,
-                &acp::LoadSessionRequest::new(sid, s.workdir.clone()),
+                &acp::LoadSessionRequest::new(sid, s.workdir.clone()).mcp_servers(mcp),
             )
         }
         _ => {
@@ -535,7 +551,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_NEW,
-                &acp::NewSessionRequest::new(s.workdir.clone()),
+                &acp::NewSessionRequest::new(s.workdir.clone()).mcp_servers(mcp),
             )
         }
     }
@@ -617,12 +633,14 @@ fn ready(d: &Arc<Daemon>, s: &Start, phase: &mut Phase, sid: String, resumed: bo
 fn next_prompt(
     peer: &Peer,
     sid: &str,
-    queue: &mut VecDeque<String>,
+    queue: &mut VecDeque<Prompt>,
+    current: &mut Option<WorkItem>,
 ) -> Option<oneshot::Receiver<Reply>> {
-    let text = queue.pop_front()?;
+    let p = queue.pop_front()?;
+    *current = p.item;
     let req = acp::PromptRequest::new(
         sid.to_string(),
-        vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+        vec![acp::ContentBlock::Text(acp::TextContent::new(p.text))],
     );
     Some(peer.request(method::SESSION_PROMPT, &req))
 }
@@ -756,7 +774,14 @@ fn render(
 }
 
 /// Turn an ACP permission request into a decision; answer when it settles.
-fn permission(d: &Arc<Daemon>, s: &Start, peer: &Arc<Peer>, id: Value, params: Value) {
+fn permission(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Arc<Peer>,
+    id: Value,
+    params: Value,
+    item: Option<&WorkItem>,
+) {
     let req: acp::RequestPermissionRequest = match serde_json::from_value(params) {
         Ok(r) => r,
         Err(e) => {
@@ -801,10 +826,11 @@ fn permission(d: &Arc<Daemon>, s: &Start, peer: &Arc<Peer>, id: Value, params: V
         recommended: None,
         allow_text: false,
         context: DecisionContext {
-            room: None,
-            requested_by: None,
+            room: item.and_then(|w| w.room.clone()),
+            requested_by: item.and_then(|w| w.requested_by.clone()),
             detail,
             extra: json!({
+                "item": item.map(|w| w.id.clone()),
                 "harness": s.harness,
                 "tool_call_id": req.tool_call.tool_call_id.0.to_string(),
                 "tool_kind": req.tool_call.fields.kind.as_ref().map(word),

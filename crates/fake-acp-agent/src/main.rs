@@ -17,12 +17,15 @@
 //! - `tool`, `plan`: a tool call, or a plan.
 //! - `env`: says `FOO=$FOO`.
 //! - `history`: says how many earlier prompts the session has seen.
+//! - `mcp <method>`: calls the session's first MCP server (HTTP or stdio)
+//!   with that JSON-RPC method and says `mcp: <reply>`.
 //! - `crash` / `exit`: exits with 3 / 0.
 //! - anything else: a thought, `echo: <text>` in two chunks, and a usage update.
 //!
 //! Environment: `FAKE_ACP_VERSION` (agentInfo.version, default 1.0.0),
 //! `FAKE_ACP_PROTOCOL` (protocolVersion, default 1), `FAKE_ACP_NO_LOAD`
 //! (no session/load), `FAKE_ACP_RESUME` (advertise session/resume),
+//! `FAKE_ACP_MCP_HTTP` (advertise HTTP MCP servers),
 //! `FAKE_ACP_STATE` (folder for session histories, default the temp dir),
 //! `FAKE_ACP_MODES` (how modes are offered: `modes` (default, session modes
 //! and `session/set_mode`), `config` (a `mode` config option and
@@ -179,6 +182,10 @@ impl Agent {
                 format!("{var}={}", std::env::var(var).unwrap_or_default())
             }
             "history" => format!("history: {} prompts", history.len()),
+            "mcp" => {
+                let method = text.split_whitespace().nth(1).unwrap_or("tools/list");
+                format!("mcp: {}", call_mcp(method))
+            }
             "slow" => {
                 self.say(session, "working");
                 while !cancel.load(Ordering::Relaxed) {
@@ -323,6 +330,9 @@ fn main() {
             continue;
         };
         let id = id.unwrap_or(Value::Null);
+        if let Some(servers) = params.get("mcpServers").and_then(Value::as_array) {
+            *MCP.lock().unwrap() = servers.clone();
+        }
         match method {
             "initialize" => {
                 let req: acp::InitializeRequest =
@@ -336,6 +346,9 @@ fn main() {
                 });
                 if std::env::var_os("FAKE_ACP_RESUME").is_some() {
                     caps["sessionCapabilities"] = json!({"resume": {}});
+                }
+                if std::env::var_os("FAKE_ACP_MCP_HTTP").is_some() {
+                    caps["mcpCapabilities"] = json!({"http": true});
                 }
                 agent.reply(&id, json!({
                     "protocolVersion": protocol,
@@ -451,4 +464,77 @@ fn main() {
 
 fn env_or(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
+}
+
+/// The session's MCP servers, from the last session/new, load or resume.
+static MCP: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// Call the first MCP server with `method`; the reply body, or why not.
+fn call_mcp(method: &str) -> String {
+    let Some(server) = MCP.lock().unwrap().first().cloned() else {
+        return "no server".into();
+    };
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method}).to_string();
+    if let Some(url) = server.get("url").and_then(Value::as_str) {
+        let Some(addr) = url
+            .strip_prefix("http://")
+            .and_then(|r| r.split('/').next())
+        else {
+            return format!("bad url {url}");
+        };
+        let path = url.splitn(4, '/').nth(3).unwrap_or("");
+        let Ok(mut sock) = std::net::TcpStream::connect(addr) else {
+            return format!("cannot connect to {addr}");
+        };
+        let mut req = format!(
+            "POST /{path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n",
+            body.len()
+        );
+        for h in server["headers"].as_array().into_iter().flatten() {
+            req.push_str(&format!(
+                "{}: {}\r\n",
+                h["name"].as_str().unwrap_or(""),
+                h["value"].as_str().unwrap_or("")
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(&body);
+        let _ = sock.write_all(req.as_bytes());
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut sock, &mut out);
+        let status = out.split(' ').nth(1).unwrap_or("?").to_string();
+        let body = out.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+        format!("http {status} {body}")
+    } else {
+        let mut cmd = std::process::Command::new(server["command"].as_str().unwrap_or(""));
+        for a in server["args"].as_array().into_iter().flatten() {
+            cmd.arg(a.as_str().unwrap_or(""));
+        }
+        for e in server["env"].as_array().into_iter().flatten() {
+            cmd.env(
+                e["name"].as_str().unwrap_or(""),
+                e["value"].as_str().unwrap_or(""),
+            );
+        }
+        let child = cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut child) = child else {
+            return "cannot start the stdio server".into();
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = writeln!(stdin, "{body}");
+        drop(stdin);
+        let out = child.wait_with_output().map(|o| (o.stdout, o.stderr));
+        match out {
+            Ok((o, e)) => format!(
+                "stdio {}{}",
+                String::from_utf8_lossy(&o).trim(),
+                String::from_utf8_lossy(&e).trim()
+            ),
+            Err(e) => format!("stdio failed: {e}"),
+        }
+    }
 }
