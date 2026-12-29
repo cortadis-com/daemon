@@ -205,6 +205,17 @@ pub async fn dispatch(
             detach(d, conn, &p.name);
             ok(())
         }
+        methods::AgentRelease::NAME => {
+            let p: cortadis_daemon_protocol::attach::DetachParams = params(p)?;
+            if !conn.attached.contains_key(&p.name) {
+                return Err(RpcError::new(
+                    codes::NOT_FOUND,
+                    format!("not attached to {}", p.name),
+                ));
+            }
+            detach(d, conn, &p.name);
+            ok(())
+        }
         methods::AgentSend::NAME => {
             let p: cortadis_daemon_protocol::attach::SendParams = params(p)?;
             let Some((_, client)) = conn.attached.get(&p.name) else {

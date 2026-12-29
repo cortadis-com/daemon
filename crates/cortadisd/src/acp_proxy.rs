@@ -18,7 +18,12 @@
 //!   their model picker) listing the running agents; picking another
 //!   attaches the thread to it.
 //! - `session/prompt`: `agent.send` as the driver; answers when that turn
-//!   ends. A watcher's prompt is refused; `/take-over` makes it the driver.
+//!   ends. A watcher's prompt is refused; `/take-over` makes it the driver
+//!   and `/release` makes the driver a watcher again.
+//! - `available_commands_update`: ours (`/take-over`, `/release`) plus the
+//!   harness's own, which go to the harness as prompts. A harness command
+//!   named like one of ours is offered as `<harness>:<name>` and sent to the
+//!   harness as `/<name>`.
 //! - `session/update`: the agent's ACP updates (`AcpUpdate` events),
 //!   including prompts from rooms and other clients as user messages.
 //! - `session/request_permission`: the agent's decisions, offered to the
@@ -38,7 +43,9 @@ use std::time::Duration;
 
 use cortadis_daemon_protocol::FLAVOR;
 use cortadis_daemon_protocol::agent::{AgentInfo, AgentState, ListParams, NameParams};
-use cortadis_daemon_protocol::attach::{AttachParams, AttachResult, Attachment, Role, SendResult};
+use cortadis_daemon_protocol::attach::{
+    AttachParams, AttachResult, Attachment, DetachParams, Role, SendResult,
+};
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswerParams, DecisionListParams};
 use cortadis_daemon_protocol::events::{Event, EventNotification};
 use cortadis_daemon_protocol::handshake::HelloParams;
@@ -103,6 +110,11 @@ enum Msg {
 /// One ACP session: a thread in the editor.
 struct Sess {
     agent: Option<String>,
+    /// The attached agent's harness: the namespace for its commands that
+    /// collide with ours.
+    harness: String,
+    /// The harness's own slash commands (its last `available_commands_update`).
+    harness_commands: Vec<Value>,
     conn: Option<Arc<Peer>>,
     generation: u64,
     attachment: u64,
@@ -225,6 +237,45 @@ fn empty_message() -> String {
 }
 
 const TAKE_OVER: &str = "take-over";
+const RELEASE: &str = "release";
+/// Command names the proxy handles itself.
+const OURS: &[&str] = &[TAKE_OVER, "takeover", RELEASE];
+
+/// The editor's command list: ours, then the harness's, renamed to
+/// `<harness>:<name>` where a name is one of ours.
+fn command_list(harness: &str, theirs: &[Value]) -> Vec<Value> {
+    let mut list = vec![
+        json!({"name": TAKE_OVER, "description": "Drive this agent; the client driving it now starts watching"}),
+        json!({"name": RELEASE, "description": "Stop driving this agent and keep watching it"}),
+    ];
+    for c in theirs {
+        let Some(name) = c.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut c = c.clone();
+        if OURS.contains(&name) {
+            c["name"] = json!(format!("{harness}:{name}"));
+        }
+        list.push(c);
+    }
+    list
+}
+
+/// `/<harness>:<name> ...` back to `/<name> ...` for the harness.
+fn unnamespace(harness: &str, prompt: &mut Value) {
+    let prefix = format!("/{harness}:");
+    let Some(first) = prompt.as_array_mut().and_then(|a| {
+        a.iter_mut()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+    }) else {
+        return;
+    };
+    if let Some(t) = first.get("text").and_then(Value::as_str)
+        && let Some(rest) = t.trim_start().strip_prefix(&prefix)
+    {
+        first["text"] = json!(format!("/{rest}"));
+    }
+}
 
 impl Proxy {
     fn via(&self) -> String {
@@ -273,12 +324,33 @@ impl Proxy {
     }
 
     fn commands(&self, sid: &str) {
+        let list = self
+            .sessions
+            .get(sid)
+            .map(|s| command_list(&s.harness, &s.harness_commands))
+            .unwrap_or_else(|| command_list("", &[]));
         self.update(
             sid,
-            json!({"sessionUpdate": "available_commands_update", "availableCommands": [
-                {"name": TAKE_OVER, "description": "Drive this agent; the client driving it now starts watching"},
-            ]}),
+            json!({"sessionUpdate": "available_commands_update", "availableCommands": list}),
         );
+    }
+
+    /// An update from the agent: its commands are merged with ours, the
+    /// rest goes to the editor as it is.
+    fn relay(&mut self, sid: &str, update: Value) {
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("available_commands_update")
+        {
+            let cmds = update
+                .get("availableCommands")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(s) = self.sessions.get_mut(sid) {
+                s.harness_commands = cmds;
+            }
+            return self.commands(sid);
+        }
+        self.update(sid, update);
     }
 
     /// The `agent` config option: the running agents (plus the attached one).
@@ -460,7 +532,7 @@ impl Proxy {
             Ok(r) => {
                 // Replay first, then answer (ACP session/load).
                 for u in &r.history {
-                    self.update(&sid, u.clone());
+                    self.relay(&sid, u.clone());
                 }
                 let options = self.config_options(Some(&name)).await;
                 self.editor.respond(id, json!({"configOptions": options}));
@@ -477,6 +549,8 @@ impl Proxy {
     fn blank(&self) -> Sess {
         Sess {
             agent: None,
+            harness: String::new(),
+            harness_commands: Vec::new(),
             conn: None,
             generation: 0,
             attachment: 0,
@@ -529,6 +603,8 @@ impl Proxy {
         });
         if let Some(s) = self.sessions.get_mut(sid) {
             s.agent = Some(name.to_string());
+            s.harness = r.agent.spec.harness.clone();
+            s.harness_commands.clear();
             s.conn = Some(conn);
             s.generation = generation;
             s.attachment = r.attachment;
@@ -542,7 +618,7 @@ impl Proxy {
     /// After `session/new` or an agent switch: replay, then say who drives.
     fn after_attach(&mut self, sid: &str, r: AttachResult) {
         for u in &r.history {
-            self.update(sid, u.clone());
+            self.relay(sid, u.clone());
         }
         self.after_attach_status(sid, &r);
     }
@@ -607,6 +683,8 @@ impl Proxy {
                 .await
                 .map_err(|e| (NOT_FOUND, e))?;
             self.after_attach(&sid, r);
+            // The new agent's harness commands (none until it sends them).
+            self.commands(&sid);
         }
         let current = self.sessions.get(&sid).and_then(|s| s.agent.clone());
         Ok(json!({"configOptions": self.config_options(current.as_deref()).await}))
@@ -619,7 +697,7 @@ impl Proxy {
                 .respond_error(id, INVALID_PARAMS, "sessionId is required");
         };
         let sid = sid.to_string();
-        let prompt = params.get("prompt").cloned().unwrap_or(json!([]));
+        let mut prompt = params.get("prompt").cloned().unwrap_or(json!([]));
         let Some(s) = self.sessions.get(&sid) else {
             return self
                 .editor
@@ -657,6 +735,9 @@ impl Proxy {
         if text.trim().starts_with('/') && (command == TAKE_OVER || command == "takeover") {
             return self.take_over(id, &sid).await;
         }
+        if text.trim().starts_with('/') && command == RELEASE {
+            return self.release(id, &sid).await;
+        }
         let Some(s) = self.sessions.get(&sid) else {
             return;
         };
@@ -665,6 +746,7 @@ impl Proxy {
                 .editor
                 .respond_error(id, INTERNAL, "the daemon connection closed");
         };
+        unnamespace(&s.harness, &mut prompt);
         if s.role == Role::Watcher
             && let Some(d) = &s.driver
         {
@@ -725,6 +807,47 @@ impl Proxy {
         }
     }
 
+    /// `/release`: stop driving, keep watching.
+    async fn release(&mut self, id: Value, sid: &str) {
+        let Some(s) = self.sessions.get(sid) else {
+            return;
+        };
+        let (Some(agent), Some(conn)) = (s.agent.clone(), s.conn.clone()) else {
+            return self.editor.respond(id, json!({"stopReason": "end_turn"}));
+        };
+        if s.role != Role::Driver {
+            self.say(
+                sid,
+                &format!("This thread is not driving {agent}; it is watching."),
+            );
+            return self.editor.respond(id, json!({"stopReason": "end_turn"}));
+        }
+        let res = call::<methods::AgentRelease>(
+            &conn,
+            &DetachParams {
+                name: agent.clone(),
+            },
+        )
+        .await;
+        match res {
+            Ok(()) => {
+                self.say(
+                    sid,
+                    &format!(
+                        "You stopped driving {agent}; this thread is watching. Send /{TAKE_OVER} (or, while nobody drives, any prompt) to drive again."
+                    ),
+                );
+                self.editor.respond(id, json!({"stopReason": "end_turn"}));
+            }
+            Err(e) if e.code == codes::METHOD_NOT_FOUND as i64 => self.editor.respond_error(
+                id,
+                e.code,
+                "the running daemon is too old for /release; restart it",
+            ),
+            Err(e) => self.editor.respond_error(id, e.code, &e.message),
+        }
+    }
+
     async fn daemon(&mut self, sid: &str, generation: u64, msg: Incoming) {
         let Incoming::Notification { method, params } = msg else {
             return;
@@ -748,7 +871,7 @@ impl Proxy {
                     == Some("user_message_chunk")
                     && turn.is_some_and(|t| s.mine.contains(&t));
                 if !echo {
-                    self.update(sid, update);
+                    self.relay(sid, update);
                 }
             }
             Event::SessionTurnEnded {
@@ -813,6 +936,14 @@ impl Proxy {
                                 d.client
                             ),
                         );
+                    }
+                    (None, Role::Driver, Role::Watcher) => {
+                        // Released (`/release`): withdraw what it was asked.
+                        let offered: Vec<u64> = s.offered.drain().map(|(_, r)| r).collect();
+                        for r in offered {
+                            self.editor
+                                .notify("$/cancel_request", &json!({"requestId": r}));
+                        }
                     }
                     (None, Role::Watcher, _) => self.say(
                         sid,
