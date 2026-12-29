@@ -33,6 +33,7 @@ fn usage() -> String {
 usage: {bin} [--service] [--version] [--help]
        {pad} service install [--exe PATH] | uninstall [--wipe] | status | restart
        {pad} mcp-stdio   (run by a harness: Cortadis tools over stdio)
+       {pad} acp
 
 Runs the Cortadis daemon in the foreground. Usually started by the login
 service that `{cli} daemon install` sets up.{build}
@@ -44,6 +45,9 @@ service that `{cli} daemon install` sets up.{build}
               user unit on Linux) and print its status as JSON; uninstall
               --wipe also deletes all daemon data (agents, logs, session
               transcripts and their key, stored harness tokens)
+
+  acp         an ACP agent on stdio for editors (Zed, T3 Code): attach to
+              the running daemon's agents. Never starts or stops agents.
 
 Environment:
   CORTADIS_HOME      config folder (default ~/.config/{dir})
@@ -104,6 +108,7 @@ pub fn main() -> ExitCode {
                 }
             };
         }
+        Some("acp") if args.len() == 1 => return acp_cmd(),
         Some(other) => {
             eprintln!(
                 "{}: unknown argument {other:?}\n\n{}",
@@ -121,6 +126,20 @@ pub fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(unix)]
+fn acp_cmd() -> ExitCode {
+    acp_proxy::main()
+}
+
+#[cfg(not(unix))]
+fn acp_cmd() -> ExitCode {
+    eprintln!(
+        "{} acp: not supported on this platform yet",
+        FLAVOR.daemon_bin
+    );
+    ExitCode::FAILURE
 }
 
 /// `cortadisd service ...`: the same as the `service.*` methods, for when no

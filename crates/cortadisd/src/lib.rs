@@ -1,8 +1,11 @@
 //! The Cortadis daemon as a library, so tests can reach its parts.
 
 pub mod acp;
+#[cfg(unix)]
+pub mod acp_proxy;
 pub mod agents;
 pub mod api;
+pub mod attach;
 pub mod config;
 pub mod credentials;
 pub mod daemon;

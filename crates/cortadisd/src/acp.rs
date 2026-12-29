@@ -122,18 +122,27 @@ impl Peer {
 
     /// Send a request; the receiver gets the reply (or an error if the harness goes away).
     pub fn request<P: Serialize>(&self, method: &str, params: &P) -> oneshot::Receiver<Reply> {
+        self.request_with_id(method, params).1
+    }
+
+    /// `request`, also returning the request id (for `$/cancel_request`).
+    pub fn request_with_id<P: Serialize>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> (u64, oneshot::Receiver<Reply>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         let params = match serde_json::to_value(params) {
             Ok(p) => p,
             Err(e) => {
                 let _ = tx.send(Err(AcpError::local(e.to_string())));
-                return rx;
+                return (id, rx);
             }
         };
         lock(&self.pending).insert(id, tx);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        rx
+        (id, rx)
     }
 
     /// Request and wait, with a timeout, decoding the result.

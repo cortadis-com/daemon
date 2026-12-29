@@ -54,6 +54,15 @@ pub struct Start {
     pub mcp: Option<crate::mcp::Registration>,
 }
 
+/// A prompt waiting for its turn.
+struct Queued {
+    p: Prompt,
+    /// ACP content blocks from an attached driver; empty: just the text.
+    blocks: Vec<Value>,
+    /// The id `agent.send` returned.
+    turn: Option<u64>,
+}
+
 enum Phase {
     Init,
     /// Opening; `resuming` is the harness session we asked to resume.
@@ -165,9 +174,11 @@ pub(crate) async fn supervise(
     let mut caps = acp::AgentCapabilities::default();
     let mut setup_rx = Some(peer.request(method::INITIALIZE, &harness::initialize_request()));
     let mut prompt_rx: Option<oneshot::Receiver<Reply>> = None;
-    let mut queue: VecDeque<Prompt> = VecDeque::new();
+    let mut queue: VecDeque<Queued> = VecDeque::new();
     // The work item of the turn that is running, if its prompt came with one.
     let mut current: Option<WorkItem> = None;
+    // The attached driver's turn that is running, if it is one.
+    let mut current_turn: Option<u64> = None;
     let mut lines = Lines::default();
     let mut usage = Usage::default();
     let mut replayed = 0u32;
@@ -191,6 +202,9 @@ pub(crate) async fn supervise(
         ($msg:expr) => {
             match $msg {
                 Incoming::Notification { method: m, params } if m == method::SESSION_UPDATE => {
+                    if let Some(u) = params.get("update") {
+                        crate::attach::record(&d, &s.name, s.session, current_turn, u.clone());
+                    }
                     if matches!(phase, Phase::Opening { load: true, .. }) {
                         // History replay from session/load: already in our log.
                         replayed += 1;
@@ -262,7 +276,7 @@ pub(crate) async fn supervise(
                         setup_at = None;
                         idle_at = idle.map(|i| Instant::now() + i);
                         if let Phase::Ready { sid } = &phase {
-                            prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
+                            prompt_rx = next_prompt(&d, &s, &peer, sid, &mut queue, &mut current, &mut current_turn);
                         }
                         publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
                     }
@@ -300,32 +314,38 @@ pub(crate) async fn supervise(
                     stop_reason,
                     usage: Some(usage.clone()),
                     item: current.take().map(|w| w.id),
+                    turn: current_turn.take(),
                 });
                 idle_at = idle.map(|i| Instant::now() + i);
                 if reason.is_none() && let Phase::Ready { sid } = &phase {
-                    prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
+                    prompt_rx = next_prompt(&d, &s, &peer, sid, &mut queue, &mut current, &mut current_turn);
                 }
                 publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
             }
             Some(c) = ctl.recv() => match c {
-                Ctl::Prompt(p) => {
-                    let from = match (&p.item, p.origin) {
+                c @ (Ctl::Prompt(_) | Ctl::Turn { .. }) => {
+                    let q = match c {
+                        Ctl::Turn { turn, text, blocks } => Queued { p: Prompt::local(text), blocks, turn: Some(turn) },
+                        Ctl::Prompt(p) => Queued { p, blocks: Vec::new(), turn: None },
+                        _ => unreachable!(),
+                    };
+                    let from = match (&q.p.item, q.p.origin) {
                         (Some(w), _) => format!(" [{}]", w.requested_by.as_deref().unwrap_or(&w.id)),
                         (None, Some(o)) if o != Origin::Owner => format!(" [{o}]"),
                         _ => String::new(),
                     };
-                    session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!(">{from} {}", p.text));
+                    session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!(">{from} {}", q.p.text));
                     crate::transcript::prompt(
                         &d,
                         &s.name,
                         s.session,
-                        &p.text,
-                        p.origin.unwrap_or_default(),
-                        p.item.as_ref().and_then(|w| w.requested_by.clone()),
+                        &q.p.text,
+                        q.p.origin.unwrap_or_default(),
+                        q.p.item.as_ref().and_then(|w| w.requested_by.clone()),
                     );
-                    queue.push_back(p);
+                    queue.push_back(q);
                     if prompt_rx.is_none() && reason.is_none() && let Phase::Ready { sid } = &phase {
-                        prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
+                        prompt_rx = next_prompt(&d, &s, &peer, sid, &mut queue, &mut current, &mut current_turn);
                     }
                     publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
                 }
@@ -639,17 +659,26 @@ fn ready(d: &Arc<Daemon>, s: &Start, phase: &mut Phase, sid: String, resumed: bo
 }
 
 fn next_prompt(
+    d: &Daemon,
+    s: &Start,
     peer: &Peer,
     sid: &str,
-    queue: &mut VecDeque<Prompt>,
+    queue: &mut VecDeque<Queued>,
     current: &mut Option<WorkItem>,
+    current_turn: &mut Option<u64>,
 ) -> Option<oneshot::Receiver<Reply>> {
-    let p = queue.pop_front()?;
-    *current = p.item;
-    let req = acp::PromptRequest::new(
-        sid.to_string(),
-        vec![acp::ContentBlock::Text(acp::TextContent::new(p.text))],
-    );
+    let q = queue.pop_front()?;
+    *current = q.p.item;
+    *current_turn = q.turn;
+    crate::attach::record_prompt(d, &s.name, s.session, q.turn, &q.blocks, &q.p.text);
+    let blocks = if q.blocks.is_empty() {
+        None
+    } else {
+        serde_json::from_value::<Vec<acp::ContentBlock>>(Value::Array(q.blocks)).ok()
+    };
+    let blocks =
+        blocks.unwrap_or_else(|| vec![acp::ContentBlock::Text(acp::TextContent::new(q.p.text))]);
+    let req = acp::PromptRequest::new(sid.to_string(), blocks);
     Some(peer.request(method::SESSION_PROMPT, &req))
 }
 
@@ -860,6 +889,8 @@ fn permission(
                 "harness": s.harness,
                 "tool_call_id": req.tool_call.tool_call_id.0.to_string(),
                 "tool_kind": req.tool_call.fields.kind.as_ref().map(word),
+                // For attached clients, which show the request as the harness sent it.
+                "acp_tool_call": serde_json::to_value(&req.tool_call).unwrap_or_default(),
             }),
         },
         asked_at: 0,

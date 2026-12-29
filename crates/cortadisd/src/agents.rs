@@ -135,6 +135,12 @@ pub struct WorkItem {
 
 pub(crate) enum Ctl {
     Prompt(Prompt),
+    /// A turn an attached driver started (`agent.send`): ACP content blocks.
+    Turn {
+        turn: u64,
+        text: String,
+        blocks: Vec<serde_json::Value>,
+    },
     /// Interrupt the running turn.
     Cancel,
     Stop(ExitReason),
@@ -837,6 +843,7 @@ fn remove_now(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
     let lp = log_path(d, name);
     let _ = std::fs::remove_file(numbered(&lp, 1));
     let _ = std::fs::remove_file(lp);
+    d.attach.forget(name);
     log::info!("agent {name} removed");
     d.emit(Event::AgentRemoved {
         name: name.to_string(),
@@ -1155,6 +1162,39 @@ pub(crate) fn set_harness_session(d: &Daemon, name: &str, session: u64, sid: &st
         s.harness_session = Some(sid.to_string());
         s.resumed = resumed;
     });
+}
+
+/// A turn from the attached driver: delivered only to a running session,
+/// never starting one. Returns the turns ahead of it.
+pub(crate) fn send_turn(
+    d: &Daemon,
+    name: &str,
+    turn: u64,
+    text: String,
+    blocks: Vec<serde_json::Value>,
+) -> Result<u32, RpcError> {
+    let g = d.agents.lock();
+    let e = g.map.get(name).ok_or_else(|| not_found(name))?;
+    match (&e.ctl, e.state) {
+        (Some(ctl), AgentState::Running) => {
+            let ahead = e
+                .session
+                .as_ref()
+                .map(|s| s.queued_prompts + u32::from(s.busy))
+                .unwrap_or(0);
+            ctl.send(Ctl::Turn { turn, text, blocks })
+                .map_err(|_| err(codes::NOT_RUNNING, format!("{name}'s session is ending")))?;
+            Ok(ahead)
+        }
+        _ => Err(err(
+            codes::NOT_RUNNING,
+            format!(
+                "{name} is {}. Start it with `{} run {name}`.",
+                state_word(e.state),
+                cortadis_daemon_protocol::FLAVOR.cli_bin
+            ),
+        )),
+    }
 }
 
 /// `agent.cancel`: interrupt the running turn.

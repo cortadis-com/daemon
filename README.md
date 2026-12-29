@@ -103,6 +103,41 @@ Retention per agent: `transcript_keep_days` (default 30; 0 keeps them until the 
 
 Sync: `sync = off | on`, default `off`. Nothing leaves the machine unless it is `on`. Then each finished session is handed to the sync sink; until Cortadis can store transcripts (cortadis-com/cortadis#385) the sink refuses and the transcript stays local and unsynced. `CORTADIS_SYNC_DIR` makes the daemon write uploads to a folder instead (tests, local mirrors).
 
+## Editors: Zed and T3 Code (ACP proxy)
+
+`cortadisd acp` (`cortadisd-dev acp` in the development build) is an ACP agent on stdio that editors launch as a custom agent server. It connects to the running daemon and shows your running agents; a thread attaches to one agent's live session while the real harness keeps running behind the daemon. Editors never create, run, stop or remove agents: start them with `cortadis run <name>` first. With nothing running, a new thread says "No agents running. Start one with `cortadis run <name>`."
+
+Zed, in `settings.json` (Zed: Open Settings):
+
+```json
+{
+  "agent_servers": {
+    "Cortadis": {
+      "type": "custom",
+      "command": "cortadisd",
+      "args": ["acp"],
+      "env": {}
+    }
+  }
+}
+```
+
+Use the full path to `cortadisd` if it is not on the PATH Zed sees, and `cortadisd-dev` for the development build. Open the Agent panel, start a new Cortadis thread, and pick the agent in the composer's model picker. Running agents also show in Thread History (import), one entry per agent.
+
+T3 Code: Settings, Providers, Add provider, Show more, Local ACP command, Next. Command `cortadisd` (or its full path), one argument row `acp`, display name `Cortadis`; Next, Add instance. In a thread, pick Cortadis in the composer; the model picker lists your running agents, e.g. `reviewer (Claude Code)`.
+
+How a thread maps to agents:
+
+- `session/list` returns one session per running agent (its id is the agent's name, its title `name (Harness)`); `session/load` attaches and replays the agent's recent output (the last 256 KB of updates, streamed text joined), then streams.
+- `session/new` attaches to the running agent whose folder is the thread's folder, else the first by name. Every thread has an `agent` config option (category `model`, which is how both Zed and T3 Code show a picker in the composer) listing the running agents; picking another attaches the thread to it. We picked a config option over ACP modes because modes carry the harness's permission mode, which the daemon sets from the spec.
+- `session/prompt` goes to the agent's session as the driver and answers when that turn ends. Prompts from rooms and the CLI keep arriving and queue behind the driver's turn; they show in the thread as user messages. `session/cancel` interrupts the turn (`agent.cancel`).
+- Permission requests: while a client drives, the agent's decisions go to it as `session/request_permission` with the harness's own tool call and options. Its answer settles the decision; the first answer wins wherever it comes from (CLI, dashboard, a room, a timeout), and a request settled elsewhere is withdrawn with `$/cancel_request`.
+- One driver at a time. The first client to attach drives; others watch read only (their prompts are refused with "reviewer is driven by Zed. This thread is watching read only; send /take-over to drive it."). Sending `/take-over` makes that thread the driver and the previous one a watcher. When the driver's thread closes, the next prompt from a watcher drives.
+- Closing a thread or the editor detaches. The agent keeps running.
+- `initialize` advertises `loadSession`, `session/list`, and image prompts when every running agent's harness takes images. MCP servers the editor passes are ignored: agents get the Cortadis tools from the daemon.
+
+Over the local API this is `agent.attach` (driver or watcher, with `take_over`, recent updates and a subscription to the `attach` topic: `acp_update` with each raw ACP update and `driver_changed`), `agent.detach`, and `agent.send` (a turn as the driver; never starts an agent), added in protocol 5. A watcher's `agent.send`, `agent.prompt` and `agent.cancel` get `NOT_DRIVER`. The `attach` topic is only delivered to subscriptions that name it, so older clients never see its events.
+
 ## Isolation
 
 Every process the daemon starts for an agent, harness sessions and `agent.exec` shells alike, runs in the same sandbox, picked by the spec's `isolation`. `inspect` (`agent.get`) shows it under `session.sandbox` (backend, network, proxy port, allowlist, and notes on anything this machine cannot enforce); `agent.exec` returns it too.

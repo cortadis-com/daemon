@@ -191,4 +191,6 @@ pub mod codes {
     /// The git settings in the agent's folder changed since its last
     /// sandboxed session (hooks, core.hooksPath, includes, ...).
     pub const GIT_CONFIG_CHANGED: i32 = -32025;
+    /// Another attached client drives the agent; this one watches read only.
+    pub const NOT_DRIVER: i32 = -32026;
 }

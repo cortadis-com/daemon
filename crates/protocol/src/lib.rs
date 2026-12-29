@@ -10,6 +10,7 @@
 //! `paths` feature).
 
 pub mod agent;
+pub mod attach;
 pub mod base64;
 pub mod daemon;
 pub mod decision;
