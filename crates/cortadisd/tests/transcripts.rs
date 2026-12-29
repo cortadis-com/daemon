@@ -216,6 +216,67 @@ fn transcripts_end_to_end() {
     assert!(!tdir.exists());
 }
 
+fn logs(c: &mut Client, name: &str) -> Vec<String> {
+    c.call::<AgentLogs>(&LogsParams {
+        name: name.into(),
+        follow: false,
+        tail: None,
+    })
+    .unwrap()
+    .lines
+}
+
+/// `agent.logs` reads the encrypted session log; no plaintext log is
+/// written, and an old plaintext one is moved in on start and deleted.
+#[test]
+fn session_log_is_encrypted_and_migrated() {
+    let home = Home::new();
+    home.write("daemon.toml", &fake_config(""));
+    let d = TestDaemon::start_in(home);
+    let mut c = d.client();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    session(&d, &mut c, "a", &[&format!("say {SECRET} please")]);
+    let lines = logs(&mut c, "a");
+    let text = lines.join("\n");
+    assert!(text.contains("echo: say [redacted] please"), "{text}");
+    assert!(text.contains("> say [redacted] please"), "{text}");
+    assert!(!text.contains(SECRET));
+    let tail = c
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: false,
+            tail: Some(2),
+        })
+        .unwrap()
+        .lines;
+    assert_eq!(tail, lines[lines.len() - 2..]);
+    let tdir = d.home.0.join("transcripts/a");
+    assert!(tdir.join("session.log").exists());
+    for needle in ["echo: say", "-- ", SECRET] {
+        assert!(!files_contain(&tdir, needle), "{needle} on disk");
+    }
+    assert!(!d.home.0.join("logs/agents").exists());
+
+    // An older daemon's plaintext log: moved in once, then deleted.
+    let (home, _) = d.stop();
+    std::fs::remove_dir_all(home.0.join("transcripts/a")).unwrap();
+    home.write("logs/agents/a.log.1", "old line one\n");
+    home.write("logs/agents/a.log", "old line two\nold line three\n");
+    home.write("logs/agents/gone.log", "an agent that no longer exists\n");
+    let d = TestDaemon::start_in(home);
+    let mut c = d.client();
+    assert_eq!(
+        logs(&mut c, "a"),
+        ["old line one", "old line two", "old line three"]
+    );
+    assert!(!d.home.0.join("logs/agents").exists());
+    assert!(!files_contain(&d.home.0.join("transcripts"), "old line"));
+}
+
 #[test]
 fn uninstall_wipe_deletes_all_daemon_data() {
     let home = Home::new();

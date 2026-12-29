@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, AgentPatch, AgentSpec, AgentState, CreateParams, ListParams, Listen, NameParams,
-    PromptParams, RmParams, RoomParams, RunParams, TrustAction, UpdateParams,
+    AgentInfo, AgentPatch, AgentSpec, AgentState, CreateParams, ListParams, Listen, LogsParams,
+    NameParams, PromptParams, RmParams, RoomParams, RunParams, TrustAction, UpdateParams,
 };
 use cortadis_daemon_protocol::decision::DecisionListParams;
 use cortadis_daemon_protocol::methods::{
     AgentCancel, AgentCreate, AgentDirectory, AgentGet, AgentJoin, AgentLeave, AgentList,
-    AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionList,
+    AgentLogs, AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionList,
 };
 use cortadis_daemon_protocol::rpc::codes;
 use futures_util::{SinkExt, StreamExt};
@@ -579,7 +579,7 @@ fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
     let text = done["body"]["text"].as_str().unwrap();
     assert!(text.contains("permission: allow"), "{text}");
     assert!(text.contains("lives on @ada's machine (ada-mbp)"), "{text}");
-    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap();
+    let log = agent_log(&d);
     assert!(log.contains("by @ada via room:#eng"), "{log}");
 
     // Drop the socket. While the daemon is away, another request queues, and
@@ -604,7 +604,7 @@ fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
     // Resubscribed from the last seq seen.
     let subs = frames(&shared, "subscribe");
     assert_eq!(subs.last().unwrap()["after"], seq);
-    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap();
+    let log = agent_log(&d);
     assert_eq!(
         log.matches("> [@ada] hello from the queue").count(),
         1,
@@ -987,7 +987,7 @@ fn an_outside_request_follows_the_trust_policy() {
     let posts = calls(&shared, "POST", &format!("/v1/requests/{req_id}"));
     let note = posts.last().unwrap()["note"].as_str().unwrap();
     assert!(note.contains("refuses requests from outside"), "{note}");
-    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap_or_default();
+    let log = agent_log(&d);
     assert!(!log.contains("> [@ada] hello from outside"), "{log}");
     assert!(
         log.contains("-- trust: refused a prompt from @ada (outside)"),
@@ -1011,11 +1011,7 @@ fn mcp_as_the_agent(http: bool) {
             ..Default::default()
         })
         .unwrap();
-    let log = wait_for(30, || {
-        std::fs::read_to_string(d.home.0.join("logs/agents/rev.log"))
-            .ok()
-            .filter(|l| l.contains("mcp: "))
-    });
+    let log = wait_for(30, || Some(agent_log(&d)).filter(|l| l.contains("mcp: ")));
     let want = if http {
         "mcp: http 200 "
     } else {
@@ -1090,8 +1086,16 @@ fn say(
     id
 }
 
+/// The agent's session log as `agent.logs` returns it (stored encrypted).
 fn agent_log(d: &TestDaemon) -> String {
-    std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap_or_default()
+    d.client()
+        .call::<AgentLogs>(&LogsParams {
+            name: "rev".into(),
+            follow: false,
+            tail: None,
+        })
+        .map(|r| r.lines.join("\n"))
+        .unwrap_or_default()
 }
 
 fn posts(shared: &Shared) -> Vec<String> {
