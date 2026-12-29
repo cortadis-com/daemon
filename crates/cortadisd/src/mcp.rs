@@ -9,7 +9,21 @@
 //! never sees the token. The secret stops working when the session ends.
 //!
 //! Harnesses that only take stdio MCP servers get `cortadisd mcp-stdio`, a
-//! shim that forwards each JSON-RPC line to the endpoint with the secret.
+//! shim that forwards each JSON-RPC line to the endpoint with the secret,
+//! over one kept-alive connection.
+//!
+//! A session whose sandbox has no loopback (network none, a tier 2
+//! container) gets its own unix socket instead (cortadis-com/daemon#31):
+//! `<daemon folder>/mcp/<agent>/<session>/sock`, mode 0600 in a 0700
+//! folder, speaking the same HTTP and taking only that session's secret.
+//! The harness runs the shim inside the sandbox as `cortadisd mcp-stdio
+//! --socket PATH`; the sandbox lets it reach exactly that socket. The socket
+//! and its folder go when the session ends.
+//!
+//! Upstream, every call shares one `ureq::Agent` for the daemon's lifetime,
+//! so calls reuse kept-alive connections to the Cortadis API (no new TCP and
+//! TLS handshake per tool call); each call's upstream time is in the debug
+//! log.
 //!
 //! Refused: requests from off localhost, requests with an `Origin` header (a
 //! browser page), and requests without a live session secret.
@@ -20,15 +34,16 @@
 //! as passed even where the room has no thread to give up (a leads room).
 
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1 as acp;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crate::daemon::Daemon;
 
@@ -36,18 +51,30 @@ use crate::daemon::Daemon;
 pub const SERVER_NAME: &str = "cortadis";
 pub const ENV_URL: &str = "CORTADIS_MCP_URL";
 pub const ENV_SECRET: &str = "CORTADIS_MCP_SECRET";
+/// The socket's file name in its session folder.
+pub const SOCKET_NAME: &str = "sock";
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_UPSTREAM: u64 = 16 * 1024 * 1024;
 /// How long a request waits for the agent's Cortadis link.
 const LINK_WAIT: Duration = Duration::from_secs(10);
+/// A client connection with no request in flight is closed after this.
+const CLIENT_IDLE: Duration = Duration::from_secs(120);
+/// How long an idle upstream connection is kept for the next call: within
+/// the API's own idle timeout (Cloudflare kept an idle HTTP/1.1 connection
+/// open for 240 s and closed it before 420 s), and probed before reuse in
+/// any case. A tool call after a pause skips the TCP and TLS handshakes.
+const UPSTREAM_IDLE: Duration = Duration::from_secs(240);
+/// Longest unix socket path (`sun_path` is 104 bytes on macOS).
+const MAX_SOCKET_PATH: usize = 100;
 
-/// The proxy's state on the daemon: its port once started, and the live
-/// session secrets.
+/// The proxy's state on the daemon: its port once started, the upstream
+/// client, and the live session secrets.
 #[derive(Default)]
 pub struct Mcp {
     port: OnceLock<u16>,
+    http: OnceLock<ureq::Agent>,
     /// Secret -> local agent name.
     sessions: Mutex<HashMap<String, String>>,
 }
@@ -67,11 +94,62 @@ impl Mcp {
     }
 }
 
-/// A session's registration: its secret works until this is dropped.
+/// How a session's sandbox reaches the proxy; the sandbox works it out
+/// ([`crate::sandbox::command`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The loopback endpoint (no sandbox, or one that allows its port).
+    Loopback,
+    /// The endpoint at another address, for harnesses that take HTTP
+    /// servers (`http://host.docker.internal:PORT/mcp` from a container).
+    Http { url: String },
+    /// The session's unix socket. Inside the sandbox the session folders
+    /// are under `inside` and the shim is `shim` (`--socket PATH` added).
+    Socket { inside: PathBuf, shim: Vec<String> },
+    /// No way in from this sandbox, and why.
+    Unavailable(String),
+}
+
+impl Reach {
+    /// The line the session log shows.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Reach::Loopback => None,
+            Reach::Http { url } => Some(format!("Cortadis tools over {url}")),
+            Reach::Socket { .. } => Some("Cortadis tools over the session's unix socket".into()),
+            Reach::Unavailable(why) => Some(format!("no Cortadis tools: {why}")),
+        }
+    }
+}
+
+/// The folder holding an agent's session sockets.
+pub fn agent_dir(root: &Path, agent: &str) -> PathBuf {
+    root.join("mcp").join(agent)
+}
+
+/// A session's socket folder.
+pub fn session_dir(root: &Path, agent: &str, session: u64) -> PathBuf {
+    agent_dir(root, agent).join(session.to_string())
+}
+
+/// A socket path the platform can bind.
+pub fn socket_fits(root: &Path, agent: &str, session: u64) -> bool {
+    session_dir(root, agent, session)
+        .join(SOCKET_NAME)
+        .as_os_str()
+        .len()
+        <= MAX_SOCKET_PATH
+}
+
+/// A session's registration: its secret works, and its socket listens,
+/// until this is dropped.
 pub struct Registration {
     d: Arc<Daemon>,
     pub url: String,
     secret: String,
+    session: u64,
+    reach: Reach,
+    _socket: Option<SocketGuard>,
 }
 
 impl Drop for Registration {
@@ -84,38 +162,86 @@ impl std::fmt::Debug for Registration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Registration")
             .field("url", &self.url)
+            .field("reach", &self.reach)
             .finish_non_exhaustive()
     }
 }
 
+/// The session's socket: dropping it stops the listener, closes its
+/// connections and removes the socket folder.
+#[cfg_attr(not(unix), allow(dead_code))]
+struct SocketGuard {
+    dir: PathBuf,
+    _stop: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 impl Registration {
-    /// The `mcpServers` entry for the harness: HTTP when it takes HTTP
-    /// servers, else the stdio shim.
-    pub fn server(&self, http: bool) -> acp::McpServer {
-        if http {
-            acp::McpServer::Http(
-                acp::McpServerHttp::new(SERVER_NAME, &self.url).headers(vec![
-                    acp::HttpHeader::new("Authorization", format!("Bearer {}", self.secret)),
-                ]),
-            )
-        } else {
-            let exe = std::env::current_exe().unwrap_or_else(|_| "cortadisd".into());
-            acp::McpServer::Stdio(
-                acp::McpServerStdio::new(SERVER_NAME, exe)
-                    .args(vec!["mcp-stdio".into()])
-                    .env(vec![
-                        acp::EnvVariable::new(ENV_URL, &self.url),
-                        acp::EnvVariable::new(ENV_SECRET, &self.secret),
-                    ]),
-            )
+    /// The `mcpServers` entry for the harness (`http`: it takes HTTP
+    /// servers), or None when its sandbox has no way to the proxy.
+    pub fn server(&self, http: bool) -> Option<acp::McpServer> {
+        let bearer = || {
+            vec![acp::HttpHeader::new(
+                "Authorization",
+                format!("Bearer {}", self.secret),
+            )]
+        };
+        match &self.reach {
+            Reach::Loopback if http => Some(acp::McpServer::Http(
+                acp::McpServerHttp::new(SERVER_NAME, &self.url).headers(bearer()),
+            )),
+            Reach::Loopback => {
+                let exe = std::env::current_exe().unwrap_or_else(|_| "cortadisd".into());
+                Some(acp::McpServer::Stdio(
+                    acp::McpServerStdio::new(SERVER_NAME, exe)
+                        .args(vec!["mcp-stdio".into()])
+                        .env(vec![
+                            acp::EnvVariable::new(ENV_URL, &self.url),
+                            acp::EnvVariable::new(ENV_SECRET, &self.secret),
+                        ]),
+                ))
+            }
+            Reach::Http { url } => http.then(|| {
+                acp::McpServer::Http(acp::McpServerHttp::new(SERVER_NAME, url).headers(bearer()))
+            }),
+            Reach::Socket { inside, shim } => {
+                let (cmd, rest) = shim.split_first()?;
+                let path = inside.join(self.session.to_string()).join(SOCKET_NAME);
+                let mut args = rest.to_vec();
+                args.extend(["--socket".into(), path.display().to_string()]);
+                Some(acp::McpServer::Stdio(
+                    acp::McpServerStdio::new(SERVER_NAME, cmd)
+                        .args(args)
+                        .env(vec![acp::EnvVariable::new(ENV_SECRET, &self.secret)]),
+                ))
+            }
+            Reach::Unavailable(_) => None,
         }
     }
 }
 
-/// A secret for a new session of `agent`, if the proxy is running.
-pub fn register(d: &Arc<Daemon>, agent: &str) -> Option<Registration> {
+/// A secret for session `session` of `agent`, if the proxy is running,
+/// and for [`Reach::Socket`] the session's socket. Must be called inside
+/// the tokio runtime.
+pub fn register(d: &Arc<Daemon>, agent: &str, session: u64, reach: Reach) -> Option<Registration> {
     let port = d.mcp.port()?;
     let secret = new_secret()?;
+    let mut reach = reach;
+    let mut socket = None;
+    if let Reach::Socket { .. } = reach {
+        match listen(d, agent, session, &secret) {
+            Ok(g) => socket = Some(g),
+            Err(e) => {
+                log::warn!("mcp proxy: {agent}: session socket: {e}");
+                reach = Reach::Unavailable(format!("the session socket failed: {e}"));
+            }
+        }
+    }
     d.mcp
         .sessions
         .lock()
@@ -125,7 +251,86 @@ pub fn register(d: &Arc<Daemon>, agent: &str) -> Option<Registration> {
         d: d.clone(),
         url: format!("http://127.0.0.1:{port}/mcp"),
         secret,
+        session,
+        reach,
+        _socket: socket,
     })
+}
+
+#[cfg(unix)]
+fn listen(
+    d: &Arc<Daemon>,
+    agent: &str,
+    session: u64,
+    secret: &str,
+) -> std::io::Result<SocketGuard> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let http = d
+        .mcp
+        .http
+        .get()
+        .cloned()
+        .ok_or_else(|| std::io::Error::other("the proxy is not running"))?;
+    let dir = session_dir(&d.paths.root, agent, session);
+    let path = dir.join(SOCKET_NAME);
+    if path.as_os_str().len() > MAX_SOCKET_PATH {
+        return Err(std::io::Error::other(format!(
+            "{} is too long for a unix socket",
+            path.display()
+        )));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    // Folders made earlier keep their mode; make sure.
+    for p in [d.paths.root.join("mcp"), agent_dir(&d.paths.root, agent)] {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let guard_dir = dir.clone();
+    let std = std::os::unix::net::UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    std.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(std)?;
+    let (stop, mut stopped) = tokio::sync::watch::channel(());
+    let peer = Peer::Unix(secret.into());
+    let d = d.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                // Never sent: resolves when the registration is dropped.
+                _ = stopped.changed() => return,
+                r = listener.accept() => match r {
+                    Ok((sock, _)) => {
+                        let mut stopped = stopped.clone();
+                        let serve = serve(d.clone(), http.clone(), sock, peer.clone());
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = serve => {}
+                                _ = stopped.changed() => {}
+                            }
+                        });
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                },
+            }
+        }
+    });
+    Ok(SocketGuard {
+        dir: guard_dir,
+        _stop: stop,
+    })
+}
+
+#[cfg(not(unix))]
+fn listen(
+    _d: &Arc<Daemon>,
+    _agent: &str,
+    _session: u64,
+    _secret: &str,
+) -> std::io::Result<SocketGuard> {
+    Err(std::io::Error::other("unix sockets are not supported here"))
 }
 
 fn new_secret() -> Option<String> {
@@ -141,33 +346,51 @@ fn eq_ct(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// The upstream client: one for the daemon's lifetime, so tool calls share
+/// kept-alive connections to the API.
+fn upstream_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(300)))
+        .max_idle_age(UPSTREAM_IDLE)
+        .user_agent(format!("cortadisd/{}", crate::api::VERSION))
+        .build()
+        .into()
+}
+
 /// Start the endpoint. Must be called inside the tokio runtime.
 pub fn start(d: &Arc<Daemon>) -> std::io::Result<u16> {
     let std = std::net::TcpListener::bind(("127.0.0.1", 0))?;
     std.set_nonblocking(true)?;
     let port = std.local_addr()?.port();
     let listener = TcpListener::from_std(std)?;
-    let _ = d.mcp.port.set(port);
     // ring is the one crypto provider in the build (see link::spawn).
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let http: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(300)))
-        .user_agent(format!("cortadisd/{}", crate::api::VERSION))
-        .build()
-        .into();
+    let http = d.mcp.http.get_or_init(upstream_agent).clone();
+    let _ = d.mcp.port.set(port);
     let d = d.clone();
     tokio::spawn(async move {
         loop {
-            let Ok((sock, peer)) = listener.accept().await else {
-                continue;
-            };
-            tokio::spawn(serve(d.clone(), http.clone(), sock, peer));
+            match listener.accept().await {
+                Ok((sock, peer)) => {
+                    tokio::spawn(serve(d.clone(), http.clone(), sock, Peer::Tcp(peer)));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
         }
     });
     log::info!("mcp proxy on 127.0.0.1:{port}");
     Ok(port)
+}
+
+/// Who is on the other end of a connection.
+#[derive(Clone, Debug)]
+enum Peer {
+    Tcp(SocketAddr),
+    /// A session socket, which takes only this secret.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Unix(Arc<str>),
 }
 
 struct Req {
@@ -183,6 +406,13 @@ impl Req {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The client wants the connection kept open after this request.
+    fn keep_alive(&self) -> bool {
+        !self
+            .header("connection")
+            .is_some_and(|v| v.eq_ignore_ascii_case("close"))
     }
 }
 
@@ -207,24 +437,43 @@ impl Resp {
     }
 }
 
-async fn serve(d: Arc<Daemon>, http: ureq::Agent, mut sock: TcpStream, peer: SocketAddr) {
-    let resp = match read_req(&mut sock).await {
-        Ok(req) => match check(&d.mcp, peer, &req) {
-            Ok(agent) => forward(&d, &http, &agent, req).await,
-            Err(r) => r,
-        },
-        Err(r) => r,
-    };
-    let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason(resp.status));
-    for (k, v) in &resp.headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+/// One client connection: requests one after another (HTTP/1.1
+/// keep-alive), until the client closes, asks to close, errs or idles.
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    d: Arc<Daemon>,
+    http: ureq::Agent,
+    mut sock: S,
+    peer: Peer,
+) {
+    let mut buf = Vec::new();
+    loop {
+        let (resp, keep) = match read_req(&mut sock, &mut buf).await {
+            Ok(None) => break,
+            Ok(Some(req)) => {
+                let keep = req.keep_alive();
+                let resp = match check(&d.mcp, &peer, &req) {
+                    Ok(agent) => forward(&d, &http, &agent, req).await,
+                    Err(r) => r,
+                };
+                (resp, keep)
+            }
+            Err(r) => (r, false),
+        };
+        let mut head = format!("HTTP/1.1 {} {}\r\n", resp.status, reason(resp.status));
+        for (k, v) in &resp.headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str(&format!(
+            "content-length: {}\r\nconnection: {}\r\n\r\n",
+            resp.body.len(),
+            if keep { "keep-alive" } else { "close" }
+        ));
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&resp.body);
+        if sock.write_all(&out).await.is_err() || !keep {
+            break;
+        }
     }
-    head.push_str(&format!(
-        "content-length: {}\r\nconnection: close\r\n\r\n",
-        resp.body.len()
-    ));
-    let _ = sock.write_all(head.as_bytes()).await;
-    let _ = sock.write_all(&resp.body).await;
     let _ = sock.shutdown().await;
 }
 
@@ -245,24 +494,40 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-async fn read_req(sock: &mut TcpStream) -> Result<Req, Resp> {
-    let mut buf = Vec::new();
+/// The next request on the connection; `buf` carries bytes read past the
+/// previous one. None: the client closed, or sent nothing for
+/// [`CLIENT_IDLE`].
+async fn read_req<S: AsyncRead + Unpin>(
+    sock: &mut S,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Req>, Resp> {
     let mut chunk = [0u8; 8192];
     let head_end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(30), sock.read(&mut chunk))
-            .await
-            .map_err(|_| Resp::error(400, "timed out"))?
-            .map_err(|_| Resp::error(400, "read failed"))?;
-        if n == 0 {
-            return Err(Resp::error(400, "incomplete request"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break i + 4;
         }
         if buf.len() > MAX_HEAD {
             return Err(Resp::error(413, "headers too large"));
         }
+        let wait = if buf.is_empty() {
+            CLIENT_IDLE
+        } else {
+            Duration::from_secs(30)
+        };
+        let n = match tokio::time::timeout(wait, sock.read(&mut chunk)).await {
+            Err(_) if buf.is_empty() => return Ok(None),
+            Err(_) => return Err(Resp::error(400, "timed out")),
+            Ok(Err(_)) if buf.is_empty() => return Ok(None),
+            Ok(Err(_)) => return Err(Resp::error(400, "read failed")),
+            Ok(Ok(n)) => n,
+        };
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(Resp::error(400, "incomplete request"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
     let mut lines = head.split("\r\n");
@@ -297,9 +562,9 @@ async fn read_req(sock: &mut TcpStream) -> Result<Req, Resp> {
         return Err(Resp::error(413, "request too large"));
     }
     while buf.len() < head_end + len {
-        let n = sock
-            .read(&mut chunk)
+        let n = tokio::time::timeout(Duration::from_secs(30), sock.read(&mut chunk))
             .await
+            .map_err(|_| Resp::error(400, "timed out"))?
             .map_err(|_| Resp::error(400, "read failed"))?;
         if n == 0 {
             return Err(Resp::error(400, "incomplete body"));
@@ -307,12 +572,15 @@ async fn read_req(sock: &mut TcpStream) -> Result<Req, Resp> {
         buf.extend_from_slice(&chunk[..n]);
     }
     req.body = buf[head_end..head_end + len].to_vec();
-    Ok(req)
+    buf.drain(..head_end + len);
+    Ok(Some(req))
 }
 
 /// Who the request is for, or why it is refused.
-fn check(mcp: &Mcp, peer: SocketAddr, req: &Req) -> Result<String, Resp> {
-    if !peer.ip().is_loopback() {
+fn check(mcp: &Mcp, peer: &Peer, req: &Req) -> Result<String, Resp> {
+    if let Peer::Tcp(addr) = peer
+        && !addr.ip().is_loopback()
+    {
         return Err(Resp::error(403, "only from this machine"));
     }
     // A browser page can reach 127.0.0.1; it always sends Origin.
@@ -327,7 +595,12 @@ fn check(mcp: &Mcp, peer: SocketAddr, req: &Req) -> Result<String, Resp> {
         .and_then(|a| a.strip_prefix("Bearer "))
         .map(str::trim)
         .unwrap_or("");
-    let agent = (!secret.is_empty())
+    // A session socket takes its own session's secret only.
+    let bound = match peer {
+        Peer::Unix(own) => eq_ct(own.as_bytes(), secret.as_bytes()),
+        Peer::Tcp(_) => true,
+    };
+    let agent = (bound && !secret.is_empty())
         .then(|| mcp.agent_of(secret))
         .flatten()
         .ok_or_else(|| Resp::error(401, "no live session secret"))?;
@@ -339,6 +612,14 @@ fn check(mcp: &Mcp, peer: SocketAddr, req: &Req) -> Result<String, Resp> {
             Err(r)
         }
     }
+}
+
+/// The JSON-RPC method of a request body, for the log.
+fn rpc_method(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("method").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "-".into())
 }
 
 /// Forward to Cortadis's `/mcp` as the agent.
@@ -365,6 +646,8 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
     let url = format!("{}/mcp", api.trim_end_matches('/'));
     let http = http.clone();
     let pass = pass_call(&req.body);
+    let method = rpc_method(&req.body);
+    let started = Instant::now();
     let out = tokio::task::spawn_blocking(move || {
         let mut b = ureq::http::Request::builder()
             .method(req.method.as_str())
@@ -394,6 +677,7 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
                 headers.push((k.to_string(), v.to_string()));
             }
         }
+        // Read to the end, so the connection goes back to the pool.
         let body = resp
             .body_mut()
             .with_config()
@@ -407,10 +691,17 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
         })
     })
     .await;
+    let ms = started.elapsed().as_millis();
     let resp = match out {
-        Ok(Ok(r)) => r,
+        Ok(Ok(r)) => {
+            log::debug!(
+                "mcp proxy: {agent}: {method} -> {} in {ms} ms upstream",
+                r.status
+            );
+            r
+        }
         Ok(Err(e)) => {
-            log::debug!("mcp proxy: {agent}: {e}");
+            log::debug!("mcp proxy: {agent}: {method} failed after {ms} ms: {e}");
             Resp::error(502, "Cortadis is not reachable")
         }
         Err(e) => {
@@ -479,23 +770,227 @@ fn passed(id: &Value) -> Resp {
     }
 }
 
-/// `cortadisd mcp-stdio`: a stdio MCP server for harnesses without HTTP
-/// servers. Each JSON-RPC line goes to the endpoint with the secret; replies
-/// (JSON or an event stream) come back one per line.
-pub fn stdio() -> Result<(), String> {
-    let url = std::env::var(ENV_URL).map_err(|_| format!("{ENV_URL} is not set"))?;
+/// Where the shim sends requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    /// `host:port` and the request path.
+    Tcp(String, String),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl Target {
+    fn from_url(url: &str) -> Result<Self, String> {
+        let rest = url
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("{ENV_URL} must be an http:// URL"))?;
+        let (addr, path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        Ok(Target::Tcp(addr.to_string(), path.to_string()))
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Target::Tcp(_, p) => p,
+            #[cfg(unix)]
+            Target::Unix(_) => "/mcp",
+        }
+    }
+
+    fn host(&self) -> &str {
+        match self {
+            Target::Tcp(a, _) => a,
+            #[cfg(unix)]
+            Target::Unix(_) => "localhost",
+        }
+    }
+
+    fn connect(&self) -> std::io::Result<Box<dyn Conn>> {
+        let t = Some(Duration::from_secs(300));
+        match self {
+            Target::Tcp(a, _) => {
+                let s = std::net::TcpStream::connect(a)?;
+                s.set_nodelay(true)?;
+                s.set_read_timeout(t)?;
+                Ok(Box::new(s))
+            }
+            #[cfg(unix)]
+            Target::Unix(p) => {
+                let s = std::os::unix::net::UnixStream::connect(p)?;
+                s.set_read_timeout(t)?;
+                Ok(Box::new(s))
+            }
+        }
+    }
+}
+
+trait Conn: Read + Write + Send {}
+impl<T: Read + Write + Send> Conn for T {}
+
+/// A reply from the endpoint.
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The endpoint closes the connection after it.
+    close: bool,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The shim's HTTP/1.1 client for the endpoint: one kept-alive connection,
+/// made again when the endpoint has closed it.
+struct Client {
+    target: Target,
+    secret: String,
+    conn: Option<std::io::BufReader<Box<dyn Conn>>>,
+}
+
+impl Client {
+    fn post(&mut self, body: &str, session: Option<&str>) -> std::io::Result<Reply> {
+        let mut head = format!(
+            "POST {} HTTP/1.1\r\nhost: {}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream\r\ncontent-length: {}\r\n",
+            self.target.path(),
+            self.target.host(),
+            self.secret,
+            body.len()
+        );
+        if let Some(s) = session {
+            head.push_str(&format!("mcp-session-id: {s}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut msg = head.into_bytes();
+        msg.extend_from_slice(body.as_bytes());
+        // A kept connection the endpoint closed while idle fails before
+        // any reply byte: send once more on a new one.
+        let reused = self.conn.is_some();
+        match self.exchange(&msg) {
+            Err(e) if reused && e.kind() == std::io::ErrorKind::ConnectionAborted => {
+                self.conn = None;
+                self.exchange(&msg)
+            }
+            r => r,
+        }
+    }
+
+    fn exchange(&mut self, msg: &[u8]) -> std::io::Result<Reply> {
+        let conn = match self.conn.as_mut() {
+            Some(c) => c,
+            None => self
+                .conn
+                .insert(std::io::BufReader::new(self.target.connect()?)),
+        };
+        let stale =
+            |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e);
+        conn.get_mut().write_all(msg).map_err(stale)?;
+        conn.get_mut().flush().map_err(stale)?;
+        let mut status_line = String::new();
+        if conn.read_line(&mut status_line).map_err(stale)? == 0 {
+            return Err(stale(std::io::Error::other("closed")));
+        }
+        let r = read_reply(conn, &status_line);
+        match r {
+            Ok(r) => {
+                if r.close {
+                    self.conn = None;
+                }
+                Ok(r)
+            }
+            Err(e) => {
+                self.conn = None;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// The rest of a reply after its status line (the endpoint always sends a
+/// content-length).
+fn read_reply(conn: &mut impl BufRead, status_line: &str) -> std::io::Result<Reply> {
+    let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+    let status: u16 = status_line
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| bad("bad status line"))?;
+    let mut headers = Vec::new();
+    loop {
+        let mut l = String::new();
+        if conn.read_line(&mut l)? == 0 {
+            return Err(bad("closed in the headers"));
+        }
+        let l = l.trim_end();
+        if l.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    let mut reply = Reply {
+        status,
+        headers,
+        body: Vec::new(),
+        close: false,
+    };
+    let len: u64 = reply
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| bad("no content-length"))?;
+    if len > MAX_UPSTREAM {
+        return Err(bad("reply too large"));
+    }
+    reply.close = reply
+        .header("connection")
+        .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+    conn.take(len).read_to_end(&mut reply.body)?;
+    if (reply.body.len() as u64) < len {
+        return Err(bad("closed in the body"));
+    }
+    Ok(reply)
+}
+
+/// `cortadisd mcp-stdio [--socket PATH]`: a stdio MCP server for harnesses
+/// without HTTP servers, or inside a sandbox with only the session socket.
+/// Each JSON-RPC line goes to the endpoint with the secret; replies (JSON or
+/// an event stream) come back one per line.
+pub fn stdio(args: &[String]) -> Result<(), String> {
+    let target = match args {
+        [] => {
+            let url = std::env::var(ENV_URL).map_err(|_| format!("{ENV_URL} is not set"))?;
+            Target::from_url(&url)?
+        }
+        #[cfg(unix)]
+        [flag, path] if flag == "--socket" => Target::Unix(PathBuf::from(path)),
+        _ => return Err("usage: mcp-stdio [--socket PATH]".into()),
+    };
     let secret = std::env::var(ENV_SECRET).map_err(|_| format!("{ENV_SECRET} is not set"))?;
-    // The endpoint is on loopback: never through a proxy from the environment.
-    let http: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build()
-        .into();
-    let mut session: Option<String> = None;
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
+    shim(target, secret, stdin.lock(), &mut std::io::stdout())
+}
+
+fn shim(
+    target: Target,
+    secret: String,
+    input: impl BufRead,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut client = Client {
+        target,
+        secret,
+        conn: None,
+    };
+    let mut session: Option<String> = None;
+    for line in input.lines() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
@@ -503,36 +998,16 @@ pub fn stdio() -> Result<(), String> {
         let id = serde_json::from_str::<Value>(&line)
             .ok()
             .and_then(|v| v.get("id").cloned());
-        let mut req = http
-            .post(&url)
-            .header("authorization", &format!("Bearer {secret}"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream");
-        if let Some(s) = &session {
-            req = req.header("mcp-session-id", s);
-        }
-        let replies = match req.send(line.as_str()) {
-            Ok(mut resp) => {
-                if let Some(s) = resp
-                    .headers()
-                    .get("mcp-session-id")
-                    .and_then(|v| v.to_str().ok())
-                {
+        let replies = match client.post(&line, session.as_deref()) {
+            Ok(r) => {
+                if let Some(s) = r.header("mcp-session-id") {
                     session = Some(s.to_string());
                 }
-                let status = resp.status().as_u16();
-                let sse = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
+                let sse = r
+                    .header("content-type")
                     .is_some_and(|c| c.starts_with("text/event-stream"));
-                let body = resp
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_UPSTREAM)
-                    .read_to_string()
-                    .unwrap_or_default();
-                replies_of(status, sse, &body, id.as_ref())
+                let body = String::from_utf8_lossy(&r.body);
+                replies_of(r.status, sse, &body, id.as_ref())
             }
             Err(e) => id
                 .as_ref()
@@ -607,11 +1082,15 @@ mod tests {
 
     const LOCAL: &str = "127.0.0.1:50000";
 
+    fn tcp(a: &str) -> Peer {
+        Peer::Tcp(a.parse().unwrap())
+    }
+
     #[test]
     fn the_secret_picks_the_agent() {
         let m = mcp_with("s3cret");
         let r = req("POST", "/mcp", &[("Authorization", "Bearer s3cret")]);
-        assert_eq!(check(&m, LOCAL.parse().unwrap(), &r).unwrap(), "rev");
+        assert_eq!(check(&m, &tcp(LOCAL), &r).unwrap(), "rev");
     }
 
     #[test]
@@ -624,7 +1103,7 @@ mod tests {
             vec![("Authorization", "s3cret")],
             vec![("Authorization", "Bearer ")],
         ] {
-            let e = check(&m, LOCAL.parse().unwrap(), &req("POST", "/mcp", &h)).unwrap_err();
+            let e = check(&m, &tcp(LOCAL), &req("POST", "/mcp", &h)).unwrap_err();
             assert_eq!(e.status, 401, "{h:?}");
         }
     }
@@ -634,13 +1113,13 @@ mod tests {
         let m = mcp_with("s3cret");
         let auth = [("Authorization", "Bearer s3cret")];
         for peer in ["192.168.1.20:4000", "10.0.0.1:1", "[2001:db8::1]:80"] {
-            let e = check(&m, peer.parse().unwrap(), &req("POST", "/mcp", &auth)).unwrap_err();
+            let e = check(&m, &tcp(peer), &req("POST", "/mcp", &auth)).unwrap_err();
             assert_eq!(e.status, 403, "{peer}");
         }
-        assert!(check(&m, "[::1]:9".parse().unwrap(), &req("POST", "/mcp", &auth)).is_ok());
+        assert!(check(&m, &tcp("[::1]:9"), &req("POST", "/mcp", &auth)).is_ok());
         let e = check(
             &m,
-            LOCAL.parse().unwrap(),
+            &tcp(LOCAL),
             &req(
                 "POST",
                 "/mcp",
@@ -655,11 +1134,11 @@ mod tests {
     fn other_paths_and_methods() {
         let m = mcp_with("s3cret");
         let auth = [("Authorization", "Bearer s3cret")];
-        let e = check(&m, LOCAL.parse().unwrap(), &req("POST", "/v1/rooms", &auth)).unwrap_err();
+        let e = check(&m, &tcp(LOCAL), &req("POST", "/v1/rooms", &auth)).unwrap_err();
         assert_eq!(e.status, 404);
-        let e = check(&m, LOCAL.parse().unwrap(), &req("GET", "/mcp", &auth)).unwrap_err();
+        let e = check(&m, &tcp(LOCAL), &req("GET", "/mcp", &auth)).unwrap_err();
         assert_eq!(e.status, 405);
-        assert!(check(&m, LOCAL.parse().unwrap(), &req("DELETE", "/mcp", &auth)).is_ok());
+        assert!(check(&m, &tcp(LOCAL), &req("DELETE", "/mcp", &auth)).is_ok());
     }
 
     #[test]
@@ -667,10 +1146,7 @@ mod tests {
         let m = mcp_with("s3cret");
         m.sessions.lock().unwrap().remove("s3cret");
         let r = req("POST", "/mcp", &[("Authorization", "Bearer s3cret")]);
-        assert_eq!(
-            check(&m, LOCAL.parse().unwrap(), &r).unwrap_err().status,
-            401
-        );
+        assert_eq!(check(&m, &tcp(LOCAL), &r).unwrap_err().status, 401);
     }
 
     #[test]
@@ -728,5 +1204,167 @@ mod tests {
         let (a, b) = (new_secret().unwrap(), new_secret().unwrap());
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn a_session_socket_takes_only_its_own_secret() {
+        let m = mcp_with("s3cret");
+        m.sessions
+            .lock()
+            .unwrap()
+            .insert("other".into(), "ops".into());
+        let own = Peer::Unix("s3cret".into());
+        let r = |s: &str| req("POST", "/mcp", &[("Authorization", &format!("Bearer {s}"))]);
+        assert_eq!(check(&m, &own, &r("s3cret")).unwrap(), "rev");
+        // Another live session's secret is refused on this socket.
+        assert_eq!(check(&m, &own, &r("other")).unwrap_err().status, 401);
+        assert_eq!(check(&m, &own, &r("")).unwrap_err().status, 401);
+        // And its own stops working when the session ends.
+        m.sessions.lock().unwrap().remove("s3cret");
+        assert_eq!(check(&m, &own, &r("s3cret")).unwrap_err().status, 401);
+    }
+
+    #[tokio::test]
+    async fn requests_follow_each_other_on_one_connection() {
+        let two = "POST /mcp HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}POST /mcp HTTP/1.1\r\nconnection: close\r\ncontent-length: 4\r\n\r\nnull";
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        b.write_all(two.as_bytes()).await.unwrap();
+        drop(b);
+        let mut buf = Vec::new();
+        let r1 = read_req(&mut a, &mut buf).await.unwrap().unwrap();
+        assert_eq!((r1.body.as_slice(), r1.keep_alive()), (&b"{}"[..], true));
+        let r2 = read_req(&mut a, &mut buf).await.unwrap().unwrap();
+        assert_eq!((r2.body.as_slice(), r2.keep_alive()), (&b"null"[..], false));
+        // Then the client is gone.
+        assert!(read_req(&mut a, &mut buf).await.unwrap().is_none());
+    }
+
+    /// A stand-in endpoint on one connection: answers each request with its
+    /// JSON-RPC id, kept alive unless `drop_after` (it then closes without
+    /// saying so, like an idle timeout).
+    fn answer(mut s: impl Read + Write, drop_after: bool) {
+        let mut r = std::io::BufReader::new(&mut s);
+        loop {
+            let mut len = 0usize;
+            let mut first = true;
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 {
+                    return;
+                }
+                if l == "\r\n" {
+                    break;
+                }
+                if !first && let Some(v) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                first = false;
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": v["id"], "result": {}}).to_string();
+            let msg = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nmcp-session-id: s1\r\ncontent-length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            r.get_mut().write_all(msg.as_bytes()).unwrap();
+            if drop_after {
+                return;
+            }
+        }
+    }
+
+    fn lines(n: usize) -> String {
+        (1..=n)
+            .map(|i| format!("{{\"jsonrpc\":\"2.0\",\"id\":{i},\"method\":\"tools/list\"}}\n"))
+            .collect()
+    }
+
+    /// Run the shim over `n` lines against a TCP endpoint; the replies and
+    /// how many connections it made.
+    fn shim_over_tcp(n: usize, drop_after: bool) -> (String, usize) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", l.local_addr().unwrap());
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = conns.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let s = s.unwrap();
+                std::thread::spawn(move || answer(s, drop_after));
+            }
+        });
+        let mut out = Vec::new();
+        shim(
+            Target::from_url(&url).unwrap(),
+            "s3cret".into(),
+            lines(n).as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+        (
+            String::from_utf8(out).unwrap(),
+            conns.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn the_shim_keeps_one_connection_for_every_line() {
+        let (out, conns) = shim_over_tcp(5, false);
+        assert_eq!(out.lines().count(), 5, "{out}");
+        assert!(out.lines().all(|l| !l.contains("error")), "{out}");
+        assert_eq!(conns, 1);
+    }
+
+    #[test]
+    fn the_shim_reconnects_when_the_endpoint_closed_the_connection() {
+        let (out, conns) = shim_over_tcp(3, true);
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(out.lines().all(|l| !l.contains("error")), "{out}");
+        assert_eq!(conns, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shim_talks_to_a_session_socket() {
+        let dir = std::env::temp_dir().join(format!("cdm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SOCKET_NAME);
+        let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                answer(s.unwrap(), false);
+            }
+        });
+        let mut out = Vec::new();
+        shim(
+            Target::Unix(path),
+            "s3cret".into(),
+            lines(3).as_bytes(),
+            &mut out,
+        )
+        .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.lines().count(), 3, "{out}");
+        assert!(out.contains("\"id\":3"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urls_and_socket_paths() {
+        assert_eq!(
+            Target::from_url("http://127.0.0.1:4000/mcp").unwrap(),
+            Target::Tcp("127.0.0.1:4000".into(), "/mcp".into())
+        );
+        assert!(Target::from_url("https://x/mcp").is_err());
+        let root = Path::new("/h/.config/cortadis");
+        assert_eq!(
+            session_dir(root, "rev", 12).join(SOCKET_NAME),
+            Path::new("/h/.config/cortadis/mcp/rev/12/sock")
+        );
+        assert!(socket_fits(root, "rev", 12));
+        assert!(!socket_fits(&root.join("x".repeat(80)), "rev", 12));
     }
 }

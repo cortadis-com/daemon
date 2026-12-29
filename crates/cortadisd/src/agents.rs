@@ -1227,6 +1227,7 @@ fn spawn_session(
         mut cmd,
         guard,
         info: sandbox_info,
+        mcp: reach,
     } = sandbox::command(
         d,
         &spec,
@@ -1235,6 +1236,7 @@ fn spawn_session(
         &sandbox::Opts {
             // Forwarded by name into a tier 2 container.
             env_keys: token.iter().map(|(k, _)| k.clone()).collect(),
+            session: Some(session),
             ..Default::default()
         },
     )?;
@@ -1249,6 +1251,9 @@ fn spawn_session(
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    // Before the harness starts: a session socket must exist when the
+    // sandbox is set up around it.
+    let mcp = crate::mcp::register(d, name, session, reach);
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             RpcError::new(
@@ -1313,7 +1318,7 @@ fn spawn_session(
         },
         sandbox: guard,
         git_before,
-        mcp: crate::mcp::register(d, name),
+        mcp,
     };
     g.queue.retain(|n| n != name);
     persist(d, g);

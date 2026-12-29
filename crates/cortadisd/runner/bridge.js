@@ -5,16 +5,28 @@
 //
 // CORTADIS_BRIDGE_LISTEN   host:port to listen on, e.g. 0.0.0.0:3128
 // CORTADIS_BRIDGE_UPSTREAM unix:/path or tcp:host:port
+//
+// Optionally a second pair, CORTADIS_BRIDGE_MCP_LISTEN and
+// CORTADIS_BRIDGE_MCP_UPSTREAM, forwards the daemon's MCP endpoint (Cortadis
+// tools for HTTP harnesses, Docker on macOS).
 "use strict";
 const net = require("net");
 
-const listen = process.env.CORTADIS_BRIDGE_LISTEN || "0.0.0.0:3128";
-const upstream = process.env.CORTADIS_BRIDGE_UPSTREAM || "";
-const i = listen.lastIndexOf(":");
-const host = listen.slice(0, i);
-const port = Number(listen.slice(i + 1));
+function bridge(listen, upstream) {
+  const i = listen.lastIndexOf(":");
+  const host = listen.slice(0, i);
+  const port = Number(listen.slice(i + 1));
+  net
+    .createServer((c) => {
+      const u = connect(upstream);
+      c.pipe(u).pipe(c);
+      u.on("error", () => c.destroy());
+      c.on("error", () => u.destroy());
+    })
+    .listen(port, host, () => console.error(`cortadis bridge ${listen} -> ${upstream}`));
+}
 
-function connect() {
+function connect(upstream) {
   if (upstream.startsWith("unix:")) return net.connect(upstream.slice(5));
   if (upstream.startsWith("tcp:")) {
     const t = upstream.slice(4);
@@ -24,11 +36,10 @@ function connect() {
   throw new Error("CORTADIS_BRIDGE_UPSTREAM must be unix:PATH or tcp:HOST:PORT");
 }
 
-net
-  .createServer((c) => {
-    const u = connect();
-    c.pipe(u).pipe(c);
-    u.on("error", () => c.destroy());
-    c.on("error", () => u.destroy());
-  })
-  .listen(port, host, () => console.error(`cortadis bridge ${listen} -> ${upstream}`));
+bridge(
+  process.env.CORTADIS_BRIDGE_LISTEN || "0.0.0.0:3128",
+  process.env.CORTADIS_BRIDGE_UPSTREAM || "",
+);
+if (process.env.CORTADIS_BRIDGE_MCP_LISTEN) {
+  bridge(process.env.CORTADIS_BRIDGE_MCP_LISTEN, process.env.CORTADIS_BRIDGE_MCP_UPSTREAM || "");
+}

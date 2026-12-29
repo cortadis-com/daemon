@@ -32,7 +32,7 @@ fn usage() -> String {
         "\
 usage: {bin} [--service] [--version] [--help]
        {pad} service install [--exe PATH] | uninstall [--wipe] | status | restart
-       {pad} mcp-stdio   (run by a harness: Cortadis tools over stdio)
+       {pad} mcp-stdio   (run by a harness: Cortadis tools over stdio; --socket PATH in a sandbox)
        {pad} acp
 
 Runs the Cortadis daemon in the foreground. Usually started by the login
@@ -100,7 +100,7 @@ pub fn main() -> ExitCode {
         Some("--service") if args.len() == 1 => in_service = true,
         Some("service") => return service_cmd(&args[1..]),
         Some("mcp-stdio") => {
-            return match mcp::stdio() {
+            return match mcp::stdio(&args[1..]) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("cortadisd mcp-stdio: {e}");

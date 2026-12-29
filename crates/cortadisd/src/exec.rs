@@ -93,6 +93,7 @@ mod unix {
             mut cmd,
             guard,
             info: sandbox_info,
+            ..
         } = {
             let mut env_keys: Vec<String> = p.env.keys().cloned().collect();
             if p.tty {
@@ -101,6 +102,7 @@ mod unix {
             let opts = sandbox::Opts {
                 tty: p.tty,
                 env_keys,
+                ..Default::default()
             };
             sandbox::command(d, &spec, &workdir, &argv, &opts)?
         };

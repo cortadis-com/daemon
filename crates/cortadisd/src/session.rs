@@ -549,7 +549,7 @@ fn open(
     let mcp: Vec<acp::McpServer> = s
         .mcp
         .iter()
-        .map(|m| m.server(caps.mcp_capabilities.http))
+        .filter_map(|m| m.server(caps.mcp_capabilities.http))
         .collect();
     match sid {
         Some(sid) if caps.session_capabilities.resume.is_some() => {

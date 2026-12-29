@@ -12,8 +12,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::process::Command;
 
 use common::*;
 use cortadis_daemon_protocol::agent::*;
@@ -21,48 +20,8 @@ use cortadis_daemon_protocol::base64;
 use cortadis_daemon_protocol::client::Client;
 use cortadis_daemon_protocol::exec::*;
 use cortadis_daemon_protocol::methods::*;
-use cortadisd::sandbox::vm;
 
 const SECRET: &str = "BEGIN-FAKE-PRIVATE-KEY";
-
-fn docker_ok() -> bool {
-    static OK: OnceLock<bool> = OnceLock::new();
-    *OK.get_or_init(|| {
-        let up = Command::new("docker")
-            .args(["info", "--format", "{{.ServerVersion}}"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !up {
-            eprintln!("docker is not available: skipping the tier 2 tests");
-            return false;
-        }
-        // Build the runner image once, instead of every test's helper.
-        let tag = vm::image_tag();
-        let have = Command::new("docker")
-            .args(["image", "inspect", &tag])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !have {
-            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("runner-image");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("Dockerfile"), vm::DOCKERFILE).unwrap();
-            std::fs::write(dir.join("bridge.js"), vm::BRIDGE_JS).unwrap();
-            std::fs::write(dir.join("init.sh"), vm::INIT_SH).unwrap();
-            let st = Command::new("docker")
-                .args(["build", "-q", "-t", &tag])
-                .arg(&dir)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(st.success(), "building the runner image failed");
-        }
-        true
-    })
-}
 
 macro_rules! need_docker {
     () => {

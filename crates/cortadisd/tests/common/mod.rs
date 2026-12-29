@@ -220,3 +220,44 @@ pub fn wait_for<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
         std::thread::sleep(Duration::from_millis(25));
     }
 }
+
+/// A working `docker` with the runner image built (once per test run);
+/// false, said once, when there is none.
+pub fn docker_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let up = Command::new("docker")
+            .args(["info", "--format", "{{.ServerVersion}}"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !up {
+            eprintln!("docker is not available: skipping the tier 2 tests");
+            return false;
+        }
+        // Build the runner image once, instead of every test's helper.
+        let tag = cortadisd::sandbox::vm::image_tag();
+        let have = Command::new("docker")
+            .args(["image", "inspect", &tag])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have {
+            let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("runner-image");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Dockerfile"), cortadisd::sandbox::vm::DOCKERFILE).unwrap();
+            std::fs::write(dir.join("bridge.js"), cortadisd::sandbox::vm::BRIDGE_JS).unwrap();
+            std::fs::write(dir.join("init.sh"), cortadisd::sandbox::vm::INIT_SH).unwrap();
+            let st = Command::new("docker")
+                .args(["build", "-q", "-t", &tag])
+                .arg(&dir)
+                .stdout(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "building the runner image failed");
+        }
+        true
+    })
+}

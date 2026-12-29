@@ -3,12 +3,14 @@
 # cortadis-runner:<content hash> and keeps it. Harness sessions and
 # `cortadis exec` shells run inside a container made from it.
 #
-# Debian trixie: a glibc new enough for binaries built on current distros.
+# Debian trixie: a glibc new enough for binaries built on current distros
+# (on Linux the daemon binary is mounted in for the Cortadis tools shim,
+# `cortadisd mcp-stdio`; it links libdbus for the keychain).
 FROM node:24-trixie-slim
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      git ca-certificates curl openssh-client ripgrep procps less \
+      git ca-certificates curl openssh-client ripgrep procps less libdbus-1-3 \
  && rm -rf /var/lib/apt/lists/*
 
 # The ACP shims the daemon drives. Each bundles its harness.
