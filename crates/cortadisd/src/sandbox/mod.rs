@@ -208,6 +208,12 @@ pub fn command(
         cmd.env("NODE_USE_ENV_PROXY", "1")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy");
+        // The MCP proxy is on loopback, not behind the allowlist proxy. The
+        // sandbox still allows only the listed loopback ports.
+        if d.mcp.port().is_some() {
+            cmd.env("NO_PROXY", "127.0.0.1,localhost")
+                .env("no_proxy", "127.0.0.1,localhost");
+        }
     }
     if host_limits {
         info.notes.extend(limits(&mut cmd, &spec.limits));
@@ -371,6 +377,10 @@ fn process(
         None
     };
     pol.proxy_port = proxy.as_ref().map(|p| p.port);
+    // The MCP proxy, for Cortadis tools (network = allowlist; none stays none).
+    if spec.network == Network::Allowlist {
+        pol.loopback_ports.extend(d.mcp.port());
+    }
     let (argv, backend, notes) = wrap(&pol, argv)?;
     Ok(Prepared {
         argv,

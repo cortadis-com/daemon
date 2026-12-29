@@ -49,6 +49,9 @@ pub struct Start {
     pub sandbox: crate::sandbox::Guard,
     /// The folder's git settings when a sandboxed session started.
     pub git_before: Option<Vec<String>>,
+    /// The session's Cortadis tools (the local MCP proxy); the secret stops
+    /// working when the session ends.
+    pub mcp: Option<crate::mcp::Registration>,
 }
 
 enum Phase {
@@ -515,6 +518,11 @@ fn open(
     caps: &acp::AgentCapabilities,
     sid: Option<String>,
 ) -> oneshot::Receiver<Reply> {
+    let mcp: Vec<acp::McpServer> = s
+        .mcp
+        .iter()
+        .map(|m| m.server(caps.mcp_capabilities.http))
+        .collect();
     match sid {
         Some(sid) if caps.session_capabilities.resume.is_some() => {
             *phase = Phase::Opening {
@@ -523,7 +531,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_RESUME,
-                &acp::ResumeSessionRequest::new(sid, s.workdir.clone()),
+                &acp::ResumeSessionRequest::new(sid, s.workdir.clone()).mcp_servers(mcp),
             )
         }
         Some(sid) if caps.load_session => {
@@ -533,7 +541,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_LOAD,
-                &acp::LoadSessionRequest::new(sid, s.workdir.clone()),
+                &acp::LoadSessionRequest::new(sid, s.workdir.clone()).mcp_servers(mcp),
             )
         }
         _ => {
@@ -543,7 +551,7 @@ fn open(
             };
             peer.request(
                 method::SESSION_NEW,
-                &acp::NewSessionRequest::new(s.workdir.clone()),
+                &acp::NewSessionRequest::new(s.workdir.clone()).mcp_servers(mcp),
             )
         }
     }

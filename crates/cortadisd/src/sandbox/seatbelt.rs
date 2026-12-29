@@ -119,3 +119,27 @@ pub fn wrap(p: &Policy, argv: &[String]) -> Vec<String> {
     v.extend(argv.iter().cloned());
     v
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortadis_daemon_protocol::agent::Network;
+
+    #[test]
+    fn listed_loopback_ports_are_reachable_with_allowlist_only() {
+        let profile_for = |network| {
+            profile(&Policy {
+                workdir: "/tmp/w".into(),
+                network,
+                proxy_port: Some(4000),
+                loopback_ports: vec![4242],
+                ..Policy::default()
+            })
+        };
+        let allow = "(allow network-outbound (remote ip \"localhost:4242\"))";
+        let s = profile_for(Network::Allowlist);
+        assert!(s.contains("(deny network*)") && s.contains(allow), "{s}");
+        let s = profile_for(Network::None);
+        assert!(s.contains("(deny network*)") && !s.contains(allow), "{s}");
+    }
+}
