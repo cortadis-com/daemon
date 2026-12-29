@@ -42,7 +42,7 @@ getrandom = "0.3"
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 dirs = "6"
 # Socket frames and IDs shared with the Cortadis server (Round Table Protocol).
-rtp = { package = "round-table-protocol", git = "https://github.com/cortadis-com/rtp", rev = "55836553a0d63964d24749b18c7240799da7dbff" }
+rtp = { package = "round-table-protocol", version = "0.3" }
 
 [dev-dependencies]
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
