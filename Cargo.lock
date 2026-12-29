@@ -579,7 +579,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1409,7 +1409,8 @@ dependencies = [
 [[package]]
 name = "round-table-protocol"
 version = "0.3.0"
-source = "git+https://github.com/cortadis-com/rtp?rev=55836553a0d63964d24749b18c7240799da7dbff#55836553a0d63964d24749b18c7240799da7dbff"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e17bd15efe4e065d00094473a02f4d18b6fa0b4f6f2d8c407db403faa93df83"
 dependencies = [
  "chrono",
  "schemars 1.2.3",
@@ -1742,7 +1743,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1816,7 +1817,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2049,7 +2050,7 @@ checksum = "f2f6fb2847f6742cd76af783a2a2c49e9375d0a111c7bef6f71cd9e738c72d6e"
 dependencies = [
  "memoffset",
  "tempfile",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
