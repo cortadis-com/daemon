@@ -9,8 +9,16 @@ use cortadis_daemon_protocol::client::Client;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// The daemon binary of this build's flavor.
+#[cfg(not(feature = "dev"))]
 pub fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_cortadisd")
+}
+
+/// The daemon binary of this build's flavor.
+#[cfg(feature = "dev")]
+pub fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cortadisd-dev")
 }
 
 /// A scratch CORTADIS_HOME, removed on drop.

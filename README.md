@@ -126,11 +126,33 @@ Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outsid
 
 The unit runs `cortadisd --service`, which waits for the instance lock instead of refusing to start, so installing from a foreground daemon hands over cleanly when that daemon exits. The unit passes `CORTADIS_HOME` (and `CORTADIS_SOCKET` if overridden) so the service uses the same folder. Its own stdout and stderr go to `logs/service.log`; daemon logs stay in `logs/daemon.log`. Uninstalling from inside the service's daemon replies first, then stops it.
 
+## Production and development builds
+
+One cargo feature, `dev` (off by default), picks which Cortadis a build is for. Everything that differs is one `Flavor` constant in the protocol crate (`cortadis_daemon_protocol::paths::FLAVOR`, defined in `flavor.rs`), so the CLI and the desktop app use the same names.
+
+| | production (default) | development (`--features dev`) |
+| --- | --- | --- |
+| Binary | `cortadisd` | `cortadisd-dev` |
+| Endpoints | cortadis.com (`api.cortadis.com`, `ws.cortadis.com`) | cortadis.dev (`api.cortadis.dev`, `wss.cortadis.dev`) |
+| Folder (socket, state, logs, agents, worktrees) | `~/.config/cortadis` | `~/.config/cortadis-dev` |
+| Keychain service | `cortadis` | `cortadis-dev` |
+| launchd label | `com.cortadis.daemon` | `com.cortadis.daemon.dev` |
+| systemd user unit | `cortadis-daemon.service` | `cortadis-daemon-dev.service` |
+| CLI it pairs with | `cortadis` | `cortadis-dev` |
+
+```
+cargo build --release -p cortadisd                                  # target/release/cortadisd
+cargo build --release -p cortadisd --features dev --bin cortadisd-dev   # target/release/cortadisd-dev
+```
+
+The two can be installed and run side by side; they share nothing. The development values are only compiled in with the feature: CI checks the production release binary has no `cortadis.dev` (or other dev name) in it (`scripts/check-production.sh`), and releases are built without the feature. A `--features dev` build also produces a `cortadisd` file (cargo builds every target); it refuses to run and points at `cortadisd-dev`. The environment variables (`CORTADIS_HOME`, `CORTADIS_SOCKET`, ...) are the same in both; only their defaults differ.
+
 ## Development
 
 ```
 cargo test --workspace
-cargo build --release -p cortadisd && scripts/budget.sh
+cargo test --workspace --features dev
+cargo build --release -p cortadisd && scripts/budget.sh && scripts/check-production.sh
 ```
 
 Tests drive sessions against `crates/fake-acp-agent`, a scripted ACP agent built on demand by the test helpers (no model calls): prompts, streaming, permission requests answered, timed out and cancelled, cancel, resume, version drift.

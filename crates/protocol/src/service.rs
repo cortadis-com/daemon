@@ -6,10 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
-/// launchd label and file stem of the plist.
-pub const LAUNCHD_LABEL: &str = "com.cortadis.daemon";
+/// launchd label and file stem of the plist (per [`crate::flavor`]).
+pub const LAUNCHD_LABEL: &str = crate::FLAVOR.launchd_label;
 /// systemd user unit name.
-pub const SYSTEMD_UNIT: &str = "cortadis-daemon.service";
+pub const SYSTEMD_UNIT: &str = crate::FLAVOR.systemd_unit;
+/// Windows service name.
+pub const WINDOWS_SERVICE: &str = crate::FLAVOR.windows_service;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

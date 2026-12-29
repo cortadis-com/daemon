@@ -8,6 +8,20 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# The development build, `cortadisd-dev`: cortadis.dev, ~/.config/cortadis-dev,
+# keychain service "cortadis-dev", its own launchd label and systemd unit.
+dev = ["cortadis-daemon-protocol/dev"]
+
+[[bin]]
+name = "cortadisd"
+path = "src/main.rs"
+
+[[bin]]
+name = "cortadisd-dev"
+path = "src/bin/cortadisd-dev.rs"
+required-features = ["dev"]
+
 [dependencies]
 cortadis-daemon-protocol.workspace = true
 serde.workspace = true

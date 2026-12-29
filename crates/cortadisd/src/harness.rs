@@ -547,7 +547,7 @@ pub fn initialize_request() -> agent_client_protocol_schema::v1::InitializeReque
     use agent_client_protocol_schema::ProtocolVersion;
     use agent_client_protocol_schema::v1 as acp;
     acp::InitializeRequest::new(ProtocolVersion::V1).client_info(acp::Implementation::new(
-        "cortadisd",
+        cortadis_daemon_protocol::FLAVOR.daemon_bin,
         env!("CARGO_PKG_VERSION"),
     ))
 }

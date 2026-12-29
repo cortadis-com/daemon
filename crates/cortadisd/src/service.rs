@@ -1,11 +1,13 @@
 //! The per-user login service (#10).
 //!
 //! - macOS: a launchd LaunchAgent at
-//!   `~/Library/LaunchAgents/com.cortadis.daemon.plist`, `KeepAlive`, with
+//!   `~/Library/LaunchAgents/com.cortadis.daemon.plist` (`.dev.plist` for
+//!   `cortadisd-dev`), `KeepAlive`, with
 //!   `ProcessType Background` and `LowPriorityIO` so App Nap and Low Power
 //!   Mode can throttle it.
 //! - Linux: a systemd user unit at
-//!   `$XDG_CONFIG_HOME/systemd/user/cortadis-daemon.service`, managed with
+//!   `$XDG_CONFIG_HOME/systemd/user/cortadis-daemon.service`
+//!   (`cortadis-daemon-dev.service` for `cortadisd-dev`), managed with
 //!   `systemctl --user`.
 //! - Windows: a stub until the named pipe transport exists.
 //!
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use cortadis_daemon_protocol::paths::Paths;
 use cortadis_daemon_protocol::service::{
-    LAUNCHD_LABEL, SYSTEMD_UNIT, ServiceManager, ServiceStatus,
+    LAUNCHD_LABEL, SYSTEMD_UNIT, ServiceManager, ServiceStatus, WINDOWS_SERVICE,
 };
 
 /// What a command printed and how it exited.
@@ -143,7 +145,7 @@ impl ServiceEnv {
         match self.manager {
             ServiceManager::Launchd => LAUNCHD_LABEL,
             ServiceManager::Systemd => SYSTEMD_UNIT,
-            ServiceManager::Windows => "CortadisDaemon",
+            ServiceManager::Windows => WINDOWS_SERVICE,
         }
     }
 
@@ -571,6 +573,13 @@ fn unit_exe(manager: ServiceManager, unit: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Test expectations are written for production; the same with this
+    /// build's flavor's launchd label and systemd unit.
+    fn n(s: &str) -> String {
+        s.replace("com.cortadis.daemon", LAUNCHD_LABEL)
+            .replace("cortadis-daemon.service", SYSTEMD_UNIT)
+    }
+
     use super::*;
     use std::collections::VecDeque;
     use std::sync::Mutex;
@@ -652,7 +661,7 @@ mod tests {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.cortadis.daemon</string>
+    <string>{LAUNCHD_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Apps/A&amp;B/cortadisd</string>
@@ -689,7 +698,7 @@ mod tests {
         assert_eq!(
             e.unit_path(),
             tmp.0
-                .join("home/Library/LaunchAgents/com.cortadis.daemon.plist")
+                .join(n("home/Library/LaunchAgents/com.cortadis.daemon.plist"))
         );
     }
 
@@ -741,12 +750,12 @@ WantedBy=default.target
         assert_eq!(
             e.unit_path(),
             tmp.0
-                .join("home/.config/systemd/user/cortadis-daemon.service")
+                .join(n("home/.config/systemd/user/cortadis-daemon.service"))
         );
         e.xdg_config_home = Some(tmp.0.join("xdg"));
         assert_eq!(
             e.unit_path(),
-            tmp.0.join("xdg/systemd/user/cortadis-daemon.service")
+            tmp.0.join(n("xdg/systemd/user/cortadis-daemon.service"))
         );
     }
 
@@ -768,10 +777,10 @@ WantedBy=default.target
         assert_eq!(
             r.calls(),
             vec![
-                "launchctl print gui/501/com.cortadis.daemon".to_string(),
-                "launchctl enable gui/501/com.cortadis.daemon".into(),
+                n("launchctl print gui/501/com.cortadis.daemon").to_string(),
+                n("launchctl enable gui/501/com.cortadis.daemon"),
                 format!("launchctl bootstrap gui/501 {plist}"),
-                "launchctl print gui/501/com.cortadis.daemon".into(),
+                n("launchctl print gui/501/com.cortadis.daemon"),
             ]
         );
         assert_eq!(std::fs::read_to_string(&plist).unwrap(), launchd_plist(&e));
@@ -779,7 +788,7 @@ WantedBy=default.target
         assert_eq!(st.pid, Some(4242));
         assert_eq!(st.exe.as_deref(), Some("/opt/cortadis/bin/cortadisd"));
         assert_eq!(st.manager, ServiceManager::Launchd);
-        assert_eq!(st.name, "com.cortadis.daemon");
+        assert_eq!(st.name, n("com.cortadis.daemon"));
 
         // Reinstall while loaded: bootout first.
         let r = FakeRunner::default();
@@ -787,7 +796,7 @@ WantedBy=default.target
         install(&e, &r, false).unwrap();
         assert_eq!(
             r.calls()[1],
-            "launchctl bootout gui/501/com.cortadis.daemon"
+            n("launchctl bootout gui/501/com.cortadis.daemon")
         );
 
         // From inside the service: no reload.
@@ -802,7 +811,7 @@ WantedBy=default.target
         restart(&e, &r).unwrap();
         assert_eq!(
             r.calls()[0],
-            "launchctl kickstart -k gui/501/com.cortadis.daemon"
+            n("launchctl kickstart -k gui/501/com.cortadis.daemon")
         );
 
         let r = FakeRunner::default();
@@ -812,9 +821,9 @@ WantedBy=default.target
         assert_eq!(
             r.calls(),
             vec![
-                "launchctl print gui/501/com.cortadis.daemon",
-                "launchctl bootout gui/501/com.cortadis.daemon",
-                "launchctl print gui/501/com.cortadis.daemon",
+                n("launchctl print gui/501/com.cortadis.daemon"),
+                n("launchctl bootout gui/501/com.cortadis.daemon"),
+                n("launchctl print gui/501/com.cortadis.daemon"),
             ]
         );
         assert!(!st.installed && !st.loaded && !st.running);
@@ -823,7 +832,7 @@ WantedBy=default.target
             stop_command(&e),
             Some((
                 "launchctl".into(),
-                args(&["bootout", "gui/501/com.cortadis.daemon"])
+                args(&["bootout", &n("gui/501/com.cortadis.daemon")])
             ))
         );
     }
@@ -855,10 +864,12 @@ WantedBy=default.target
         assert_eq!(
             r.calls(),
             vec![
-                "systemctl --user daemon-reload",
-                "systemctl --user enable cortadis-daemon.service",
-                "systemctl --user restart cortadis-daemon.service",
-                "systemctl --user show cortadis-daemon.service --property=UnitFileState,ActiveState,MainPID",
+                "systemctl --user daemon-reload".to_string(),
+                n("systemctl --user enable cortadis-daemon.service"),
+                n("systemctl --user restart cortadis-daemon.service"),
+                n(
+                    "systemctl --user show cortadis-daemon.service --property=UnitFileState,ActiveState,MainPID"
+                ),
             ]
         );
         assert_eq!(
@@ -880,7 +891,7 @@ WantedBy=default.target
         restart(&e, &r).unwrap();
         assert_eq!(
             r.calls()[0],
-            "systemctl --user restart cortadis-daemon.service"
+            n("systemctl --user restart cortadis-daemon.service")
         );
 
         let r = FakeRunner::default();
@@ -892,8 +903,8 @@ WantedBy=default.target
         assert_eq!(
             &r.calls()[..2],
             &[
-                "systemctl --user disable --now cortadis-daemon.service",
-                "systemctl --user daemon-reload",
+                n("systemctl --user disable --now cortadis-daemon.service"),
+                "systemctl --user daemon-reload".to_string(),
             ]
         );
         assert!(!st.installed && !st.loaded && !st.running);
@@ -904,16 +915,49 @@ WantedBy=default.target
         let st = uninstall(&e, &r, true).unwrap();
         assert_eq!(
             r.calls()[0],
-            "systemctl --user disable cortadis-daemon.service"
+            n("systemctl --user disable cortadis-daemon.service")
         );
         assert!(st.note.is_some());
         assert_eq!(
             stop_command(&e),
             Some((
                 "systemctl".into(),
-                args(&["--user", "stop", "cortadis-daemon.service"])
+                args(&["--user", "stop", &n("cortadis-daemon.service")])
             ))
         );
+    }
+
+    #[test]
+    fn names_per_flavor() {
+        let tmp = Tmp::new("names");
+        let (label, unit, win) = if cfg!(feature = "dev") {
+            (
+                "com.cortadis.daemon.dev",
+                "cortadis-daemon-dev.service",
+                "CortadisDaemonDev",
+            )
+        } else {
+            (
+                "com.cortadis.daemon",
+                "cortadis-daemon.service",
+                "CortadisDaemon",
+            )
+        };
+        let mut e = env(ServiceManager::Launchd, &tmp);
+        assert_eq!(e.name(), label);
+        assert_eq!(
+            e.unit_path(),
+            tmp.0
+                .join(format!("home/Library/LaunchAgents/{label}.plist"))
+        );
+        e.manager = ServiceManager::Systemd;
+        assert_eq!(e.name(), unit);
+        assert_eq!(
+            e.unit_path(),
+            tmp.0.join(format!("home/.config/systemd/user/{unit}"))
+        );
+        e.manager = ServiceManager::Windows;
+        assert_eq!(e.name(), win);
     }
 
     #[test]
