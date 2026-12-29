@@ -1,0 +1,29 @@
+[package]
+name = "cortadisd"
+description = "The Cortadis daemon: runs local agent harnesses as Cortadis agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cortadis-daemon-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log = { version = "0.4", features = ["std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "display"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "sync", "macros", "signal", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }

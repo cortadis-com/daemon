@@ -1,0 +1,75 @@
+//! Shared daemon state.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cortadis_daemon_protocol::events::Event;
+use cortadis_daemon_protocol::paths::Paths;
+use tokio::sync::broadcast;
+
+use crate::config::Config;
+use crate::secrets::SecretStore;
+
+pub struct Daemon {
+    pub paths: Paths,
+    pub config: Config,
+    pub machine: String,
+    pub started_at: SystemTime,
+    pub secrets: Box<dyn SecretStore>,
+    events: broadcast::Sender<Event>,
+    next_id: AtomicU64,
+}
+
+impl Daemon {
+    pub fn new(paths: Paths, config: Config, secrets: Box<dyn SecretStore>) -> Self {
+        let machine = config.machine.clone().unwrap_or_else(hostname);
+        let (events, _) = broadcast::channel(1024);
+        Self {
+            paths,
+            config,
+            machine,
+            started_at: SystemTime::now(),
+            secrets,
+            events,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    pub fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    /// Unique ids for subscriptions, sessions and execs.
+    pub fn next_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn started_unix(&self) -> u64 {
+        self.started_at
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(unix)]
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is valid for buf.len() bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return "localhost".into();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]).into_owned();
+    name.split('.').next().unwrap_or("localhost").to_string()
+}
+
+#[cfg(not(unix))]
+fn hostname() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
+}
