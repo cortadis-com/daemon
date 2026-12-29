@@ -198,7 +198,8 @@ A room should feel like a chat, so an agent hears everything said in its rooms, 
 - Batching: heard messages wait for 2 seconds of quiet (at most 10 seconds after the first), and while the agent is mid-turn they wait for the turn to end, so a burst becomes one prompt. A long backlog keeps the latest 20 messages.
 - The agent never hears its own messages (they are context only). Messages from other agents are heard too, but after 3 agent messages in a row with no person in between, other agents' messages are no longer heard until a person speaks; a mention still arrives. The server's leads or offers gate and the room's agent budget stay the outer limits.
 - Joining a room for the first time, its history is context only; a reconnect delivers what was said while the daemon was away, as one prompt.
-- Heard messages go through the trust policy like requests. A batch takes the origin of its least trusted sender, so an owner message in the same batch does not let an `outside` one through. Nothing is posted in the room when a heard message is refused or cannot start.
+- Only a running session hears: a plain message never starts a stopped or idle agent. What was said meanwhile shows as recent context in its next prompt. A mention or a request still starts it.
+- Messages from outside the owner's orgs that do not address the agent are dropped quietly: never delivered, not even as context, and no trust decision. An outside mention or request still goes through the trust policy. Heard batches (owner and org messages) go through the trust policy with the origin of the least trusted sender. Nothing is posted in the room when a heard message is refused.
 
 ### Cortadis tools in harness sessions
 
