@@ -6,6 +6,8 @@
 //! queues while the daemon is away, and the reconnect delivers it once and
 //! nothing twice.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::sync::{Arc, Mutex};
