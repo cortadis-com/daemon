@@ -183,6 +183,15 @@ pub fn command(
         .env("CORTADIS_AGENT", &spec.name)
         .env("CORTADIS_ISOLATION", spec.isolation.as_str())
         .env("CORTADIS_NETWORK", info.network.as_str());
+    if info.isolation != Isolation::None {
+        // Credentials come only from the spec or a stored harness token,
+        // never from the daemon's own environment.
+        for k in crate::credentials::all_envs(&d.config) {
+            if !spec.env.contains_key(&k) {
+                cmd.env_remove(&k);
+            }
+        }
+    }
     if let Some(port) = host_proxy {
         let url = format!("http://127.0.0.1:{port}");
         for k in [

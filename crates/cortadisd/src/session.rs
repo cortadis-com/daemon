@@ -47,6 +47,8 @@ pub struct Start {
     pub setup_secs: u64,
     /// Kept until the session ends (the allowlist proxy).
     pub sandbox: crate::sandbox::Guard,
+    /// The folder's git settings when a sandboxed session started.
+    pub git_before: Option<Vec<String>>,
 }
 
 enum Phase {
@@ -367,6 +369,12 @@ fn end(
     paused: Option<String>,
 ) {
     let (code, signal) = status.unwrap_or((None, None));
+    if let Some(before) = &s.git_before
+        && let Some(w) = crate::gitguard::check_end(&s.workdir, before)
+    {
+        log::warn!("agent {}: {w}", s.name);
+        agents::session_log(d, &s.name, Some(s.session), OutputStream::Daemon, &w);
+    }
     agents::finish(
         d,
         &s.name,

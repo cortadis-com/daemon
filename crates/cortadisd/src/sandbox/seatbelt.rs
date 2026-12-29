@@ -58,6 +58,9 @@ pub fn profile(p: &Policy) -> String {
     if !carve.is_empty() {
         let _ = writeln!(s, "(deny file-write*{})", subpaths(&carve));
     }
+    for e in &p.deny_write_entry {
+        let _ = writeln!(s, "(deny file-write* (literal {}))", q(e));
+    }
     // `.env*` files outside the workdir and mounts.
     let _ = writeln!(
         s,
@@ -89,6 +92,12 @@ pub fn profile(p: &Policy) -> String {
                     s,
                     "(allow network-outbound (remote ip \"localhost:{port}\"))"
                 );
+                // Local servers the allowlist names (`127.0.0.1:8787`).
+                // Seatbelt cannot tell the sandbox's own listeners apart,
+                // so other local ports stay closed even to them.
+                for lp in &p.loopback_ports {
+                    let _ = writeln!(s, "(allow network-outbound (remote ip \"localhost:{lp}\"))");
+                }
             }
         }
     }

@@ -232,12 +232,25 @@ pub async fn dispatch(
             let mut list = crate::harness::list(&d.config, p.probe, &d.paths.root).await;
             for h in &mut list {
                 h.enabled = d.harness_enabled(&h.name);
+                h.token_stored = h.token_env.is_some() && crate::credentials::stored(d, &h.name);
             }
             ok(list)
         }
         methods::HarnessSet::NAME => {
             let p: cortadis_daemon_protocol::harness::HarnessSetParams = params(p)?;
             ok(harness_set(d, p).await?)
+        }
+        methods::HarnessLogin::NAME => {
+            let p: cortadis_daemon_protocol::harness::HarnessLoginParams = params(p)?;
+            known_harness(d, &p.name)?;
+            crate::credentials::store(d, &p.name, &p.token)?;
+            ok(harness_info(d, &p.name).await)
+        }
+        methods::HarnessLogout::NAME => {
+            let p: cortadis_daemon_protocol::harness::HarnessNameParams = params(p)?;
+            known_harness(d, &p.name)?;
+            crate::credentials::forget(d, &p.name)?;
+            ok(harness_info(d, &p.name).await)
         }
         methods::ServiceInstall::NAME => {
             let p: cortadis_daemon_protocol::service::InstallParams = params(p)?;
@@ -258,20 +271,35 @@ pub async fn dispatch(
     }
 }
 
+fn known_harness(d: &Daemon, name: &str) -> Result<(), RpcError> {
+    if crate::harness::is_known(&d.config, name) {
+        return Ok(());
+    }
+    Err(RpcError::new(
+        codes::NOT_FOUND,
+        format!(
+            "unknown harness {name:?}; known: {}",
+            crate::harness::known(&d.config).join(", ")
+        ),
+    ))
+}
+
+/// One harness as `harness.list` reports it, not probed.
+async fn harness_info(
+    d: &Arc<Daemon>,
+    name: &str,
+) -> cortadis_daemon_protocol::harness::HarnessInfo {
+    let mut info = crate::harness::detect(&d.config, name, false, &d.paths.root).await;
+    info.enabled = d.harness_enabled(name);
+    info.token_stored = info.token_env.is_some() && crate::credentials::stored(d, name);
+    info
+}
+
 async fn harness_set(
     d: &Arc<Daemon>,
     p: cortadis_daemon_protocol::harness::HarnessSetParams,
 ) -> Result<cortadis_daemon_protocol::harness::HarnessInfo, RpcError> {
-    if !crate::harness::is_known(&d.config, &p.name) {
-        return Err(RpcError::new(
-            codes::NOT_FOUND,
-            format!(
-                "unknown harness {:?}; known: {}",
-                p.name,
-                crate::harness::known(&d.config).join(", ")
-            ),
-        ));
-    }
+    known_harness(d, &p.name)?;
     if let Some(enabled) = p.enabled {
         let path = d.paths.config_file();
         let name = p.name.clone();
@@ -294,9 +322,7 @@ async fn harness_set(
             if enabled { "enabled" } else { "disabled" }
         );
     }
-    let mut info = crate::harness::detect(&d.config, &p.name, false, &d.paths.root).await;
-    info.enabled = d.harness_enabled(&p.name);
-    Ok(info)
+    Ok(harness_info(d, &p.name).await)
 }
 
 enum ServiceOp {

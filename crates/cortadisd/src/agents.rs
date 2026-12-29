@@ -322,6 +322,7 @@ fn persist(d: &Daemon, g: &Inner) {
 
 /// Append a line to the agent's session log and publish it.
 pub fn session_log(d: &Daemon, name: &str, session: Option<u64>, stream: OutputStream, line: &str) {
+    let line = &*d.redact.apply(line);
     {
         let mut logs = d.agents.logs.lock().unwrap_or_else(|e| e.into_inner());
         if !logs.contains_key(name) {
@@ -355,6 +356,7 @@ pub fn session_partial(
     stream: OutputStream,
     text: &str,
 ) {
+    let text = &*d.redact.apply(text);
     d.emit(Event::SessionOutput {
         name: name.to_string(),
         session,
@@ -506,6 +508,7 @@ pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentIn
         let mut e = g.map.remove(name).expect("checked above");
         if new.name != name {
             let _ = std::fs::remove_file(spec_path(d, name));
+            crate::gitguard::forget(d, name);
             d.agents
                 .logs
                 .lock()
@@ -953,12 +956,35 @@ fn spawn_session(
         }
     }
     let argv = &argv;
+    let token = crate::credentials::for_session(d, &spec)?;
+    let git_before = if spec.isolation == cortadis_daemon_protocol::agent::Isolation::None {
+        None
+    } else {
+        Some(
+            crate::gitguard::check_start(d, name, &workdir)
+                .map_err(|m| RpcError::new(codes::GIT_CONFIG_CHANGED, m))?,
+        )
+    };
     let session = d.next_id();
     let sandbox::Sandboxed {
         mut cmd,
         guard,
         info: sandbox_info,
-    } = sandbox::command(d, &spec, &workdir, argv, &sandbox::Opts::default())?;
+    } = sandbox::command(
+        d,
+        &spec,
+        &workdir,
+        argv,
+        &sandbox::Opts {
+            // Forwarded by name into a tier 2 container.
+            env_keys: token.iter().map(|(k, _)| k.clone()).collect(),
+            ..Default::default()
+        },
+    )?;
+    // The harness signs in with the stored token, its only credential.
+    if let Some((var, value)) = &token {
+        cmd.env(var, value);
+    }
     cmd.env("CORTADIS_SESSION", session.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1027,6 +1053,7 @@ fn spawn_session(
             120
         },
         sandbox: guard,
+        git_before,
     };
     g.queue.retain(|n| n != name);
     persist(d, g);

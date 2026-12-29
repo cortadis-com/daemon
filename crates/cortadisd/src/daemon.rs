@@ -23,6 +23,8 @@ pub struct Daemon {
     pub machine: String,
     pub started_at: SystemTime,
     pub secrets: Box<dyn SecretStore>,
+    /// Harness tokens, replaced in session output.
+    pub redact: crate::credentials::Redactor,
     pub agents: Agents,
     pub decisions: Decisions,
     /// Runs launchctl / systemctl for `service.*`; tests swap it out.
@@ -45,6 +47,7 @@ impl Daemon {
             machine,
             started_at: SystemTime::now(),
             secrets,
+            redact: Default::default(),
             agents,
             decisions: Decisions::default(),
             service_runner: Box::new(SystemRunner),

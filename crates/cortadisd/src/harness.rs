@@ -357,6 +357,8 @@ fn base_info(config: &Config, name: &str) -> HarnessInfo {
         install_hint: acp.map(|a| a.install.to_string()),
         configured,
         enabled: config.harnesses.get(name).and_then(|h| h.enabled) != Some(false),
+        token_env: crate::credentials::token_env(config, name),
+        token_stored: false,
         note: None,
     }
 }

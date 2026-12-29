@@ -142,6 +142,21 @@ method!(
     harness::HarnessSetParams,
     harness::HarnessInfo
 );
+method!(
+    /// Store the sign-in token sandboxed sessions of a harness get (read
+    /// from stdin by the CLI, never echoed). Returns the harness, not probed.
+    HarnessLogin,
+    "harness.login",
+    harness::HarnessLoginParams,
+    harness::HarnessInfo
+);
+method!(
+    /// Forget a harness's stored token.
+    HarnessLogout,
+    "harness.logout",
+    harness::HarnessNameParams,
+    harness::HarnessInfo
+);
 method!(AgentJoin, "agent.join", agent::RoomParams, AgentInfo);
 method!(AgentLeave, "agent.leave", agent::RoomParams, AgentInfo);
 method!(
@@ -206,6 +221,8 @@ pub const ALL: &[&str] = &[
     AgentCancel::NAME,
     HarnessList::NAME,
     HarnessSet::NAME,
+    HarnessLogin::NAME,
+    HarnessLogout::NAME,
     AgentJoin::NAME,
     AgentLeave::NAME,
     AgentMove::NAME,

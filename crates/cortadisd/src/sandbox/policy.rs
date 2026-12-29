@@ -132,8 +132,14 @@ pub struct Policy {
     pub write_prefix: Vec<PathBuf>,
     /// Readable, never writable (`:ro` mounts). Wins over `write`.
     pub read_only: Vec<PathBuf>,
-    /// Not writable even inside `write` (git hooks). Seatbelt only.
+    /// Not writable even inside `write` (git config and hooks, harness
+    /// settings). Seatbelt and bubblewrap; Landlock cannot carve these out.
     pub deny_write: Vec<PathBuf>,
+    /// This path itself may not be renamed, removed or replaced, though
+    /// what is inside follows the other rules (`.git`, so its config and
+    /// hooks cannot be swapped by moving the folder). Seatbelt only.
+    #[serde(default)]
+    pub deny_write_entry: Vec<PathBuf>,
     /// Neither readable nor writable. Wins over everything, except that a
     /// deny path containing `workdir` still lets `workdir` through.
     pub deny: Vec<PathBuf>,
@@ -142,6 +148,10 @@ pub struct Policy {
     pub network: Network,
     /// The allowlist proxy (`network = allowlist`).
     pub proxy_port: Option<u16>,
+    /// Ports on this machine the allowlist names (`127.0.0.1:8787`),
+    /// reachable directly as well as through the proxy.
+    #[serde(default)]
+    pub loopback_ports: Vec<u16>,
 }
 
 /// Canonical path if it exists, else the path as given.
@@ -195,18 +205,35 @@ pub fn build(spec: &AgentSpec, workdir: &str, m: &Machine) -> Result<Policy, Spe
     let mut p = Policy {
         workdir: workdir.clone(),
         network: spec.network,
+        loopback_ports: if spec.network == Network::Allowlist {
+            super::proxy::loopback_ports(&spec.network_allow)
+        } else {
+            Vec::new()
+        },
         ..Policy::default()
     };
     push(&mut p.write, workdir.clone());
     push(&mut p.env_ok, workdir.clone());
-    // A worktree's git dir lives in the main repository: git needs to write
-    // its index, refs and objects there. Its hooks stay read-only, since they
-    // run outside the sandbox the next time the owner uses git.
-    if let Some(common) = git_common_dir(&workdir) {
-        push(&mut p.deny_write, common.join("hooks"));
-        push(&mut p.write, common);
+    // Git: objects, refs, the index and logs stay writable, so commits,
+    // branches and pushes work (a worktree's git dir lives in the main
+    // repository, which is made writable for that). Config and hooks are
+    // read-only: they run code outside the sandbox the next time the owner
+    // uses git here (core.hooksPath, core.fsmonitor, includeIf, hooks).
+    if let Some(g) = git_dirs(&workdir) {
+        if g.common != g.gitdir || !g.common.starts_with(&workdir) {
+            push(&mut p.write, g.common.clone());
+        }
+        for f in g.protected() {
+            push(&mut p.deny_write, f);
+        }
+        for f in g.entries() {
+            push(&mut p.deny_write_entry, f);
+        }
+    } else {
+        // Not a repository yet: hooks a `git init` here would install stay
+        // out of reach (the config cannot be, or `git init` would fail).
+        push(&mut p.deny_write, workdir.join(".git/hooks"));
     }
-    push(&mut p.deny_write, workdir.join(".git/hooks"));
     for mnt in &spec.mounts {
         let path = canon(Path::new(&mnt.path));
         push(&mut p.env_ok, path.clone());
@@ -253,11 +280,29 @@ pub fn build(spec: &AgentSpec, workdir: &str, m: &Machine) -> Result<Policy, Spe
             push(&mut p.deny, PathBuf::from(s));
         }
     }
-    // A mount of a secret location is the owner opting in to it (for
-    // example `~/Library/Keychains:ro` for a harness that keeps its sign-in
-    // in the Keychain). A mount inside one is refused: mount the location.
+    // A mount of a secret location is the owner opting in to it, which is
+    // discouraged: it hands the agent every credential stored there. A
+    // mount inside one is refused (mount the location), and so is any
+    // Keychain mount: harnesses sign in with a stored token instead.
+    let keychains: Vec<PathBuf> = SYSTEM_SECRETS
+        .iter()
+        .map(PathBuf::from)
+        .chain(home.as_ref().map(|h| canon(&h.join("Library/Keychains"))))
+        .collect();
     for mnt in &spec.mounts {
         let path = canon(Path::new(&mnt.path));
+        if keychains
+            .iter()
+            .any(|k| path.starts_with(k) || k.starts_with(&path))
+        {
+            return Err(SpecError::new(
+                "mounts",
+                format!(
+                    "{} would expose the Keychain, which stays hidden; sandboxed harnesses sign in with a token stored by `cortadis harness login <harness>`",
+                    path.display()
+                ),
+            ));
+        }
         if let Some(d) = p.deny.iter().find(|d| path.starts_with(d) && path != **d) {
             return Err(SpecError::new(
                 "mounts",
@@ -278,18 +323,87 @@ pub fn build(spec: &AgentSpec, workdir: &str, m: &Machine) -> Result<Policy, Spe
     Ok(p)
 }
 
-/// The main repository's git dir when `workdir` is a linked worktree.
-fn git_common_dir(workdir: &Path) -> Option<PathBuf> {
-    let s = std::fs::read_to_string(workdir.join(".git")).ok()?;
+/// Where git keeps a working tree's state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GitDirs {
+    /// `<workdir>/.git`: a folder, or for a linked worktree a file.
+    pub dot_git: PathBuf,
+    /// The repository's git dir (for a worktree `<common>/worktrees/<name>`).
+    pub gitdir: PathBuf,
+    /// The main repository's git dir (the same as `gitdir` unless linked).
+    pub common: PathBuf,
+}
+
+impl GitDirs {
+    pub fn is_worktree(&self) -> bool {
+        self.gitdir != self.common
+    }
+
+    /// Files and folders that make the owner's git run code or read other
+    /// config: read-only inside the sandbox.
+    pub fn protected(&self) -> Vec<PathBuf> {
+        let mut v = vec![
+            self.common.join("config"),
+            self.common.join("config.worktree"),
+            self.common.join("hooks"),
+            // A `commondir` file points git at another repository (and its config).
+            self.common.join("commondir"),
+        ];
+        if self.is_worktree() {
+            v.push(self.dot_git.clone());
+            v.push(self.gitdir.join("config.worktree"));
+            v.push(self.gitdir.join("commondir"));
+            v.push(self.gitdir.join("gitdir"));
+        }
+        v
+    }
+
+    /// Folders that hold protected files and may not be moved aside.
+    pub fn entries(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.common.clone()];
+        if self.is_worktree() {
+            v.push(self.gitdir.clone());
+        } else {
+            v.push(self.dot_git.clone());
+        }
+        v.dedup();
+        v
+    }
+}
+
+/// The git dirs of `workdir` when it is the top of a repository or worktree.
+pub fn git_dirs(workdir: &Path) -> Option<GitDirs> {
+    let dot_git = workdir.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        let gitdir = canon(&dot_git);
+        let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(s) => canon(&gitdir.join(s.trim())),
+            Err(_) => gitdir.clone(),
+        };
+        return Some(GitDirs {
+            dot_git,
+            gitdir,
+            common,
+        });
+    }
+    let s = std::fs::read_to_string(&dot_git).ok()?;
     let gitdir = Path::new(s.strip_prefix("gitdir:")?.trim());
-    let gitdir = if gitdir.is_absolute() {
+    let gitdir = canon(&if gitdir.is_absolute() {
         gitdir.to_path_buf()
     } else {
         workdir.join(gitdir)
+    });
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => canon(&gitdir.join(c.trim())),
+        // <common>/worktrees/<name>
+        Err(_) => canon(gitdir.parent()?.parent()?),
     };
-    // <common>/worktrees/<name>
-    let common = gitdir.parent()?.parent()?;
-    Some(canon(common))
+    Some(GitDirs {
+        dot_git,
+        gitdir,
+        common,
+    })
 }
 
 #[cfg(test)]
@@ -331,7 +445,42 @@ mod tests {
         assert!(p.deny.contains(&home.join(".ssh")));
         assert!(p.deny.contains(&home.join(".env.local")));
         assert!(p.deny.contains(&root.join("cortadis")));
+        // Not a repository: only the hooks folder a `git init` would make.
         assert!(p.deny_write.contains(&work.join(".git/hooks")));
+        assert!(p.deny_write_entry.is_empty());
+
+        // A repository: config and hooks read-only, `.git` not movable.
+        std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+        let p = build(&spec, work.to_str().unwrap(), &m).unwrap();
+        for f in ["config", "config.worktree", "hooks", "commondir"] {
+            assert!(p.deny_write.contains(&work.join(".git").join(f)), "{f}");
+        }
+        assert!(p.deny_write_entry.contains(&work.join(".git")));
+        assert!(!p.write.contains(&work.join(".git")));
+
+        // A linked worktree: the main repository's git dir is writable, its
+        // config, hooks and the worktree's own pointers are not.
+        let wt = home.join("wt");
+        let wtgit = work.join(".git/worktrees/wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wtgit).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wtgit.display())).unwrap();
+        std::fs::write(wtgit.join("commondir"), "../..\n").unwrap();
+        let p = build(&spec, wt.to_str().unwrap(), &m).unwrap();
+        let common = work.join(".git");
+        assert!(p.write.contains(&common));
+        for f in [
+            common.join("config"),
+            common.join("hooks"),
+            common.join("config.worktree"),
+            wtgit.join("config.worktree"),
+            wtgit.join("commondir"),
+            wt.join(".git"),
+        ] {
+            assert!(p.deny_write.contains(&f), "{}", f.display());
+        }
+        assert!(p.deny_write_entry.contains(&common));
+        assert!(p.deny_write_entry.contains(&wtgit));
 
         // Mounting a secret location opts in to it; inside one is refused.
         let mut s2 = spec.clone();
@@ -354,6 +503,15 @@ mod tests {
             build(&s2, work.to_str().unwrap(), &m).unwrap_err().field,
             "mounts"
         );
+
+        // The Keychain is never mountable.
+        s2.mounts = vec![
+            format!("{}:ro", home.join("Library/Keychains").display())
+                .parse()
+                .unwrap(),
+        ];
+        let e = build(&s2, work.to_str().unwrap(), &m).unwrap_err();
+        assert!(e.message.contains("harness login"), "{}", e.message);
 
         // HOME itself, or a parent of it, is refused.
         let e = build(&spec, home.to_str().unwrap(), &m).unwrap_err();

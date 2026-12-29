@@ -1,12 +1,18 @@
 //! The allowlist proxy: a small HTTP proxy on 127.0.0.1 that a sandboxed
 //! process with `network = allowlist` must go through (the sandbox lets it
 //! reach only this port). `CONNECT host:port` tunnels and plain
-//! `GET http://host/...` requests pass when the host is on the agent's
-//! allowlist; anything else gets 403. One listener per sandboxed process,
-//! closed with it. Purely event driven: no timers while idle.
+//! `GET http://host/...` requests pass when the host (and port, for a
+//! `host:port` entry) is on the agent's allowlist; anything else gets 403.
+//! This machine (loopback, or any name resolving to it) is reachable only
+//! on ports named by a loopback `host:port` entry, so `*` never opens it.
+//! One listener per sandboxed process, closed with it. Purely event
+//! driven: no timers while idle.
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
+
+use cortadis_daemon_protocol::agent::{is_local_ip, is_loopback_host, split_allow};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -74,21 +80,49 @@ pub fn start_unix(agent: &str, allow: Vec<String>, path: &std::path::Path) -> io
     Ok(Proxy { port: 0, task })
 }
 
-/// `host` matches `example.com` exactly, `*.example.com` for subdomains,
-/// or `*` for anything.
-pub fn allowed(host: &str, allow: &[String]) -> bool {
+/// `host` against one pattern: `example.com` exactly, `*.example.com`
+/// for subdomains, or `*` for anything.
+fn host_matches(host: &str, pat: &str) -> bool {
+    if pat == "*" {
+        true
+    } else if let Some(suffix) = pat.strip_prefix("*.") {
+        host.len() > suffix.len() + 1
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+    } else {
+        host == pat
+    }
+}
+
+/// `host:port` passes the allowlist. Entries are a host pattern (any port)
+/// or `pattern:port`. Loopback passes only on loopback `host:port` entries.
+pub fn allowed(host: &str, port: u16, allow: &[String]) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_loopback_host(&host) {
+        return loopback_allowed(port, allow);
+    }
     allow.iter().any(|a| {
-        if a == "*" {
-            true
-        } else if let Some(suffix) = a.strip_prefix("*.") {
-            host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
-        } else {
-            host == a.as_str()
-        }
+        split_allow(a).is_some_and(|(pat, p)| {
+            p.is_none_or(|p| p == port) && host_matches(&host, &pat.to_ascii_lowercase())
+        })
     })
+}
+
+/// Ports on this machine the allowlist names (`127.0.0.1:8787`, `localhost:3000`).
+pub fn loopback_ports(allow: &[String]) -> Vec<u16> {
+    let mut v: Vec<u16> = allow
+        .iter()
+        .filter_map(|a| split_allow(a))
+        .filter(|(h, _)| is_loopback_host(h))
+        .filter_map(|(_, p)| p)
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn loopback_allowed(port: u16, allow: &[String]) -> bool {
+    loopback_ports(allow).contains(&port)
 }
 
 /// Split `host:port` (with `[v6]:port`), defaulting the port.
@@ -189,17 +223,46 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         (h, p, Some(out))
     };
 
-    if !allowed(&host, &allow) {
+    if !allowed(&host, port, &allow) {
         log::info!("agent {agent}: proxy refused {host}:{port} (not in the network allowlist)");
         return reply(
             &mut client,
             "403 Forbidden",
-            &format!("cortadis: {host} is not in this agent's network allowlist\n"),
+            &format!("cortadis: {host}:{port} is not in this agent's network allowlist\n"),
         )
         .await;
     }
-    let upstream =
-        tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port))).await;
+    // Resolve once and connect to what was checked, so a name that
+    // resolves to this machine cannot reach unlisted local ports.
+    let addrs: Vec<SocketAddr> = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(a)) => a.collect(),
+        Ok(Err(e)) => {
+            return reply(
+                &mut client,
+                "502 Bad Gateway",
+                &format!("cortadis: {host}: {e}\n"),
+            )
+            .await;
+        }
+        Err(_) => return reply(&mut client, "504 Gateway Timeout", "").await,
+    };
+    if addrs.iter().any(|a| is_local_ip(a.ip())) && !loopback_allowed(port, &allow) {
+        log::info!("agent {agent}: proxy refused {host}:{port} (resolves to this machine)");
+        return reply(
+            &mut client,
+            "403 Forbidden",
+            &format!(
+                "cortadis: {host} resolves to this machine; only ports listed as 127.0.0.1:PORT in network_allow are reachable\n"
+            ),
+        )
+        .await;
+    }
+    let upstream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addrs[..])).await;
     let mut upstream = match upstream {
         Ok(Ok(u)) => u,
         Ok(Err(e)) => {
@@ -233,14 +296,32 @@ mod tests {
     #[test]
     fn matching() {
         let a = vec!["example.com".to_string(), "*.anthropic.com".to_string()];
-        assert!(allowed("example.com", &a));
-        assert!(allowed("Example.COM.", &a));
-        assert!(!allowed("www.example.com", &a));
-        assert!(!allowed("badexample.com", &a));
-        assert!(allowed("api.anthropic.com", &a));
-        assert!(!allowed("anthropic.com", &a));
-        assert!(!allowed("evilanthropic.com", &a));
-        assert!(allowed("anything", &["*".to_string()]));
+        assert!(allowed("example.com", 443, &a));
+        assert!(allowed("Example.COM.", 80, &a));
+        assert!(!allowed("www.example.com", 443, &a));
+        assert!(!allowed("badexample.com", 443, &a));
+        assert!(allowed("api.anthropic.com", 443, &a));
+        assert!(!allowed("anthropic.com", 443, &a));
+        assert!(!allowed("evilanthropic.com", 443, &a));
+        let star = vec!["*".to_string()];
+        assert!(allowed("anything", 443, &star));
+        // Loopback only on named ports, never through `*` or a bare host.
+        assert!(!allowed("localhost", 8787, &star));
+        assert!(!allowed("127.0.0.1", 8787, &star));
+        let l = vec![
+            "127.0.0.1:8787".to_string(),
+            "localhost".to_string(),
+            "example.org:8443".to_string(),
+        ];
+        assert!(allowed("127.0.0.1", 8787, &l));
+        assert!(allowed("localhost", 8787, &l));
+        assert!(allowed("[::1]".trim_matches(['[', ']']), 8787, &l));
+        assert!(!allowed("127.0.0.1", 8788, &l));
+        assert!(!allowed("localhost", 22, &l));
+        assert!(!allowed("0.0.0.0", 22, &l));
+        assert!(allowed("example.org", 8443, &l));
+        assert!(!allowed("example.org", 443, &l));
+        assert_eq!(loopback_ports(&l), vec![8787]);
         assert_eq!(host_port("a.b:8080", 443), Some(("a.b".into(), 8080)));
         assert_eq!(host_port("a.b", 443), Some(("a.b".into(), 443)));
         assert_eq!(host_port("[::1]:9", 443), Some(("::1".into(), 9)));
