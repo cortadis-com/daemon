@@ -61,6 +61,13 @@ pub fn fake_config(extra: &str) -> String {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/fake-harness.sh"
     );
+    // CI runners have few cores; tests that need the cap set it themselves.
+    let cap = if extra.contains("max_running") {
+        ""
+    } else {
+        "max_running = 16\n"
+    };
+    let extra = format!("{cap}{extra}");
     format!(
         "restart_backoff_ms = 50\nrestart_backoff_max_ms = 200\nstop_grace_ms = 1000\n{extra}\n[harnesses.fake]\ncommand = [\"/bin/sh\", \"{script}\"]\n"
     )

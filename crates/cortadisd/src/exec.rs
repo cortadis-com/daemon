@@ -329,7 +329,7 @@ mod unix {
                 &mut s,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut ws,
+                &raw mut ws,
             )
         };
         if rc != 0 {
