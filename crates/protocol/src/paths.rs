@@ -1,10 +1,16 @@
 //! Where the daemon keeps its files and its socket.
 //!
 //! Everything lives in one folder: `$CORTADIS_HOME`, else
-//! `$XDG_CONFIG_HOME/cortadis`, else `~/.config/cortadis` on Unix and the
+//! `$XDG_CONFIG_HOME/<dir>`, else `~/.config/<dir>` on Unix and the
 //! platform config dir on Windows. `$CORTADIS_SOCKET` overrides the socket.
+//! `<dir>` is `cortadis`, or `cortadis-dev` in a `dev` build ([`FLAVOR`]), so
+//! the two builds never share a socket, state, logs or worktrees.
 
 use std::path::{Path, PathBuf};
+
+#[cfg(feature = "dev")]
+pub use crate::flavor::DEVELOPMENT;
+pub use crate::flavor::{FLAVOR, Flavor, PRODUCTION};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
@@ -63,13 +69,13 @@ fn default_root() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").filter(|x| !x.is_empty()) {
-            return Some(PathBuf::from(x).join("cortadis"));
+            return Some(PathBuf::from(x).join(FLAVOR.dir_name));
         }
-        dirs::home_dir().map(|h| h.join(".config").join("cortadis"))
+        dirs::home_dir().map(|h| h.join(".config").join(FLAVOR.dir_name))
     }
     #[cfg(not(unix))]
     {
-        dirs::config_dir().map(|c| c.join("cortadis"))
+        dirs::config_dir().map(|c| c.join(FLAVOR.dir_name))
     }
 }
 
@@ -81,7 +87,7 @@ fn default_socket(root: &Path) -> PathBuf {
 #[cfg(not(unix))]
 fn default_socket(_root: &Path) -> PathBuf {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
-    PathBuf::from(format!(r"\\.\pipe\cortadis-daemon-{user}"))
+    PathBuf::from(format!(r"\\.\pipe\{}-{user}", FLAVOR.pipe_prefix))
 }
 
 #[cfg(test)]
@@ -95,5 +101,20 @@ mod tests {
         assert_eq!(p.agents_dir(), PathBuf::from("/tmp/c/agents"));
         #[cfg(unix)]
         assert_eq!(p.socket, PathBuf::from("/tmp/c/daemon.sock"));
+    }
+
+    /// The default folder is per flavor: `~/.config/cortadis` or
+    /// `~/.config/cortadis-dev`.
+    #[cfg(unix)]
+    #[test]
+    fn default_folder_per_flavor() {
+        let root = default_root().unwrap();
+        let want = if cfg!(feature = "dev") {
+            "cortadis-dev"
+        } else {
+            "cortadis"
+        };
+        assert_eq!(root.file_name().unwrap(), want);
+        assert_eq!(FLAVOR.dir_name, want);
     }
 }

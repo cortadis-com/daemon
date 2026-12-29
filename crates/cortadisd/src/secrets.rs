@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-pub const SERVICE: &str = "cortadis";
+/// "cortadis", or "cortadis-dev" in a `dev` build.
+pub const SERVICE: &str = cortadis_daemon_protocol::FLAVOR.keychain_service;
 
 #[derive(Debug)]
 pub struct SecretError(pub String);
@@ -33,7 +34,7 @@ pub fn open(kind: &str) -> Result<Box<dyn SecretStore>, String> {
     }
 }
 
-/// The OS keychain, under service "cortadis".
+/// The OS keychain, under [`SERVICE`].
 pub struct KeyringStore;
 
 impl KeyringStore {
@@ -108,5 +109,15 @@ mod tests {
         s.delete("agent:a").unwrap();
         assert_eq!(s.get("agent:a").unwrap(), None);
         assert!(open("bogus").is_err());
+    }
+
+    #[test]
+    fn keychain_service_per_flavor() {
+        let want = if cfg!(feature = "dev") {
+            "cortadis-dev"
+        } else {
+            "cortadis"
+        };
+        assert_eq!(SERVICE, want);
     }
 }

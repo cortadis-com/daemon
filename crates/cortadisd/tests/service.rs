@@ -10,15 +10,19 @@ use common::*;
 use cortadis_daemon_protocol::methods::{
     DaemonStatus, ServiceInstall, ServiceStatus, ServiceUninstall,
 };
-use cortadis_daemon_protocol::service::{InstallParams, ServiceManager};
+use cortadis_daemon_protocol::service::{
+    InstallParams, LAUNCHD_LABEL, SYSTEMD_UNIT, ServiceManager,
+};
 
 fn unit_path(home: &Home) -> std::path::PathBuf {
     if cfg!(target_os = "macos") {
         home.0
-            .join("userhome/Library/LaunchAgents/com.cortadis.daemon.plist")
+            .join("userhome/Library/LaunchAgents")
+            .join(format!("{LAUNCHD_LABEL}.plist"))
     } else {
         home.0
-            .join("userhome/.config/systemd/user/cortadis-daemon.service")
+            .join("userhome/.config/systemd/user")
+            .join(SYSTEMD_UNIT)
     }
 }
 
@@ -67,7 +71,7 @@ fn service_methods_over_the_api() {
         assert!(cmds.contains("launchctl bootstrap gui/"), "{cmds}");
     } else {
         assert!(
-            cmds.contains("systemctl --user enable cortadis-daemon.service"),
+            cmds.contains(&format!("systemctl --user enable {SYSTEMD_UNIT}")),
             "{cmds}"
         );
     }

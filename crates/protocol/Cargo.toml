@@ -11,6 +11,9 @@ rust-version.workspace = true
 default = ["paths"]
 # Default config dir and socket path resolution.
 paths = ["dep:dirs"]
+# The development build: cortadis.dev endpoints and a separate config folder,
+# keychain service and login service (see `flavor`). Off by default.
+dev = []
 
 [dependencies]
 serde.workspace = true

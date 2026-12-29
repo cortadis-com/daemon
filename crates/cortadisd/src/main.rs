@@ -1,4 +1,5 @@
-//! cortadisd: the Cortadis daemon.
+//! cortadisd: the Cortadis daemon. Also the body of `cortadisd-dev`
+//! (`src/bin/cortadisd-dev.rs`), the `dev` feature build.
 
 use cortadisd::*;
 
@@ -6,6 +7,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cortadis_daemon_protocol::FLAVOR;
 use cortadis_daemon_protocol::events::Event;
 use cortadis_daemon_protocol::paths::Paths;
 
@@ -13,12 +15,26 @@ use cortadisd::config::Config;
 use cortadisd::daemon::Daemon;
 use cortadisd::lock::{InstanceLock, LockError};
 
-const USAGE: &str = "\
-usage: cortadisd [--service] [--version] [--help]
-       cortadisd service install [--exe PATH] | uninstall | status | restart
+/// Only compiled into the development build, so the production binary has
+/// no cortadis.dev string.
+#[cfg(feature = "dev")]
+const BUILD_NOTE: &str = "\n\nDevelopment build (cortadis.dev): its own folder, keychain service and\nlogin service, separate from the production cortadisd.";
+#[cfg(not(feature = "dev"))]
+const BUILD_NOTE: &str = "";
+
+fn usage() -> String {
+    let bin = FLAVOR.daemon_bin;
+    let dir = FLAVOR.dir_name;
+    let cli = FLAVOR.cli_bin;
+    let pad = " ".repeat(bin.len());
+    let build = BUILD_NOTE;
+    format!(
+        "\
+usage: {bin} [--service] [--version] [--help]
+       {pad} service install [--exe PATH] | uninstall | status | restart
 
 Runs the Cortadis daemon in the foreground. Usually started by the login
-service that `cortadis daemon install` sets up.
+service that `{cli} daemon install` sets up.{build}
 
   --service   started by the login service: wait for a running daemon to
               exit instead of refusing to start
@@ -27,13 +43,26 @@ service that `cortadis daemon install` sets up.
               user unit on Linux) and print its status as JSON
 
 Environment:
-  CORTADIS_HOME      config folder (default ~/.config/cortadis)
+  CORTADIS_HOME      config folder (default ~/.config/{dir})
   CORTADIS_SOCKET    socket path (default $CORTADIS_HOME/daemon.sock)
   CORTADIS_LOG       log level: error, warn, info, debug, trace
-  CORTADIS_KEYCHAIN  os (default) or memory";
+  CORTADIS_KEYCHAIN  os (default) or memory"
+    )
+}
 
-fn main() -> ExitCode {
+pub fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `cargo build --features dev` also builds the `cortadisd` target, with
+    // the development flavor. Refuse to run it under the production name.
+    if env!("CARGO_BIN_NAME") != FLAVOR.daemon_bin {
+        eprintln!(
+            "{}: built as the {} daemon; run {} instead",
+            env!("CARGO_BIN_NAME"),
+            FLAVOR.name,
+            FLAVOR.daemon_bin
+        );
+        return ExitCode::from(2);
+    }
     #[cfg(target_os = "linux")]
     if args.first().map(String::as_str) == Some(sandbox::linux::HELPER_ARG) {
         sandbox::linux::helper_main(&args[1..]);
@@ -43,27 +72,33 @@ fn main() -> ExitCode {
         None => {}
         Some("--version" | "-V") => {
             println!(
-                "cortadisd {} (protocol {})",
+                "{} {} (protocol {}, {})",
+                FLAVOR.daemon_bin,
                 api::VERSION,
-                cortadis_daemon_protocol::PROTOCOL_VERSION
+                cortadis_daemon_protocol::PROTOCOL_VERSION,
+                FLAVOR.name
             );
             return ExitCode::SUCCESS;
         }
         Some("--help" | "-h") => {
-            println!("{USAGE}");
+            println!("{}", usage());
             return ExitCode::SUCCESS;
         }
         Some("--service") if args.len() == 1 => in_service = true,
         Some("service") => return service_cmd(&args[1..]),
         Some(other) => {
-            eprintln!("cortadisd: unknown argument {other:?}\n\n{USAGE}");
+            eprintln!(
+                "{}: unknown argument {other:?}\n\n{}",
+                FLAVOR.daemon_bin,
+                usage()
+            );
             return ExitCode::from(2);
         }
     }
     match run(in_service) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("cortadisd: {msg}");
+            eprintln!("{}: {msg}", FLAVOR.daemon_bin);
             log::error!("{msg}");
             ExitCode::FAILURE
         }
@@ -74,7 +109,10 @@ fn main() -> ExitCode {
 /// daemon is running.
 fn service_cmd(args: &[String]) -> ExitCode {
     let usage = || {
-        eprintln!("usage: cortadisd service install [--exe PATH] | uninstall | status | restart");
+        eprintln!(
+            "usage: {} service install [--exe PATH] | uninstall | status | restart",
+            FLAVOR.daemon_bin
+        );
         ExitCode::from(2)
     };
     let Some(cmd) = args.first() else {
@@ -104,7 +142,7 @@ fn service_cmd(args: &[String]) -> ExitCode {
         }
         Err(m) if m.is_empty() => usage(),
         Err(m) => {
-            eprintln!("cortadisd: {m}");
+            eprintln!("{}: {m}", FLAVOR.daemon_bin);
             ExitCode::FAILURE
         }
     }
@@ -156,8 +194,10 @@ async fn serve(
     d.service_runner = service::runner_from_env();
     let d = Arc::new(d);
     log::info!(
-        "cortadisd {} started, pid {}, socket {}",
+        "{} {} ({}) started, pid {}, socket {}",
+        FLAVOR.daemon_bin,
         api::VERSION,
+        FLAVOR.name,
         std::process::id(),
         d.paths.socket.display()
     );

@@ -15,6 +15,7 @@ pub mod daemon;
 pub mod decision;
 pub mod events;
 pub mod exec;
+pub mod flavor;
 pub mod handshake;
 pub mod harness;
 pub mod methods;
@@ -26,6 +27,7 @@ pub mod service;
 #[cfg(unix)]
 pub mod client;
 
+pub use flavor::{FLAVOR, Flavor};
 pub use handshake::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 pub use methods::Method;
 pub use rpc::{Id, Notification, Request, Response, RpcError};
