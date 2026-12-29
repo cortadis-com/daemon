@@ -819,7 +819,16 @@ fn pi_runs_sandboxed_through_its_adapter() {
         false,
     );
     assert!(o.text.contains("s\n"), "{:?}", o.text);
-    assert!(o.text.contains("refused"), "{:?}", o.text);
+    // Landlock cannot make a folder inside a writable one read only (its
+    // rules only grant); Seatbelt and bubblewrap can.
+    let landlock = o
+        .started
+        .sandbox
+        .as_ref()
+        .is_some_and(|s| s.backend == "landlock");
+    if !landlock {
+        assert!(o.text.contains("refused"), "{:?}", o.text);
+    }
     c.call::<AgentStop>(&NameParams { name: "p".into() })
         .unwrap();
 
