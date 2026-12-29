@@ -477,6 +477,33 @@ fn git_config_and_hooks_are_read_only() {
     let mut s = AgentSpec::new("g", "fake", repo.display().to_string());
     mount(&mut s);
     create(&mut c, s);
+    let probe = exec(&mut c, "g", "true", false);
+    let linux_landlock = probe
+        .started
+        .sandbox
+        .as_ref()
+        .is_some_and(|s| s.backend == "landlock");
+    if linux_landlock {
+        // Landlock cannot carve files out of the folder (nor stop `.git`
+        // being moved): the daemon's check refuses the next session.
+        let run = |c: &mut Client| {
+            c.call::<AgentRun>(&RunParams {
+                name: "g".into(),
+                ..Default::default()
+            })
+        };
+        run(&mut c).unwrap();
+        c.call::<AgentStop>(&NameParams { name: "g".into() })
+            .unwrap();
+        let script = git_script(".git/hooks").replace("mv .git .git-moved", "false");
+        let o = exec(&mut c, "g", &script, false);
+        for want in ["SET-HOOKSPATH", "COMMITTED", "BRANCHED", "PUSHED"] {
+            assert!(o.text.contains(want), "missing {want} in {:?}", o.text);
+        }
+        let e = run(&mut c).unwrap_err();
+        assert_eq!(e.code(), Some(codes::GIT_CONFIG_CHANGED), "{e}");
+        return;
+    }
     let o = exec(
         &mut c,
         "g",
@@ -484,16 +511,7 @@ fn git_config_and_hooks_are_read_only() {
             + "; git fetch -q origin && git checkout -qb t2 origin/feature 2>&1; echo TRACK=$?; git push -u -q origin t2 2>&1; echo PUSHU=$?"),
         false,
     );
-    let linux_landlock = o
-        .started
-        .sandbox
-        .as_ref()
-        .is_some_and(|s| s.backend == "landlock");
-    if linux_landlock {
-        // Landlock cannot carve files out of the folder: the daemon's
-        // check refuses the next session instead (below).
-        assert!(o.text.contains("COMMITTED"), "{:?}", o.text);
-    } else {
+    {
         assert_git(&o);
         // Recording an upstream needs the config: git says so and goes on.
         assert!(
@@ -528,12 +546,10 @@ fn git_config_and_hooks_are_read_only() {
         "git push -q origin feature:wt-feature",
     );
     let o = exec(&mut c, "w", &script, false);
-    if !linux_landlock {
-        assert_git(&o);
-        let cfg = std::fs::read_to_string(main.join(".git/config")).unwrap();
-        assert!(!cfg.contains("hooksPath"), "{cfg}");
-        assert!(!hooks.join("pre-commit").exists());
-    }
+    assert_git(&o);
+    let cfg = std::fs::read_to_string(main.join(".git/config")).unwrap();
+    assert!(!cfg.contains("hooksPath"), "{cfg}");
+    assert!(!hooks.join("pre-commit").exists());
 }
 
 #[test]
