@@ -184,4 +184,6 @@ pub mod codes {
     pub const HARNESS_ERROR: i32 = -32021;
     /// The harness is turned off (`harness.set` with `enabled: false`).
     pub const HARNESS_DISABLED: i32 = -32022;
+    /// The agent's trust policy refuses requests from this origin.
+    pub const TRUST_REFUSED: i32 = -32023;
 }

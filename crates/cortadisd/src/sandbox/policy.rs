@@ -1,0 +1,375 @@
+//! What a tier 1 sandbox allows, worked out once per process from the spec,
+//! the harness and the machine. The platform backends turn a [`Policy`]
+//! into a Seatbelt profile (macOS) or Landlock rules (Linux).
+
+use std::path::{Path, PathBuf};
+
+use cortadis_daemon_protocol::agent::{AgentSpec, Network, SpecError};
+use serde::{Deserialize, Serialize};
+
+/// Credential and secret locations, relative to HOME. Never readable or
+/// writable inside the sandbox, even when the agent's folder contains them.
+pub const HOME_SECRETS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".config/gh",
+    ".netrc",
+    ".docker/config.json",
+    "Library/Keychains",
+    ".kube",
+    ".config/gcloud",
+    ".azure",
+    ".git-credentials",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".pypirc",
+    ".password-store",
+    ".vault-token",
+];
+
+/// Secret locations outside HOME.
+pub const SYSTEM_SECRETS: &[&str] = &["/Library/Keychains", "/private/var/db/SystemKey"];
+
+/// Package manager caches and tool state any harness may write, relative
+/// to HOME.
+const COMMON_STATE: &[&str] = &[
+    ".npm",
+    ".cache",
+    ".local/state",
+    "Library/Caches",
+    ".cargo/registry",
+    ".cargo/git",
+    ".yarn",
+    ".bun/install/cache",
+    ".pnpm-store",
+    "Library/pnpm",
+];
+
+/// State a harness keeps in HOME and must be able to write (sign-in,
+/// settings, session history). A trailing `*` is a name prefix.
+pub fn harness_state(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude-code" => &[".claude", ".claude.json*", ".config/claude"],
+        "codex" => &[".codex"],
+        "gemini-cli" => &[".gemini"],
+        "opencode" => &[".config/opencode", ".local/share/opencode"],
+        _ => &[],
+    }
+}
+
+/// Harness files that could run code outside the sandbox the next time
+/// the owner uses the harness directly (hooks, MCP servers, sandbox
+/// settings). Readable, not writable. Relative to HOME.
+pub fn harness_protected(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude-code" => &[
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude/hooks",
+            ".claude/plugins",
+        ],
+        "codex" => &[".codex/config.toml"],
+        _ => &[],
+    }
+}
+
+/// Hosts every allowlisted agent may reach: code hosts and package registries.
+const COMMON_HOSTS: &[&str] = &[
+    "github.com",
+    "api.github.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "raw.githubusercontent.com",
+    "registry.npmjs.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "pypi.org",
+    "files.pythonhosted.org",
+];
+
+/// The model API and sign-in hosts a harness needs.
+pub fn harness_hosts(harness: &str) -> &'static [&'static str] {
+    match harness {
+        "claude-code" => &[
+            "anthropic.com",
+            "*.anthropic.com",
+            "claude.ai",
+            "*.claude.ai",
+            "claude.com",
+            "*.claude.com",
+        ],
+        "codex" => &["openai.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com"],
+        "gemini-cli" => &["*.googleapis.com", "accounts.google.com"],
+        _ => &[],
+    }
+}
+
+/// The default allowlist for a harness plus the spec's `network_allow`.
+pub fn allowlist(spec: &AgentSpec) -> Vec<String> {
+    let mut v: Vec<String> = harness_hosts(&spec.harness)
+        .iter()
+        .chain(COMMON_HOSTS)
+        .map(|s| s.to_string())
+        .collect();
+    for h in &spec.network_allow {
+        let h = h.to_ascii_lowercase();
+        if !v.contains(&h) {
+            v.push(h);
+        }
+    }
+    v
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Policy {
+    /// The agent's folder (dir or worktree).
+    pub workdir: PathBuf,
+    /// Readable and writable.
+    pub write: Vec<PathBuf>,
+    /// Writable name prefixes (`~/.claude.json*`).
+    pub write_prefix: Vec<PathBuf>,
+    /// Readable, never writable (`:ro` mounts). Wins over `write`.
+    pub read_only: Vec<PathBuf>,
+    /// Not writable even inside `write` (git hooks). Seatbelt only.
+    pub deny_write: Vec<PathBuf>,
+    /// Neither readable nor writable. Wins over everything, except that a
+    /// deny path containing `workdir` still lets `workdir` through.
+    pub deny: Vec<PathBuf>,
+    /// Where `.env*` files may be read: the workdir and mounts.
+    pub env_ok: Vec<PathBuf>,
+    pub network: Network,
+    /// The allowlist proxy (`network = allowlist`).
+    pub proxy_port: Option<u16>,
+}
+
+/// Canonical path if it exists, else the path as given.
+pub fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn push(v: &mut Vec<PathBuf>, p: PathBuf) {
+    if !v.contains(&p) {
+        v.push(p);
+    }
+}
+
+/// Inputs from the machine, so tests can build a policy for a fake HOME.
+pub struct Machine {
+    pub home: Option<PathBuf>,
+    /// The daemon's config folder: specs, logs, socket. Its `worktrees`
+    /// folder holds agent worktrees.
+    pub daemon_root: PathBuf,
+    pub socket: PathBuf,
+    pub tmpdir: Option<PathBuf>,
+}
+
+impl Machine {
+    pub fn current(paths: &cortadis_daemon_protocol::paths::Paths) -> Self {
+        Self {
+            home: std::env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from),
+            daemon_root: paths.root.clone(),
+            socket: paths.socket.clone(),
+            tmpdir: std::env::var_os("TMPDIR")
+                .filter(|h| !h.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+}
+
+pub fn build(spec: &AgentSpec, workdir: &str, m: &Machine) -> Result<Policy, SpecError> {
+    let workdir = canon(Path::new(workdir));
+    let home = m.home.as_deref().map(canon);
+    if workdir == Path::new("/") || home.as_deref().is_some_and(|h| h.starts_with(&workdir)) {
+        return Err(SpecError::new(
+            "dir",
+            format!(
+                "{} contains your home folder; process isolation needs a project folder (or set isolation none)",
+                workdir.display()
+            ),
+        ));
+    }
+    let mut p = Policy {
+        workdir: workdir.clone(),
+        network: spec.network,
+        ..Policy::default()
+    };
+    push(&mut p.write, workdir.clone());
+    push(&mut p.env_ok, workdir.clone());
+    // A worktree's git dir lives in the main repository: git needs to write
+    // its index, refs and objects there. Its hooks stay read-only, since they
+    // run outside the sandbox the next time the owner uses git.
+    if let Some(common) = git_common_dir(&workdir) {
+        push(&mut p.deny_write, common.join("hooks"));
+        push(&mut p.write, common);
+    }
+    push(&mut p.deny_write, workdir.join(".git/hooks"));
+    for mnt in &spec.mounts {
+        let path = canon(Path::new(&mnt.path));
+        push(&mut p.env_ok, path.clone());
+        if mnt.read_only {
+            push(&mut p.read_only, path);
+        } else {
+            push(&mut p.write, path);
+        }
+    }
+    for t in ["/tmp", "/var/tmp", "/dev"] {
+        push(&mut p.write, canon(Path::new(t)));
+    }
+    if let Some(t) = &m.tmpdir {
+        push(&mut p.write, canon(t));
+    }
+    if cfg!(target_os = "macos") {
+        // Per-user temp and cache folders (TMPDIR and friends live here).
+        push(&mut p.write, PathBuf::from("/private/var/folders"));
+    }
+    if let Some(h) = &home {
+        for rel in COMMON_STATE.iter().chain(harness_state(&spec.harness)) {
+            match rel.strip_suffix('*') {
+                Some(prefix) => push(&mut p.write_prefix, h.join(prefix)),
+                None => push(&mut p.write, canon(&h.join(rel))),
+            }
+        }
+        for rel in harness_protected(&spec.harness) {
+            push(&mut p.deny_write, canon(&h.join(rel)));
+        }
+        for rel in HOME_SECRETS {
+            push(&mut p.deny, canon(&h.join(rel)));
+        }
+        // `.env*` files directly in HOME (the regex rule covers the rest on macOS).
+        if let Ok(rd) = std::fs::read_dir(h) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(".env") {
+                    push(&mut p.deny, e.path());
+                }
+            }
+        }
+    }
+    if cfg!(target_os = "macos") {
+        for s in SYSTEM_SECRETS {
+            push(&mut p.deny, PathBuf::from(s));
+        }
+    }
+    // A mount of a secret location is the owner opting in to it (for
+    // example `~/Library/Keychains:ro` for a harness that keeps its sign-in
+    // in the Keychain). A mount inside one is refused: mount the location.
+    for mnt in &spec.mounts {
+        let path = canon(Path::new(&mnt.path));
+        if let Some(d) = p.deny.iter().find(|d| path.starts_with(d) && path != **d) {
+            return Err(SpecError::new(
+                "mounts",
+                format!(
+                    "{} is inside the hidden location {}; mount {} itself to opt in",
+                    path.display(),
+                    d.display(),
+                    d.display()
+                ),
+            ));
+        }
+        p.deny.retain(|d| !d.starts_with(&path));
+    }
+    // The daemon's own folder: other agents' specs and logs, and the
+    // socket that could start unsandboxed agents. Never mountable.
+    push(&mut p.deny, canon(&m.daemon_root));
+    push(&mut p.deny, canon(&m.socket));
+    Ok(p)
+}
+
+/// The main repository's git dir when `workdir` is a linked worktree.
+fn git_common_dir(workdir: &Path) -> Option<PathBuf> {
+    let s = std::fs::read_to_string(workdir.join(".git")).ok()?;
+    let gitdir = Path::new(s.strip_prefix("gitdir:")?.trim());
+    let gitdir = if gitdir.is_absolute() {
+        gitdir.to_path_buf()
+    } else {
+        workdir.join(gitdir)
+    };
+    // <common>/worktrees/<name>
+    let common = gitdir.parent()?.parent()?;
+    Some(canon(common))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("cdp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        canon(&p)
+    }
+
+    #[test]
+    fn builds_from_spec() {
+        let root = tmp("build");
+        let home = root.join("home");
+        let work = home.join("proj");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".env.local"), "x").unwrap();
+        let ro = root.join("ro");
+        std::fs::create_dir_all(&ro).unwrap();
+        let mut spec = AgentSpec::new("a", "claude-code", work.to_str().unwrap());
+        spec.mounts
+            .push(format!("{}:ro", ro.display()).parse().unwrap());
+        let m = Machine {
+            home: Some(home.clone()),
+            daemon_root: root.join("cortadis"),
+            socket: root.join("cortadis/daemon.sock"),
+            tmpdir: None,
+        };
+        let p = build(&spec, work.to_str().unwrap(), &m).unwrap();
+        assert!(p.write.contains(&work));
+        assert!(p.write.contains(&home.join(".claude")));
+        assert!(p.write_prefix.contains(&home.join(".claude.json")));
+        assert!(p.read_only.contains(&ro));
+        assert!(!p.write.contains(&ro));
+        assert!(p.deny.contains(&home.join(".ssh")));
+        assert!(p.deny.contains(&home.join(".env.local")));
+        assert!(p.deny.contains(&root.join("cortadis")));
+        assert!(p.deny_write.contains(&work.join(".git/hooks")));
+
+        // Mounting a secret location opts in to it; inside one is refused.
+        let mut s2 = spec.clone();
+        s2.mounts = vec![
+            format!("{}:ro", home.join(".ssh").display())
+                .parse()
+                .unwrap(),
+        ];
+        let p2 = build(&s2, work.to_str().unwrap(), &m).unwrap();
+        assert!(!p2.deny.contains(&home.join(".ssh")));
+        assert!(p2.read_only.contains(&home.join(".ssh")));
+        s2.mounts = vec![
+            home.join(".ssh/known_hosts")
+                .display()
+                .to_string()
+                .parse()
+                .unwrap(),
+        ];
+        assert_eq!(
+            build(&s2, work.to_str().unwrap(), &m).unwrap_err().field,
+            "mounts"
+        );
+
+        // HOME itself, or a parent of it, is refused.
+        let e = build(&spec, home.to_str().unwrap(), &m).unwrap_err();
+        assert_eq!(e.field, "dir");
+        assert!(build(&spec, "/", &m).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn allowlist_merges_defaults() {
+        let mut spec = AgentSpec::new("a", "codex", "/x");
+        spec.network_allow = vec!["Example.com".into(), "github.com".into()];
+        let v = allowlist(&spec);
+        assert!(v.contains(&"*.openai.com".to_string()));
+        assert!(v.contains(&"registry.npmjs.org".to_string()));
+        assert!(v.contains(&"example.com".to_string()));
+        assert_eq!(v.iter().filter(|h| *h == "github.com").count(), 1);
+    }
+}

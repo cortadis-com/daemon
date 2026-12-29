@@ -29,3 +29,6 @@ keyring = { version = "3.6", default-features = false, features = ["windows-nati
 
 [target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"

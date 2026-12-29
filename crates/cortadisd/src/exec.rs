@@ -51,7 +51,7 @@ mod unix {
     use cortadis_daemon_protocol::rpc::{Notification, codes};
     use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-    use tokio::process::{Child, Command};
+    use tokio::process::Child;
 
     use super::*;
     use crate::agents::session_log;
@@ -68,10 +68,23 @@ mod unix {
         } else {
             p.command.clone()
         };
+        let shown = argv.join(" ");
+        let mut argv = argv;
+        match sandbox::resolve(&argv[0], &spec) {
+            Some(p) => argv[0] = p,
+            None => {
+                return Err(RpcError::new(
+                    codes::INVALID_PARAMS,
+                    format!("{}: command not found", argv[0]),
+                ));
+            }
+        }
         let exec_id = d.next_id();
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..]);
-        sandbox::apply(&spec, &workdir, &mut cmd);
+        let sandbox::Sandboxed {
+            mut cmd,
+            guard,
+            info: sandbox_info,
+        } = sandbox::command(d, &spec, &workdir, &argv)?;
         cmd.env("CORTADIS_EXEC", exec_id.to_string())
             .envs(&p.env)
             .kill_on_drop(true);
@@ -132,9 +145,19 @@ mod unix {
                 &name,
                 None,
                 OutputStream::Daemon,
-                &format!("-- owner ran: {} (exec {exec_id})", argv.join(" ")),
+                &format!("-- owner ran: {shown} (exec {exec_id})"),
             );
         }
+        session_log(
+            d,
+            &name,
+            None,
+            OutputStream::Daemon,
+            &format!(
+                "   exec {exec_id} {}",
+                crate::agents::sandbox_line(&sandbox_info)
+            ),
+        );
         let (tx, rx) = mpsc::unbounded_channel();
         let d2 = d.clone();
         tokio::spawn(async move {
@@ -142,6 +165,7 @@ mod unix {
                 Some(m) => run_pty(child, m, rx, &out, exec_id).await,
                 None => run_pipes(child, rx, &out, exec_id).await,
             };
+            drop(guard);
             let (code, signal) = res;
             send(
                 &out,
@@ -170,6 +194,7 @@ mod unix {
                 exec_id,
                 pid,
                 workdir,
+                sandbox: Some(sandbox_info),
             },
             ExecHandle { tx },
         ))

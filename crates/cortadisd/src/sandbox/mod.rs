@@ -1,0 +1,304 @@
+//! Sandboxes. Every process the daemon starts for an agent (harness
+//! sessions and `agent.exec` shells) is built by [`command`], so a shell
+//! opened with `exec -it` sees exactly what the agent sees.
+//!
+//! The spec's `isolation` picks a [`Backend`]:
+//! - `process` (tier 1, default): an OS sandbox. Seatbelt on macOS,
+//!   Landlock plus seccomp (or bubblewrap) on Linux. Writes only inside
+//!   the workdir, its mounts and the harness's own state; secret locations
+//!   hidden; network none, through the allowlist proxy, or full.
+//! - `vm` (tier 2): a container or microVM per agent, cortadis-com/daemon#19.
+//!   UNSUPPORTED until that backend lands here.
+//! - `none`: no sandbox, an explicit opt-in shown in `ps` and `inspect`.
+
+pub mod policy;
+pub mod proxy;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod seatbelt;
+
+use cortadis_daemon_protocol::agent::{AgentSpec, Isolation, Limits, Network, SandboxInfo};
+use cortadis_daemon_protocol::rpc::{RpcError, codes};
+use tokio::process::Command;
+
+use crate::daemon::Daemon;
+
+pub const TIER2_ISSUE: &str = "cortadis-com/daemon#19";
+
+/// How a sandboxed process is built. A new tier is a new variant here and
+/// an arm in [`Backend::prepare`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    None,
+    Process,
+    Vm,
+}
+
+impl Backend {
+    pub fn of(spec: &AgentSpec) -> Self {
+        match spec.isolation {
+            Isolation::None => Backend::None,
+            Isolation::Process => Backend::Process,
+            Isolation::Vm => Backend::Vm,
+        }
+    }
+
+    /// The command line to run and what enforces it.
+    fn prepare(
+        self,
+        d: &Daemon,
+        spec: &AgentSpec,
+        workdir: &str,
+        argv: &[String],
+    ) -> Result<Prepared, RpcError> {
+        match self {
+            Backend::None => Ok(Prepared {
+                argv: argv.to_vec(),
+                info: SandboxInfo {
+                    isolation: Isolation::None,
+                    backend: "none".into(),
+                    network: Network::Full,
+                    proxy_port: None,
+                    allow: Vec::new(),
+                    notes: vec!["no sandbox (isolation none)".into()],
+                },
+                proxy: None,
+            }),
+            Backend::Process => process(d, spec, workdir, argv),
+            Backend::Vm => Err(RpcError::new(
+                codes::UNSUPPORTED,
+                format!(
+                    "isolation vm (tier 2: a container or microVM per agent) is not available yet ({TIER2_ISSUE}); use isolation process"
+                ),
+            )),
+        }
+    }
+}
+
+struct Prepared {
+    argv: Vec<String>,
+    info: SandboxInfo,
+    proxy: Option<proxy::Proxy>,
+}
+
+/// Keeps what the sandboxed process depends on (its allowlist proxy)
+/// alive; drop it once the process has exited.
+pub struct Guard {
+    _proxy: Option<proxy::Proxy>,
+}
+
+pub struct Sandboxed {
+    pub cmd: Command,
+    pub guard: Guard,
+    pub info: SandboxInfo,
+}
+
+/// Find `cmd` the way the sandboxed process would (the spec's PATH, else
+/// the daemon's). Commands with a slash are taken as given. Resolving here
+/// keeps "not installed" errors clear, since the sandbox wrapper would
+/// otherwise be what fails to start.
+pub fn resolve(cmd: &str, spec: &AgentSpec) -> Option<String> {
+    if cmd.contains('/') {
+        let p = std::path::Path::new(cmd);
+        return (!p.is_absolute() || is_executable(p)).then(|| cmd.to_string());
+    }
+    let path = spec
+        .env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(cmd))
+        .find(|c| is_executable(c))
+        .map(|c| c.display().to_string())
+}
+
+#[cfg(unix)]
+fn is_executable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &std::path::Path) -> bool {
+    p.is_file()
+}
+
+/// Build the command that runs `argv` for `spec` in `workdir`, sandboxed
+/// per the spec. Must be called inside the tokio runtime (the allowlist
+/// proxy starts here).
+pub fn command(
+    d: &Daemon,
+    spec: &AgentSpec,
+    workdir: &str,
+    argv: &[String],
+) -> Result<Sandboxed, RpcError> {
+    if argv.is_empty() {
+        return Err(RpcError::new(codes::INVALID_PARAMS, "empty command"));
+    }
+    let Prepared {
+        argv,
+        mut info,
+        proxy,
+    } = Backend::of(spec).prepare(d, spec, workdir, argv)?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .current_dir(workdir)
+        .envs(&spec.env)
+        .env("CORTADIS_AGENT", &spec.name)
+        .env("CORTADIS_ISOLATION", spec.isolation.as_str())
+        .env("CORTADIS_NETWORK", info.network.as_str());
+    if let Some(p) = &proxy {
+        let url = format!("http://127.0.0.1:{}", p.port);
+        for k in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "all_proxy",
+        ] {
+            cmd.env(k, &url);
+        }
+        // Node 24+ reads the proxy variables only with this set.
+        cmd.env("NODE_USE_ENV_PROXY", "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy");
+    }
+    info.notes.extend(limits(&mut cmd, &spec.limits));
+    Ok(Sandboxed {
+        cmd,
+        guard: Guard { _proxy: proxy },
+        info,
+    })
+}
+
+fn process(
+    d: &Daemon,
+    spec: &AgentSpec,
+    workdir: &str,
+    argv: &[String],
+) -> Result<Prepared, RpcError> {
+    let mut pol = policy::build(spec, workdir, &policy::Machine::current(&d.paths))
+        .map_err(crate::agents::spec_err)?;
+    let allow = if spec.network == Network::Allowlist {
+        policy::allowlist(spec)
+    } else {
+        Vec::new()
+    };
+    let proxy = if spec.network == Network::Allowlist {
+        Some(proxy::start(&spec.name, allow.clone()).map_err(|e| {
+            RpcError::new(
+                codes::INTERNAL_ERROR,
+                format!("starting the allowlist proxy: {e}"),
+            )
+        })?)
+    } else {
+        None
+    };
+    pol.proxy_port = proxy.as_ref().map(|p| p.port);
+    let (argv, backend, notes) = wrap(&pol, argv)?;
+    Ok(Prepared {
+        argv,
+        info: SandboxInfo {
+            isolation: Isolation::Process,
+            backend: backend.into(),
+            network: spec.network,
+            proxy_port: pol.proxy_port,
+            allow,
+            notes,
+        },
+        proxy,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn wrap(
+    p: &policy::Policy,
+    argv: &[String],
+) -> Result<(Vec<String>, &'static str, Vec<String>), RpcError> {
+    if !std::path::Path::new(seatbelt::SANDBOX_EXEC).exists() {
+        return Err(RpcError::new(
+            codes::UNSUPPORTED,
+            format!(
+                "{} is missing; set isolation none to run without a sandbox",
+                seatbelt::SANDBOX_EXEC
+            ),
+        ));
+    }
+    Ok((seatbelt::wrap(p, argv), "seatbelt", Vec::new()))
+}
+
+#[cfg(target_os = "linux")]
+fn wrap(
+    p: &policy::Policy,
+    argv: &[String],
+) -> Result<(Vec<String>, &'static str, Vec<String>), RpcError> {
+    let w = linux::wrap(p, argv).map_err(|m| RpcError::new(codes::UNSUPPORTED, m))?;
+    Ok((w.argv, w.backend, w.notes))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn wrap(
+    _p: &policy::Policy,
+    _argv: &[String],
+) -> Result<(Vec<String>, &'static str, Vec<String>), RpcError> {
+    Err(RpcError::new(
+        codes::UNSUPPORTED,
+        "process isolation is not supported on this platform yet; set isolation none to run without a sandbox",
+    ))
+}
+
+/// CPU and memory limits that are cheap to enforce: `setrlimit` on the
+/// process. Returns notes for what is not enforced.
+#[cfg(unix)]
+fn limits(cmd: &mut Command, l: &Limits) -> Vec<String> {
+    let mut notes = Vec::new();
+    let mem = l.memory_mb.saturating_mul(1024 * 1024);
+    // CPU time for the whole wall budget at the allowed cores.
+    let cpu = if l.cpus > 0.0 && l.wall_time_secs > 0 {
+        (l.cpus * l.wall_time_secs as f64).ceil() as u64
+    } else {
+        0
+    };
+    if l.cpus > 0.0 && cpu == 0 {
+        notes.push("cpus is not enforced without wall_time (no cgroup delegation yet)".into());
+    }
+    if mem > 0 && cfg!(target_os = "macos") {
+        notes.push("memory limit is advisory on macOS (RLIMIT_DATA)".into());
+    }
+    if mem == 0 && cpu == 0 {
+        return notes;
+    }
+    // SAFETY: setrlimit is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            let set = |res, v: u64| {
+                let r = libc::rlimit {
+                    rlim_cur: v as libc::rlim_t,
+                    rlim_max: v as libc::rlim_t,
+                };
+                libc::setrlimit(res, &r)
+            };
+            if mem > 0 && set(libc::RLIMIT_DATA, mem) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if cpu > 0 && set(libc::RLIMIT_CPU, cpu) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    notes
+}
+
+#[cfg(not(unix))]
+fn limits(_cmd: &mut Command, l: &Limits) -> Vec<String> {
+    if l.cpus > 0.0 || l.memory_mb > 0 {
+        vec!["cpu and memory limits are not enforced on this platform yet".into()]
+    } else {
+        Vec::new()
+    }
+}

@@ -17,7 +17,6 @@ use cortadis_daemon_protocol::agent::{
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::daemon::Daemon;
@@ -833,6 +832,22 @@ fn start(d: &Arc<Daemon>, g: &mut Inner, name: &str, queue: bool) -> Result<(), 
     spawn_session(d, g, name, workdir)
 }
 
+/// One line for the session log: what the sandbox enforces.
+pub(crate) fn sandbox_line(i: &cortadis_daemon_protocol::agent::SandboxInfo) -> String {
+    let mut s = format!(
+        "sandbox: isolation {} ({}), network {}",
+        i.isolation, i.backend, i.network
+    );
+    if let Some(p) = i.proxy_port {
+        s.push_str(&format!(" via proxy 127.0.0.1:{p}"));
+    }
+    for n in &i.notes {
+        s.push_str("; ");
+        s.push_str(n);
+    }
+    s
+}
+
 fn spawn_session(
     d: &Arc<Daemon>,
     g: &mut Inner,
@@ -841,11 +856,26 @@ fn spawn_session(
 ) -> Result<(), RpcError> {
     let e = g.map.get_mut(name).expect("caller checked");
     let launch = harness::launch(&d.config, &e.spec.harness)?;
-    let argv = &launch.command;
+    let mut argv = launch.command.clone();
+    match sandbox::resolve(&argv[0], &e.spec) {
+        Some(p) => argv[0] = p,
+        None => {
+            return Err(RpcError::new(
+                codes::HARNESS_NOT_INSTALLED,
+                format!(
+                    "harness {} is not installed: command {:?} not found; {}",
+                    e.spec.harness, argv[0], launch.install_hint
+                ),
+            ));
+        }
+    }
+    let argv = &argv;
     let session = d.next_id();
-    let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]);
-    sandbox::apply(&e.spec, &workdir, &mut cmd);
+    let sandbox::Sandboxed {
+        mut cmd,
+        guard,
+        info: sandbox_info,
+    } = sandbox::command(d, &e.spec, &workdir, argv)?;
     cmd.env("CORTADIS_SESSION", session.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -893,6 +923,7 @@ fn spawn_session(
         queued_prompts: 0,
         usage: None,
         mode: None,
+        sandbox: Some(sandbox_info.clone()),
     });
     let info = e.info();
     let start = session::Start {
@@ -906,6 +937,7 @@ fn spawn_session(
         permissions: e.spec.permissions,
         idle_secs: e.spec.idle_timeout_secs,
         wall_secs: e.spec.limits.wall_time_secs,
+        sandbox: guard,
     };
     g.queue.retain(|n| n != name);
     persist(d, g);
@@ -916,6 +948,7 @@ fn spawn_session(
         Some(session),
         &format!("session {session} started (pid {pid}) in {workdir}"),
     );
+    daemon_line(d, name, Some(session), &sandbox_line(&sandbox_info));
     d.emit(Event::SessionStarted {
         name: name.to_string(),
         session,

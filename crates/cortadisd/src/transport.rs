@@ -46,6 +46,11 @@ mod unix {
                             log::warn!("refused connection from another user");
                             continue;
                         }
+                        #[cfg(target_os = "linux")]
+                        if from_sandbox(&stream) {
+                            log::warn!("refused connection from inside an agent sandbox");
+                            continue;
+                        }
                         let d = d.clone();
                         tokio::spawn(async move {
                             let (rd, wr) = stream.into_split();
@@ -55,6 +60,18 @@ mod unix {
                     Err(e) => log::error!("accept: {e}"),
                 }
             }
+        }
+    }
+
+    /// A client inside an agent sandbox carries the sandbox's seccomp
+    /// filter, which it cannot shed (Landlock before ABI 9 does not filter
+    /// connects to UNIX sockets, so this is what keeps agents off the socket).
+    #[cfg(target_os = "linux")]
+    fn from_sandbox(stream: &tokio::net::UnixStream) -> bool {
+        use crate::sandbox::linux::seccomp_filters;
+        match stream.peer_cred().ok().and_then(|c| c.pid()) {
+            Some(pid) => seccomp_filters(&pid.to_string()) > seccomp_filters("self"),
+            None => false,
         }
     }
 
