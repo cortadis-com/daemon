@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use cortadis_daemon_protocol::FLAVOR;
 use cortadis_daemon_protocol::agent::{AgentInfo, Origin};
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
@@ -46,7 +47,8 @@ use crate::config::Config;
 use crate::daemon::Daemon;
 use crate::decisions;
 
-pub const DEFAULT_API: &str = "https://api.cortadis.com";
+/// This build's server (production, or cortadis.dev in a `dev` build).
+pub const DEFAULT_API: &str = FLAVOR.api_url;
 /// The server's own floor for heartbeats.
 const MIN_HEARTBEAT: Duration = Duration::from_secs(30);
 /// How long `hello` may take.
@@ -105,8 +107,8 @@ impl Settings {
 /// The socket that goes with an API, by the CLI's rule.
 pub fn socket_for(api: &str) -> String {
     match api {
+        a if a == FLAVOR.api_url => FLAVOR.socket_url.into(),
         "https://api.cortadis.com" => "wss://ws.cortadis.com/v1/socket".into(),
-        "https://api.cortadis.dev" => "wss://wss.cortadis.dev/v1/socket".into(),
         a if is_dev(a) => "ws://localhost:8091/v1/socket".into(),
         a => format!(
             "{}/v1/socket",
@@ -140,7 +142,8 @@ pub fn is_dev(api: &str) -> bool {
 pub fn person_token(api: &str) -> Option<String> {
     let dir = match std::env::var_os("CORTADIS_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(d) => std::path::PathBuf::from(d),
-        None => dirs::config_dir()?.join("dev.cortadis"),
+        // The CLI's folder: `dev.cortadis`, `dev.cortadis-dev` in a dev build.
+        None => dirs::config_dir()?.join(format!("dev.{}", FLAVOR.dir_name)),
     };
     let file = if is_dev(api) {
         dir.join("credentials.toml")
@@ -1355,7 +1358,11 @@ mod tests {
 
     #[test]
     fn sockets_follow_the_api() {
-        assert_eq!(socket_for(DEFAULT_API), "wss://ws.cortadis.com/v1/socket");
+        assert_eq!(socket_for(DEFAULT_API), FLAVOR.socket_url);
+        assert_eq!(
+            socket_for("https://api.cortadis.com"),
+            "wss://ws.cortadis.com/v1/socket"
+        );
         assert_eq!(
             socket_for("http://localhost:8090"),
             "ws://localhost:8091/v1/socket"
