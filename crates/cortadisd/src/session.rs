@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1 as acp;
-use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason};
+use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason, Permissions};
 use cortadis_daemon_protocol::decision::{Decision, DecisionContext, DecisionKind, DecisionOption};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::harness::Usage;
@@ -28,6 +28,7 @@ use crate::agents::{self, Ctl, now_unix, session_log};
 use crate::daemon::Daemon;
 use crate::decisions;
 use crate::harness;
+use crate::modes::{self, Offer};
 
 /// How long a harness gets to answer `initialize` and open its session.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -41,6 +42,7 @@ pub struct Start {
     pub supported: Option<String>,
     pub harness: String,
     pub decisions: DecisionPolicy,
+    pub permissions: Permissions,
     pub idle_secs: u64,
     pub wall_secs: u64,
 }
@@ -51,6 +53,12 @@ enum Phase {
     Opening {
         resuming: Option<String>,
         load: bool,
+    },
+    /// Setting the permission mode `mode` before the first prompt.
+    Mode {
+        sid: String,
+        resumed: bool,
+        mode: String,
     },
     Ready {
         sid: String,
@@ -178,7 +186,13 @@ pub(crate) async fn supervise(
                         // History replay from session/load: already in our log.
                         replayed += 1;
                     } else {
-                        if let Some(u) = render(&d, &s, &mut lines, params) {
+                        if let Some(u) = render(
+                            &d,
+                            &s,
+                            &mut lines,
+                            params,
+                            matches!(phase, Phase::Mode { .. }),
+                        ) {
                             usage.context_used = Some(u.used);
                             usage.context_size = Some(u.size);
                             if let Some(c) = u.cost {
@@ -426,15 +440,17 @@ fn setup_step(
         Phase::Opening { resuming, load } => match (r, resuming) {
             (Ok(v), Some(sid)) => {
                 if load {
-                    let _ = crate::acp::decode::<acp::LoadSessionResponse>(method::SESSION_LOAD, v);
+                    let _ = crate::acp::decode::<acp::LoadSessionResponse>(
+                        method::SESSION_LOAD,
+                        v.clone(),
+                    );
                     log(&format!(
                         "resumed harness session {sid} (session/load, {replayed} updates replayed)"
                     ));
                 } else {
                     log(&format!("resumed harness session {sid} (session/resume)"));
                 }
-                ready(d, s, phase, sid, true);
-                Ok(None)
+                Ok(set_mode(d, s, peer, phase, sid, true, &v))
             }
             (Err(e), Some(sid)) => {
                 log(&format!(
@@ -443,14 +459,31 @@ fn setup_step(
                 Ok(Some(open(s, peer, phase, caps, None)))
             }
             (Ok(v), None) => {
-                let resp: acp::NewSessionResponse = crate::acp::decode(method::SESSION_NEW, v)
-                    .map_err(|e| Fail::Error(e.to_string()))?;
+                let resp: acp::NewSessionResponse =
+                    crate::acp::decode(method::SESSION_NEW, v.clone())
+                        .map_err(|e| Fail::Error(e.to_string()))?;
                 let sid = resp.session_id.0.to_string();
                 log(&format!("harness session {sid}"));
-                ready(d, s, phase, sid, false);
-                Ok(None)
+                Ok(set_mode(d, s, peer, phase, sid, false, &v))
             }
             (Err(e), None) => Err(Fail::Error(format!("session/new: {e}"))),
+        },
+        Phase::Mode { sid, resumed, mode } => match r {
+            Ok(_) => {
+                log(&format!(
+                    "permission mode {mode} (permissions {})",
+                    s.permissions
+                ));
+                agents::with_session(d, &s.name, s.session, |si| si.mode = Some(mode.clone()));
+                ready(d, s, phase, sid, resumed);
+                Ok(None)
+            }
+            // Fail closed: running in whatever mode the harness picked
+            // could skip the decisions the spec asks for.
+            Err(e) => Err(Fail::Error(format!(
+                "cannot set permission mode {mode} for permissions {}: {e}",
+                s.permissions
+            ))),
         },
         Phase::Ready { .. } => unreachable!("setup reply after ready"),
     }
@@ -498,6 +531,74 @@ fn open(
     }
 }
 
+/// Set the permission mode for the spec's `permissions`, if the harness
+/// offers modes and is not in it already. Some(rx) while the request runs;
+/// None when the session is ready.
+fn set_mode(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Peer,
+    phase: &mut Phase,
+    sid: String,
+    resumed: bool,
+    result: &Value,
+) -> Option<oneshot::Receiver<Reply>> {
+    let log = |m: &str| {
+        session_log(
+            d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- {m}"),
+        )
+    };
+    let Some(offer) = modes::offered(result) else {
+        log(&format!(
+            "{} offers no permission modes; it decides what to ask (permissions {})",
+            s.harness, s.permissions
+        ));
+        ready(d, s, phase, sid, resumed);
+        return None;
+    };
+    let current = offer.current().to_string();
+    let Some(want) = modes::pick(&offer, s.permissions) else {
+        log(&format!(
+            "{} offers none of the modes for permissions {} ({}); staying in {current}",
+            s.harness,
+            s.permissions,
+            modes::candidates(s.permissions).join(", ")
+        ));
+        agents::with_session(d, &s.name, s.session, |si| si.mode = Some(current.clone()));
+        ready(d, s, phase, sid, resumed);
+        return None;
+    };
+    if want == current {
+        log(&format!(
+            "permission mode {want} (permissions {})",
+            s.permissions
+        ));
+        agents::with_session(d, &s.name, s.session, |si| si.mode = Some(want.clone()));
+        ready(d, s, phase, sid, resumed);
+        return None;
+    }
+    let rx = match &offer {
+        Offer::Config { id, .. } => peer.request(
+            method::SESSION_SET_CONFIG_OPTION,
+            &acp::SetSessionConfigOptionRequest::new(sid.clone(), id.clone(), want.as_str()),
+        ),
+        Offer::Modes { .. } => peer.request(
+            method::SESSION_SET_MODE,
+            &acp::SetSessionModeRequest::new(sid.clone(), want.clone()),
+        ),
+    };
+    *phase = Phase::Mode {
+        sid,
+        resumed,
+        mode: want,
+    };
+    Some(rx)
+}
+
 fn ready(d: &Arc<Daemon>, s: &Start, phase: &mut Phase, sid: String, resumed: bool) {
     agents::set_harness_session(d, &s.name, s.session, &sid, resumed);
     *phase = Phase::Ready { sid };
@@ -531,8 +632,34 @@ fn word<T: serde::Serialize>(v: &T) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// Record a mode the harness reports. Logged when it changes, except while
+/// the daemon is setting it (the set's answer is logged instead).
+fn mode_changed(d: &Daemon, s: &Start, lines: &mut Lines, mode: String, quiet: bool) {
+    if agents::get_session_mode(d, &s.name, s.session).as_deref() == Some(mode.as_str()) {
+        return;
+    }
+    if !quiet {
+        lines.flush(d, s);
+        session_log(
+            d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- permission mode now {mode}"),
+        );
+    }
+    agents::with_session(d, &s.name, s.session, |si| si.mode = Some(mode));
+}
+
 /// Log one `session/update`. Returns a usage update if it was one.
-fn render(d: &Daemon, s: &Start, lines: &mut Lines, params: Value) -> Option<acp::UsageUpdate> {
+/// `setting_mode`: a mode change is in flight.
+fn render(
+    d: &Daemon,
+    s: &Start,
+    lines: &mut Lines,
+    params: Value,
+    setting_mode: bool,
+) -> Option<acp::UsageUpdate> {
     let n: acp::SessionNotification = match serde_json::from_value(params.clone()) {
         Ok(n) => n,
         Err(_) => {
@@ -604,6 +731,14 @@ fn render(d: &Daemon, s: &Start, lines: &mut Lines, params: Value) -> Option<acp
                 &format!("context {}/{}{cost}", u.used, u.size),
             );
             return Some(u);
+        }
+        acp::SessionUpdate::CurrentModeUpdate(m) => {
+            mode_changed(d, s, lines, m.current_mode_id.0.to_string(), setting_mode)
+        }
+        acp::SessionUpdate::ConfigOptionUpdate(u) => {
+            if let Some(o) = modes::mode_option(&u.config_options) {
+                mode_changed(d, s, lines, o.current().to_string(), setting_mode);
+            }
         }
         other => log::debug!("agent {}: session update {:?}", s.name, word(&other)),
     }

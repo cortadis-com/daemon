@@ -325,7 +325,7 @@ fn base_info(config: &Config, name: &str) -> HarnessInfo {
     let known = builtin(name);
     let acp = known.and_then(|k| k.acp.as_ref());
     let launch = launch(config, name).ok();
-    let configured = config.harnesses.contains_key(name);
+    let configured = config.harnesses.get(name).is_some_and(|h| h.overrides());
     HarnessInfo {
         name: name.to_string(),
         display_name: known.map_or(name, |k| k.display).to_string(),
@@ -356,6 +356,7 @@ fn base_info(config: &Config, name: &str) -> HarnessInfo {
             .to_string(),
         install_hint: acp.map(|a| a.install.to_string()),
         configured,
+        enabled: config.harnesses.get(name).and_then(|h| h.enabled) != Some(false),
         note: None,
     }
 }
@@ -406,6 +407,56 @@ pub async fn detect(config: &Config, name: &str, probe: bool, cwd: &Path) -> Har
         info.support = support(range, v);
     }
     info
+}
+
+/// Turn a harness on or off in `daemon.toml` at `path`, keeping the rest of
+/// the file (comments included) as it is.
+pub fn write_enabled(path: &Path, name: &str, enabled: bool) -> Result<(), String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if enabled {
+        // Enabled is the default: drop the key, and the table if nothing is left.
+        if let Some(hs) = doc.get_mut("harnesses").and_then(|t| t.as_table_like_mut()) {
+            let empty = match hs.get_mut(name).and_then(|t| t.as_table_like_mut()) {
+                Some(t) => {
+                    t.remove("enabled");
+                    t.is_empty()
+                }
+                None => false,
+            };
+            if empty {
+                hs.remove(name);
+            }
+            if hs.is_empty() {
+                doc.remove("harnesses");
+            }
+        }
+    } else {
+        let hs = doc
+            .entry("harnesses")
+            .or_insert_with(|| {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml_edit::Item::Table(t)
+            })
+            .as_table_like_mut()
+            .ok_or("daemon.toml: harnesses is not a table")?;
+        let h = hs
+            .entry(name)
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_like_mut()
+            .ok_or_else(|| format!("daemon.toml: harnesses.{name} is not a table"))?;
+        h.insert("enabled", toml_edit::value(false));
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub async fn list(config: &Config, probe: bool, cwd: &Path) -> Vec<HarnessInfo> {

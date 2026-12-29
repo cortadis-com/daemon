@@ -7,8 +7,12 @@
 //!
 //! What a prompt does depends on its first word:
 //!
-//! - `permission`: a tool call plus `session/request_permission`
-//!   (allow / reject), then says which option it got.
+//! - `permission`: an execute tool call plus `session/request_permission`
+//!   (allow / reject), then says which option it got. Like Claude Code, it
+//!   asks only in modes `default`, `acceptEdits` and `plan`; in `auto` and
+//!   `bypassPermissions` it runs without asking.
+//! - `edit`: the same for an edit tool call, which `acceptEdits` also allows.
+//! - `mode`: says the session's permission mode.
 //! - `slow`: runs until `session/cancel`, then stops with `cancelled`.
 //! - `tool`, `plan`: a tool call, or a plan.
 //! - `env`: says `FOO=$FOO`.
@@ -19,7 +23,12 @@
 //! Environment: `FAKE_ACP_VERSION` (agentInfo.version, default 1.0.0),
 //! `FAKE_ACP_PROTOCOL` (protocolVersion, default 1), `FAKE_ACP_NO_LOAD`
 //! (no session/load), `FAKE_ACP_RESUME` (advertise session/resume),
-//! `FAKE_ACP_STATE` (folder for session histories, default the temp dir).
+//! `FAKE_ACP_STATE` (folder for session histories, default the temp dir),
+//! `FAKE_ACP_MODES` (how modes are offered: `modes` (default, session modes
+//! and `session/set_mode`), `config` (a `mode` config option and
+//! `session/set_config_option`) or `none`), `FAKE_ACP_INITIAL_MODE` (default
+//! `auto`, like a machine whose Claude settings pick auto mode),
+//! `FAKE_ACP_REFUSE_MODE` (refuse mode changes).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -39,8 +48,17 @@ struct Agent {
     pending: Pending,
     next_id: AtomicU64,
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    modes: Mutex<HashMap<String, String>>,
     state: PathBuf,
 }
+
+const MODES: &[(&str, &str)] = &[
+    ("default", "Manual"),
+    ("acceptEdits", "Accept edits"),
+    ("plan", "Plan"),
+    ("auto", "Auto"),
+    ("bypassPermissions", "Bypass permissions"),
+];
 
 impl Agent {
     fn send(&self, v: Value) {
@@ -82,6 +100,41 @@ impl Agent {
         // cancelled), so just wait for it.
         let _ = cancel;
         rx.recv().ok()
+    }
+
+    fn mode(&self, session: &str) -> String {
+        self.modes
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_else(|| env_or("FAKE_ACP_INITIAL_MODE", "auto"))
+    }
+
+    /// `modes` or `configOptions` for a session setup result.
+    fn offer(&self, session: &str, result: &mut Value) {
+        let current = self.mode(session);
+        match env_or("FAKE_ACP_MODES", "modes").as_str() {
+            "modes" => {
+                result["modes"] = json!({
+                    "currentModeId": current,
+                    "availableModes": MODES.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+                });
+            }
+            "config" => result["configOptions"] = self.config_options(&current),
+            _ => {}
+        }
+    }
+
+    fn config_options(&self, current: &str) -> Value {
+        json!([{
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current,
+            "options": MODES.iter().map(|(id, name)| json!({"value": id, "name": name})).collect::<Vec<_>>(),
+        }])
     }
 
     fn history_path(&self, session: &str) -> PathBuf {
@@ -145,13 +198,41 @@ impl Agent {
                 );
                 "planned".into()
             }
-            "permission" => {
-                self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "rm -rf build", "kind": "execute", "status": "pending", "rawInput": {"command": "rm -rf build"}}));
+            "mode" => format!("mode: {}", self.mode(session)),
+            "permission" | "edit" => {
+                let (title, kind, input) = if word == "edit" {
+                    (
+                        "Write notes.txt",
+                        "edit",
+                        json!({"file_path": "notes.txt", "content": "hi"}),
+                    )
+                } else {
+                    (
+                        "rm -rf build",
+                        "execute",
+                        json!({"command": "rm -rf build"}),
+                    )
+                };
+                self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "t2", "title": title, "kind": kind, "status": "pending", "rawInput": input}));
+                let mode = self.mode(session);
+                let asks = match mode.as_str() {
+                    "default" | "plan" => true,
+                    "acceptEdits" => kind != "edit",
+                    _ => false,
+                };
+                if !asks {
+                    self.update(session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": "completed"}));
+                    let reply = format!("permission: not asked in {mode}");
+                    self.say(session, &reply);
+                    history.push((text.to_string(), reply));
+                    self.save(session, &history);
+                    return "end_turn";
+                }
                 let answer = self.request(
                     "session/request_permission",
                     json!({
                         "sessionId": session,
-                        "toolCall": {"toolCallId": "t2", "title": "rm -rf build", "kind": "execute", "rawInput": {"command": "rm -rf build"}},
+                        "toolCall": {"toolCallId": "t2", "title": title, "kind": kind, "rawInput": input},
                         "options": [
                             {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
                             {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
@@ -210,6 +291,7 @@ fn main() {
         pending: Arc::new(Mutex::new(HashMap::new())),
         next_id: AtomicU64::new(1000),
         cancels: Mutex::new(HashMap::new()),
+        modes: Mutex::new(HashMap::new()),
         state,
     });
     eprintln!(
@@ -271,7 +353,9 @@ fn main() {
                 );
                 agent.save(&sid, &[]);
                 eprintln!("new session {sid} in {}", req.cwd.display());
-                agent.reply(&id, json!({"sessionId": sid}));
+                let mut result = json!({"sessionId": sid});
+                agent.offer(&sid, &mut result);
+                agent.reply(&id, result);
             }
             "session/load" | "session/resume" => {
                 let sid = if method == "session/load" {
@@ -292,7 +376,9 @@ fn main() {
                             }
                         }
                         eprintln!("{method} {sid}");
-                        agent.reply(&id, json!({}));
+                        let mut result = json!({});
+                        agent.offer(&sid, &mut result);
+                        agent.reply(&id, result);
                     }
                     None => agent.error(&id, -32002, "session not found"),
                 }
@@ -315,6 +401,37 @@ fn main() {
                     let stop = agent.turn(&sid, &text, &cancel);
                     agent.reply(&id, json!({"stopReason": stop}));
                 });
+            }
+            "session/set_mode" | "session/set_config_option" => {
+                let (sid, mode) = if method == "session/set_mode" {
+                    let req: acp::SetSessionModeRequest =
+                        serde_json::from_value(params).expect("session/set_mode params");
+                    (req.session_id.0.to_string(), req.mode_id.0.to_string())
+                } else {
+                    let req: acp::SetSessionConfigOptionRequest =
+                        serde_json::from_value(params).expect("session/set_config_option params");
+                    assert_eq!(req.config_id.0.as_ref(), "mode");
+                    let v = req
+                        .value
+                        .as_value_id()
+                        .expect("a select value")
+                        .0
+                        .to_string();
+                    (req.session_id.0.to_string(), v)
+                };
+                if std::env::var_os("FAKE_ACP_REFUSE_MODE").is_some() {
+                    agent.error(&id, -32603, "mode changes are refused");
+                } else if !MODES.iter().any(|(m, _)| *m == mode) {
+                    agent.error(&id, -32602, &format!("Invalid Mode: {mode}"));
+                } else {
+                    eprintln!("{method} {sid} {mode}");
+                    agent.modes.lock().unwrap().insert(sid, mode.clone());
+                    if method == "session/set_mode" {
+                        agent.reply(&id, json!({}));
+                    } else {
+                        agent.reply(&id, json!({"configOptions": agent.config_options(&mode)}));
+                    }
+                }
             }
             "session/cancel" => {
                 let req: acp::CancelNotification =

@@ -10,6 +10,7 @@ pub mod exec;
 pub mod harness;
 pub mod lock;
 pub mod logging;
+pub mod modes;
 pub mod sandbox;
 pub mod secrets;
 pub mod server;

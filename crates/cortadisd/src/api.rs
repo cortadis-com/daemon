@@ -222,7 +222,15 @@ pub async fn dispatch(
         }
         methods::HarnessList::NAME => {
             let p: cortadis_daemon_protocol::harness::HarnessListParams = params(p)?;
-            ok(crate::harness::list(&d.config, p.probe, &d.paths.root).await)
+            let mut list = crate::harness::list(&d.config, p.probe, &d.paths.root).await;
+            for h in &mut list {
+                h.enabled = d.harness_enabled(&h.name);
+            }
+            ok(list)
+        }
+        methods::HarnessSet::NAME => {
+            let p: cortadis_daemon_protocol::harness::HarnessSetParams = params(p)?;
+            ok(harness_set(d, p).await?)
         }
         methods::ServiceInstall::NAME => {
             let p: cortadis_daemon_protocol::service::InstallParams = params(p)?;
@@ -241,6 +249,47 @@ pub async fn dispatch(
             format!("unknown method {method:?}"),
         )),
     }
+}
+
+async fn harness_set(
+    d: &Arc<Daemon>,
+    p: cortadis_daemon_protocol::harness::HarnessSetParams,
+) -> Result<cortadis_daemon_protocol::harness::HarnessInfo, RpcError> {
+    if !crate::harness::is_known(&d.config, &p.name) {
+        return Err(RpcError::new(
+            codes::NOT_FOUND,
+            format!(
+                "unknown harness {:?}; known: {}",
+                p.name,
+                crate::harness::known(&d.config).join(", ")
+            ),
+        ));
+    }
+    if let Some(enabled) = p.enabled {
+        let path = d.paths.config_file();
+        let name = p.name.clone();
+        tokio::task::spawn_blocking(move || crate::harness::write_enabled(&path, &name, enabled))
+            .await
+            .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?
+            .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e))?;
+        let mut set = d
+            .disabled_harnesses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            set.remove(&p.name);
+        } else {
+            set.insert(p.name.clone());
+        }
+        log::info!(
+            "harness {} {}",
+            p.name,
+            if enabled { "enabled" } else { "disabled" }
+        );
+    }
+    let mut info = crate::harness::detect(&d.config, &p.name, false, &d.paths.root).await;
+    info.enabled = d.harness_enabled(&p.name);
+    Ok(info)
 }
 
 enum ServiceOp {

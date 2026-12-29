@@ -134,6 +134,14 @@ method!(
     harness::HarnessListParams,
     Vec<harness::HarnessInfo>
 );
+method!(
+    /// Change a harness's settings (`enabled`), written to `daemon.toml`.
+    /// Returns the harness as `harness.list` reports it (not probed).
+    HarnessSet,
+    "harness.set",
+    harness::HarnessSetParams,
+    harness::HarnessInfo
+);
 method!(AgentJoin, "agent.join", agent::RoomParams, AgentInfo);
 method!(AgentLeave, "agent.leave", agent::RoomParams, AgentInfo);
 method!(
@@ -197,6 +205,7 @@ pub const ALL: &[&str] = &[
     AgentLogs::NAME,
     AgentCancel::NAME,
     HarnessList::NAME,
+    HarnessSet::NAME,
     AgentJoin::NAME,
     AgentLeave::NAME,
     AgentMove::NAME,

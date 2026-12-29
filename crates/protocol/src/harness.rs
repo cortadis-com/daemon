@@ -13,6 +13,19 @@ pub struct HarnessListParams {
     pub probe: bool,
 }
 
+fn yes() -> bool {
+    true
+}
+
+/// `harness.set`: change a harness's settings in `daemon.toml`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HarnessSetParams {
+    pub name: String,
+    /// Allow or refuse new sessions on this harness. Running sessions keep going.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
 /// How the daemon talks to a harness.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +106,10 @@ pub struct HarnessInfo {
     /// Set in `daemon.toml` rather than built in.
     #[serde(default)]
     pub configured: bool,
+    /// Agents may run on it. `harness.set` (or `enabled = false` under
+    /// `[harnesses.<name>]` in `daemon.toml`) turns it off.
+    #[serde(default = "yes")]
+    pub enabled: bool,
     /// Anything the user should know (why it is not ready, probe errors).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

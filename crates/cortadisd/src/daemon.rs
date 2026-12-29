@@ -1,5 +1,7 @@
 //! Shared daemon state.
 
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,6 +18,8 @@ use crate::service::{Runner, SystemRunner};
 pub struct Daemon {
     pub paths: Paths,
     pub config: Config,
+    /// Harnesses with `enabled = false`; `harness.set` changes it and `daemon.toml`.
+    pub disabled_harnesses: Mutex<BTreeSet<String>>,
     pub machine: String,
     pub started_at: SystemTime,
     pub secrets: Box<dyn SecretStore>,
@@ -36,6 +40,7 @@ impl Daemon {
         let agents = Agents::load(&paths, &machine);
         Self {
             paths,
+            disabled_harnesses: Mutex::new(config.disabled()),
             config,
             machine,
             started_at: SystemTime::now(),
@@ -51,6 +56,14 @@ impl Daemon {
 
     pub fn emit(&self, event: Event) {
         let _ = self.events.send(event);
+    }
+
+    pub fn harness_enabled(&self, name: &str) -> bool {
+        !self
+            .disabled_harnesses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(name)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {

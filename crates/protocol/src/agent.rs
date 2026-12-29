@@ -107,6 +107,25 @@ pub enum OnTimeout {
 }
 
 kebab_enum!(OnTimeout { Deny = "deny", Recommended = "recommended" });
+
+/// Which tool calls become decisions. The daemon sets the harness's own
+/// permission mode (ACP `session/set_config_option` or `session/set_mode`)
+/// at the start of every session, so the machine's local harness settings
+/// (e.g. Claude Code's default mode) do not decide this.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Permissions {
+    /// Everything the harness gates asks (Claude Code `default`, Codex `read-only`).
+    #[default]
+    Ask,
+    /// File edits in the workdir run without asking; the rest asks
+    /// (Claude Code `acceptEdits`, Codex `workspace-write`).
+    AutoEdits,
+    /// Nothing asks (Claude Code `bypassPermissions`, Codex `agent-full-access`).
+    Auto,
+}
+
+kebab_enum!(Permissions { Ask = "ask", AutoEdits = "auto-edits", Auto = "auto" });
 kebab_enum!(TrustAction { Process = "process", Vm = "vm", Approval = "approval", Deny = "deny" });
 
 /// An extra path the agent may use. CLI form: `PATH` or `PATH:ro`.
@@ -233,6 +252,8 @@ pub struct AgentSpec {
     #[serde(default = "default_idle")]
     pub idle_timeout_secs: u64,
     #[serde(default)]
+    pub permissions: Permissions,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub mounts: Vec<Mount>,
@@ -261,6 +282,7 @@ impl AgentSpec {
             network: Network::default(),
             restart: RestartPolicy::default(),
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            permissions: Permissions::default(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
             limits: Limits::default(),
@@ -347,6 +369,7 @@ impl AgentSpec {
         set!(network);
         set!(restart);
         set!(idle_timeout_secs);
+        set!(permissions);
         set!(env);
         set!(mounts);
         set!(limits.cpus);
@@ -422,6 +445,8 @@ pub struct AgentPatch {
     pub restart: Option<RestartPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Permissions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -659,6 +684,15 @@ pub const FIELDS: &[FieldInfo] = &[
         K::Integer,
         "Seconds without activity before the session exits (0 = never)",
     ),
+    choice(
+        f(
+            "permissions",
+            "permissions",
+            K::Choice,
+            "Which tool calls ask first: ask (all the harness gates), auto-edits (file edits run) or auto (nothing asks)",
+        ),
+        Permissions::CHOICES,
+    ),
     f(
         "env",
         "env",
@@ -812,6 +846,10 @@ pub struct SessionInfo {
     pub queued_prompts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::harness::Usage>,
+    /// The harness's permission mode in effect (e.g. `default`, `read-only`),
+    /// set from the spec's `permissions`. None when the harness has no modes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// What `agent.get`, `agent.list` (ps) and events return.
@@ -978,6 +1016,7 @@ mod tests {
             s.network = Network::Full;
             s.restart = RestartPolicy::UnlessStopped;
             s.idle_timeout_secs = 5;
+            s.permissions = Permissions::Auto;
             s.env = BTreeMap::from([("X".into(), "1".into())]);
             s.mounts = vec![];
             s.limits = Limits {

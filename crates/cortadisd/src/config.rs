@@ -39,6 +39,15 @@ pub struct HarnessConfig {
     pub command: Option<Vec<String>>,
     /// Replace the built-in version matrix for this harness: `">=1.0.0, <2.0.0"`.
     pub supported_versions: Option<String>,
+    /// `false` refuses new sessions on this harness (`harness.set`).
+    pub enabled: Option<bool>,
+}
+
+impl HarnessConfig {
+    /// Sets a command or a matrix (more than `enabled`).
+    pub fn overrides(&self) -> bool {
+        self.command.is_some() || self.supported_versions.is_some()
+    }
 }
 
 impl Default for Config {
@@ -91,6 +100,15 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Harnesses turned off with `enabled = false`.
+    pub fn disabled(&self) -> std::collections::BTreeSet<String> {
+        self.harnesses
+            .iter()
+            .filter(|(_, h)| h.enabled == Some(false))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
     /// `max_running`, or one agent per core, at most one per GB of memory.
     pub fn max_running(&self) -> u32 {
         self.max_running.unwrap_or_else(|| {
@@ -131,5 +149,8 @@ mod tests {
         let c: Config = toml::from_str("[harnesses.fake]\ncommand = [\"/bin/sh\", \"x\"]").unwrap();
         assert_eq!(c.harnesses["fake"].command.as_ref().unwrap().len(), 2);
         assert!(Config::default().max_running() >= 1);
+        let c: Config = toml::from_str("[harnesses.codex]\nenabled = false").unwrap();
+        assert!(c.disabled().contains("codex"));
+        assert!(!c.harnesses["codex"].overrides());
     }
 }
