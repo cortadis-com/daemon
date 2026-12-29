@@ -62,11 +62,14 @@ struct Entry {
     /// The next session runs at isolation vm whatever the spec says: a
     /// request whose trust policy needs tier 2 started it.
     vm_next: bool,
+    /// Warnings about the spec on this machine ([`spec_notes`]).
+    notes: Vec<String>,
 }
 
 impl Entry {
     fn new(spec: AgentSpec, machine: String) -> Self {
         Self {
+            notes: spec_notes(&spec),
             spec,
             machine,
             was_running: false,
@@ -98,6 +101,7 @@ impl Entry {
             shells: self.shells,
             paused: self.paused.clone(),
             harness_session: self.harness_session.clone(),
+            notes: self.notes.clone(),
         }
     }
 
@@ -486,6 +490,42 @@ fn resolve_workdir(d: &Daemon, spec: &AgentSpec) -> Result<String, RpcError> {
     Ok(wt.display().to_string())
 }
 
+/// Warnings about `spec` on this machine. With `worktree = auto` and `dir`
+/// below the top of its git repository, the worktree is of the whole
+/// repository and the agent works at its top, not in `dir`.
+pub(crate) fn spec_notes(spec: &AgentSpec) -> Vec<String> {
+    let mut v = Vec::new();
+    if spec.worktree == WorktreeMode::Auto
+        && let Some(top) = repo_top(Path::new(&spec.dir))
+        && std::fs::canonicalize(&spec.dir).is_ok_and(|d| d != top)
+    {
+        v.push(format!(
+            "dir {} is not the top of its git repository; worktree auto makes a worktree of the whole repository {} and the agent works at its top, not in {}",
+            spec.dir,
+            top.display(),
+            spec.dir
+        ));
+    }
+    v
+}
+
+/// The top of the git repository (or worktree) that holds `dir`.
+fn repo_top(dir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    std::fs::canonicalize(top).ok()
+}
+
 fn overlaps(a: &str, b: &str) -> bool {
     let (a, b) = (Path::new(a), Path::new(b));
     a.starts_with(b) || b.starts_with(a)
@@ -511,6 +551,10 @@ pub fn create(d: &Arc<Daemon>, spec: AgentSpec) -> Result<AgentInfo, RpcError> {
         info
     };
     log::info!("agent {} created", spec.name);
+    for n in &info.notes {
+        log::warn!("agent {}: {n}", spec.name);
+        daemon_line(d, &spec.name, None, &format!("warning: {n}"));
+    }
     d.emit(Event::AgentCreated {
         agent: info.clone(),
     });
@@ -550,6 +594,7 @@ pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentIn
             let _ = std::fs::rename(log_path(d, name), log_path(d, &new.name));
             crate::transcript::rename(d, name, &new.name);
         }
+        e.notes = spec_notes(&new);
         e.spec = new;
         let info = e.info();
         g.map.insert(info.spec.name.clone(), e);
@@ -1060,6 +1105,8 @@ fn spawn_session(
     } else {
         e.harness_session.clone()
     };
+    e.notes = spec_notes(&e.spec);
+    let notes = e.notes.clone();
     e.state = AgentState::Running;
     e.was_running = true;
     e.paused = None;
@@ -1111,6 +1158,9 @@ fn spawn_session(
         &format!("session {session} started (pid {pid}) in {workdir}"),
     );
     daemon_line(d, name, Some(session), &sandbox_line(&sandbox_info));
+    for n in &notes {
+        daemon_line(d, name, Some(session), &format!("warning: {n}"));
+    }
     d.emit(Event::SessionStarted {
         name: name.to_string(),
         session,

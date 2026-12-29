@@ -1138,6 +1138,10 @@ pub struct AgentInfo {
     /// The harness session the next run resumes, if the harness supports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_session: Option<String>,
+    /// Warnings about the spec on this machine, e.g. `dir` is not the top
+    /// of its git repository while `worktree` is `auto`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 // Method params.
