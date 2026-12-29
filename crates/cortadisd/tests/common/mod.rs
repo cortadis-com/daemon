@@ -1,0 +1,130 @@
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use cortadis_daemon_protocol::client::Client;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+pub fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cortadisd")
+}
+
+/// A scratch CORTADIS_HOME, removed on drop.
+pub struct Home(pub PathBuf);
+
+impl Home {
+    pub fn new() -> Self {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("cdt-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        // Canonical path, so dirs compare equal to what the daemon sees.
+        Home(p.canonicalize().unwrap())
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.0.join("daemon.sock")
+    }
+
+    pub fn write(&self, rel: &str, contents: &str) {
+        let p = self.0.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, contents).unwrap();
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn command(home: &Path) -> Command {
+    let mut c = Command::new(bin());
+    c.env("CORTADIS_HOME", home)
+        .env_remove("CORTADIS_SOCKET")
+        .env("CORTADIS_KEYCHAIN", "memory")
+        .env("CORTADIS_LOG", "debug")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    c
+}
+
+pub struct TestDaemon {
+    pub home: Home,
+    pub child: Child,
+}
+
+impl TestDaemon {
+    pub fn start() -> Self {
+        Self::start_in(Home::new())
+    }
+
+    pub fn start_in(home: Home) -> Self {
+        let child = command(&home.0).spawn().unwrap();
+        let d = TestDaemon { home, child };
+        d.wait_ready();
+        d
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if Client::connect_raw(self.home.socket()).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("daemon did not start");
+    }
+
+    pub fn client(&self) -> Client {
+        let (c, _) = Client::connect(self.home.socket(), "test").unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        c
+    }
+
+    pub fn signal(&self, sig: i32) {
+        // SAFETY: plain kill(2) on our own child.
+        unsafe { libc::kill(self.child.id() as i32, sig) };
+    }
+
+    /// SIGTERM and wait for exit.
+    pub fn stop(mut self) -> (Home, std::process::ExitStatus) {
+        self.signal(libc::SIGTERM);
+        let st = self.child.wait().unwrap();
+        let home = std::mem::replace(&mut self.home, Home(PathBuf::new()));
+        std::mem::forget(self);
+        (home, st)
+    }
+}
+
+impl Drop for TestDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wait until `f` returns Some, or panic after `secs`.
+pub fn wait_for<T>(secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        if Instant::now() > deadline {
+            panic!("timed out");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
