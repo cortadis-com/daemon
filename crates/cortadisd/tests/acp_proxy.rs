@@ -533,3 +533,90 @@ fn old_subscriptions_do_not_get_attach_events() {
     });
     assert!(!saw_attach);
 }
+
+/// The names in the thread's latest `available_commands_update`.
+fn command_names(m: &Value, sid: &str) -> Option<Vec<String>> {
+    if m["method"] != "session/update" || m["params"]["sessionId"] != sid {
+        return None;
+    }
+    let u = &m["params"]["update"];
+    (u["sessionUpdate"] == "available_commands_update").then(|| {
+        u["availableCommands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap().to_string())
+            .collect()
+    })
+}
+
+#[test]
+fn harness_commands_pass_through_and_release() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = events(&d, "rev");
+    let mut s = spec(&d, "rev");
+    s.env.insert("FAKE_ACP_COMMANDS".into(), "1".into());
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
+    c.call::<AgentRun>(&RunParams {
+        name: "rev".into(),
+        prompt: Some("hello".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(turn_ended(&mut ev), "end_turn");
+
+    // The harness's commands are offered next to ours; its `release`
+    // collides with ours and is namespaced.
+    let mut zed = Editor::start(&d, "Zed");
+    let id = zed.load("rev");
+    let names = zed.wait(|m| command_names(m, "rev").filter(|n| n.iter().any(|n| n == "compact")));
+    assert_eq!(names, ["take-over", "release", "compact", "fake:release"]);
+    zed.response(id).unwrap();
+
+    // Both reach the harness as its own slash commands.
+    let id = zed.prompt("rev", "/compact");
+    zed.agent_text("rev", "echo: /compact");
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
+    let id = zed.prompt("rev", "/fake:release now");
+    zed.agent_text("rev", "echo: /release now");
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
+
+    // `/release`: Zed stops driving and keeps watching.
+    let mut t3 = Editor::start(&d, "T3 Code");
+    let id = t3.load("rev");
+    t3.response(id).unwrap();
+    t3.agent_text("rev", "rev is driven by Zed");
+    let id = zed.prompt("rev", "/release");
+    zed.agent_text("rev", "You stopped driving rev");
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
+    // The lock is free (earlier events show Zed taking it).
+    wait_event(&mut ev, |e| match e {
+        Event::DriverChanged { driver: None, .. } => Some(()),
+        _ => None,
+    });
+    t3.agent_text("rev", "Nobody drives rev now");
+
+    // T3 Code's next prompt drives; Zed still watches the turn.
+    let id = t3.prompt("rev", "mine");
+    t3.agent_text("rev", "echo: mine");
+    assert_eq!(stop_reason(t3.response(id)), "end_turn");
+    zed.agent_text("rev", "echo: mine");
+    let err = zed
+        .call(
+            "session/prompt",
+            json!({"sessionId": "rev", "prompt": [{"type": "text", "text": "me"}]}),
+        )
+        .unwrap_err();
+    assert_eq!(err["code"], codes::NOT_DRIVER);
+    let id = zed.prompt("rev", "/release");
+    zed.agent_text("rev", "not driving rev");
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
+    assert_eq!(state(&mut c, "rev"), AgentState::Running);
+    t3.close();
+    zed.close();
+}

@@ -29,6 +29,9 @@ pub struct Attach {
 struct Inner {
     drivers: HashMap<String, Attachment>,
     rings: HashMap<String, Ring>,
+    /// The harness's latest `available_commands_update` per agent, with its
+    /// session: state rather than history, so it is kept out of the ring.
+    commands: HashMap<String, (u64, Value)>,
 }
 
 #[derive(Default)]
@@ -87,12 +90,20 @@ impl Attach {
         self.lock().drivers.get(name).cloned()
     }
 
+    /// The replay, then the harness's current commands (if any).
     fn history(&self, name: &str) -> Vec<Value> {
-        self.lock()
+        let g = self.lock();
+        let mut out: Vec<Value> = g
             .rings
             .get(name)
             .map(|r| r.items.iter().map(|(v, _)| v.clone()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some((session, cmds)) = g.commands.get(name)
+            && g.rings.get(name).is_none_or(|r| r.session == *session)
+        {
+            out.push(cmds.clone());
+        }
+        out
     }
 
     /// Forget an agent that was removed.
@@ -100,21 +111,22 @@ impl Attach {
         let mut g = self.lock();
         g.rings.remove(name);
         g.drivers.remove(name);
+        g.commands.remove(name);
     }
 }
 
-/// Updates the proxy never forwards: the harness's own modes, config
-/// options and commands belong to the daemon, not to the client.
+/// Updates the proxy never forwards: the harness's own modes and config
+/// options belong to the daemon, not to the client. Its slash commands do
+/// go through (the proxy adds its own next to them).
 fn private_update(update: &Value) -> bool {
     matches!(
         update.get("sessionUpdate").and_then(Value::as_str),
-        Some(
-            "current_mode_update"
-                | "config_option_update"
-                | "available_commands_update"
-                | "session_info_update"
-        )
+        Some("current_mode_update" | "config_option_update" | "session_info_update")
     )
+}
+
+fn commands_update(update: &Value) -> bool {
+    update.get("sessionUpdate").and_then(Value::as_str) == Some("available_commands_update")
 }
 
 /// One ACP `SessionUpdate` of `name`'s session `session`: into the ring and
@@ -129,7 +141,8 @@ pub fn record(d: &Daemon, name: &str, session: u64, turn: Option<u64>, update: V
         std::borrow::Cow::Owned(s) => serde_json::from_str(&s).unwrap_or(Value::Null),
     };
     {
-        let mut g = d.attach.lock();
+        let mut guard = d.attach.lock();
+        let g = &mut *guard;
         let ring = g.rings.entry(name.to_string()).or_default();
         if ring.session != session {
             *ring = Ring {
@@ -137,7 +150,15 @@ pub fn record(d: &Daemon, name: &str, session: u64, turn: Option<u64>, update: V
                 ..Default::default()
             };
         }
-        ring.push(update.clone());
+        if commands_update(&update) {
+            g.commands
+                .insert(name.to_string(), (session, update.clone()));
+        } else {
+            ring.push(update.clone());
+            if g.commands.get(name).is_some_and(|(s, _)| *s != session) {
+                g.commands.remove(name);
+            }
+        }
     }
     d.emit(Event::AcpUpdate {
         name: name.to_string(),
@@ -292,5 +313,8 @@ mod tests {
             &json!({"sessionUpdate": "current_mode_update"})
         ));
         assert!(!private_update(&json!({"sessionUpdate": "plan"})));
+        assert!(!private_update(
+            &json!({"sessionUpdate": "available_commands_update"})
+        ));
     }
 }

@@ -154,6 +154,15 @@ method!(
     ()
 );
 method!(
+    /// Stop driving but keep following (protocol 8): releases the driver
+    /// lock if this connection holds it and stays attached as a watcher.
+    /// The next `agent.send` from an attached connection claims a free lock.
+    AgentRelease,
+    "agent.release",
+    attach::DetachParams,
+    ()
+);
+method!(
     /// Start a turn as the attached driver. Never starts the agent.
     AgentSend,
     "agent.send",
@@ -278,6 +287,7 @@ pub const ALL: &[&str] = &[
     AgentCancel::NAME,
     AgentAttach::NAME,
     AgentDetach::NAME,
+    AgentRelease::NAME,
     AgentSend::NAME,
     HarnessList::NAME,
     HarnessSet::NAME,

@@ -13,6 +13,7 @@
 //! - `agent.send` starts a turn as the driver and never starts, stops or
 //!   creates an agent: a stopped agent answers `NOT_RUNNING`. Prompts from
 //!   rooms and the CLI keep arriving and queue behind the driver's turn.
+//! - `agent.release` gives up the driver lock and keeps watching.
 //! - Detaching (or closing the connection) leaves the agent running.
 
 use serde::{Deserialize, Serialize};

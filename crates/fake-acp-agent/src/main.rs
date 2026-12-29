@@ -39,7 +39,9 @@
 //! and `session/set_mode`), `config` (a `mode` config option and
 //! `session/set_config_option`) or `none`), `FAKE_ACP_INITIAL_MODE` (default
 //! `auto`, like a machine whose Claude settings pick auto mode),
-//! `FAKE_ACP_REFUSE_MODE` (refuse mode changes).
+//! `FAKE_ACP_REFUSE_MODE` (refuse mode changes), `FAKE_ACP_COMMANDS` (send
+//! an `available_commands_update` with `compact` and `release` once a
+//! session is set up).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -84,6 +86,20 @@ impl Agent {
 
     fn error(&self, id: &Value, code: i64, msg: &str) {
         self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}));
+    }
+
+    /// The harness's own slash commands, with `FAKE_ACP_COMMANDS`.
+    fn commands(&self, session: &str) {
+        if std::env::var_os("FAKE_ACP_COMMANDS").is_none() {
+            return;
+        }
+        self.update(
+            session,
+            json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+                {"name": "compact", "description": "Compact the context"},
+                {"name": "release", "description": "The harness's own release"},
+            ]}),
+        );
     }
 
     fn update(&self, session: &str, update: Value) {
@@ -424,6 +440,7 @@ fn main() {
                 let mut result = json!({"sessionId": sid});
                 agent.offer(&sid, &mut result);
                 agent.reply(&id, result);
+                agent.commands(&sid);
             }
             "session/load" | "session/resume" => {
                 let sid = if method == "session/load" {
@@ -447,6 +464,7 @@ fn main() {
                         let mut result = json!({});
                         agent.offer(&sid, &mut result);
                         agent.reply(&id, result);
+                        agent.commands(&sid);
                     }
                     None => agent.error(&id, -32002, "session not found"),
                 }
