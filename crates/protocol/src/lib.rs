@@ -9,8 +9,12 @@
 //! app. It depends only on serde and serde_json (plus `dirs` with the default
 //! `paths` feature).
 
+pub mod agent;
+pub mod base64;
 pub mod daemon;
+pub mod decision;
 pub mod events;
+pub mod exec;
 pub mod handshake;
 pub mod methods;
 #[cfg(feature = "paths")]

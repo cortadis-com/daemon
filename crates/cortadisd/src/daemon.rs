@@ -7,6 +7,7 @@ use cortadis_daemon_protocol::events::Event;
 use cortadis_daemon_protocol::paths::Paths;
 use tokio::sync::broadcast;
 
+use crate::agents::Agents;
 use crate::config::Config;
 use crate::secrets::SecretStore;
 
@@ -16,6 +17,7 @@ pub struct Daemon {
     pub machine: String,
     pub started_at: SystemTime,
     pub secrets: Box<dyn SecretStore>,
+    pub agents: Agents,
     events: broadcast::Sender<Event>,
     next_id: AtomicU64,
 }
@@ -24,12 +26,14 @@ impl Daemon {
     pub fn new(paths: Paths, config: Config, secrets: Box<dyn SecretStore>) -> Self {
         let machine = config.machine.clone().unwrap_or_else(hostname);
         let (events, _) = broadcast::channel(1024);
+        let agents = Agents::load(&paths, &machine);
         Self {
             paths,
             config,
             machine,
             started_at: SystemTime::now(),
             secrets,
+            agents,
             events,
             next_id: AtomicU64::new(1),
         }

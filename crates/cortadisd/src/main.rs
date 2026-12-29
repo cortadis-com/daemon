@@ -100,10 +100,12 @@ async fn serve(
     );
 
     let accept = tokio::spawn(listener.run(d.clone()));
+    agents::boot(&d);
     shutdown_signal().await;
     log::info!("shutting down");
     accept.abort();
     d.emit(Event::DaemonShuttingDown);
+    agents::shutdown(&d).await;
     // Let connection tasks flush the shutdown event.
     tokio::time::sleep(Duration::from_millis(100)).await;
     #[cfg(unix)]

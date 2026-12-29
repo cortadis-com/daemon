@@ -1,0 +1,1069 @@
+//! The agent spec: one schema, the single source for CLI flags, TUI forms
+//! and the Machines page. Validation lives here, once ([`AgentSpec::validate`]).
+//!
+//! [`FIELDS`] lists every leaf field with its CLI flag and a description, so
+//! clients can check they expose all of them. [`AgentPatch`] is the same
+//! shape with every leaf optional, for `agent.update`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeMode {
+    /// Work in `dir` itself; a second running agent on the same folder is refused.
+    #[default]
+    Off,
+    /// Each agent gets its own git worktree of `dir`.
+    Auto,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Isolation {
+    /// No sandbox. Needs an explicit flag in clients.
+    None,
+    /// OS sandbox per session (tier 1).
+    #[default]
+    Process,
+    /// Container or microVM per agent (tier 2).
+    Vm,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Network {
+    None,
+    /// Through the daemon, allowlisted hosts only.
+    #[default]
+    Allowlist,
+    Full,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartPolicy {
+    #[default]
+    No,
+    OnFailure,
+    UnlessStopped,
+}
+
+/// What to do with a request, by who sent it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustAction {
+    /// Run at tier 1 (process sandbox).
+    Process,
+    /// Run at tier 2 (container or VM).
+    Vm,
+    /// Ask the owner before acting.
+    Approval,
+    /// Refuse.
+    Deny,
+}
+
+macro_rules! kebab_enum {
+    ($ty:ident { $($variant:ident = $s:literal),* $(,)? }) => {
+        impl $ty {
+            pub const CHOICES: &'static [&'static str] = &[$($s),*];
+            pub fn as_str(self) -> &'static str {
+                match self { $($ty::$variant => $s),* }
+            }
+        }
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+        impl FromStr for $ty {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, String> {
+                match s {
+                    $($s => Ok($ty::$variant),)*
+                    _ => Err(format!("expected one of: {}", Self::CHOICES.join(", "))),
+                }
+            }
+        }
+    };
+}
+
+kebab_enum!(WorktreeMode { Off = "off", Auto = "auto" });
+kebab_enum!(Isolation { None = "none", Process = "process", Vm = "vm" });
+kebab_enum!(Network { None = "none", Allowlist = "allowlist", Full = "full" });
+kebab_enum!(RestartPolicy { No = "no", OnFailure = "on-failure", UnlessStopped = "unless-stopped" });
+/// What happens when a decision is not answered by its deadline.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum OnTimeout {
+    #[default]
+    Deny,
+    /// Take the recommended option if there is one, else deny.
+    Recommended,
+}
+
+kebab_enum!(OnTimeout { Deny = "deny", Recommended = "recommended" });
+kebab_enum!(TrustAction { Process = "process", Vm = "vm", Approval = "approval", Deny = "deny" });
+
+/// An extra path the agent may use. CLI form: `PATH` or `PATH:ro`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl FromStr for Mount {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (path, read_only) = match s.rsplit_once(':') {
+            Some((p, "ro")) => (p, true),
+            Some((p, "rw")) => (p, false),
+            _ => (s, false),
+        };
+        if path.is_empty() {
+            return Err("empty mount path".into());
+        }
+        Ok(Mount {
+            path: path.into(),
+            read_only,
+        })
+    }
+}
+
+impl fmt::Display for Mount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.read_only {
+            write!(f, "{}:ro", self.path)
+        } else {
+            f.write_str(&self.path)
+        }
+    }
+}
+
+/// Parse a CLI `KEY=VALUE` pair.
+pub fn parse_env_pair(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.into(), v.into())),
+        _ => Err(format!("expected KEY=VALUE, got {s:?}")),
+    }
+}
+
+/// Resource limits. 0 means no limit.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Limits {
+    /// CPU cores (fractions allowed).
+    pub cpus: f64,
+    pub memory_mb: u64,
+    /// A session is stopped after this long.
+    pub wall_time_secs: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrustPolicy {
+    pub owner: TrustAction,
+    pub org: TrustAction,
+    pub outside: TrustAction,
+}
+
+impl Default for TrustPolicy {
+    fn default() -> Self {
+        Self {
+            owner: TrustAction::Process,
+            org: TrustAction::Process,
+            outside: TrustAction::Approval,
+        }
+    }
+}
+
+/// How the agent's decisions (daemon#15) time out.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct DecisionPolicy {
+    /// Seconds a decision waits for an answer. 0 means forever.
+    pub timeout_secs: u64,
+    pub on_timeout: OnTimeout,
+}
+
+pub const DEFAULT_DECISION_TIMEOUT_SECS: u64 = 3600;
+
+impl Default for DecisionPolicy {
+    fn default() -> Self {
+        Self {
+            timeout_secs: DEFAULT_DECISION_TIMEOUT_SECS,
+            on_timeout: OnTimeout::Deny,
+        }
+    }
+}
+
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+
+fn default_idle() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+/// One agent. Plain values come before tables so the TOML file stays valid.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AgentSpec {
+    pub name: String,
+    pub harness: String,
+    /// Absolute path of the working folder.
+    pub dir: String,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    #[serde(default)]
+    pub worktree: WorktreeMode,
+    #[serde(default)]
+    pub isolation: Isolation,
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub restart: RestartPolicy,
+    /// A session exits after this long without activity. 0 means never.
+    #[serde(default = "default_idle")]
+    pub idle_timeout_secs: u64,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub trust: TrustPolicy,
+    #[serde(default)]
+    pub decisions: DecisionPolicy,
+}
+
+impl AgentSpec {
+    /// A spec with defaults for everything but the required fields.
+    pub fn new(
+        name: impl Into<String>,
+        harness: impl Into<String>,
+        dir: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            harness: harness.into(),
+            dir: dir.into(),
+            rooms: Vec::new(),
+            worktree: WorktreeMode::default(),
+            isolation: Isolation::default(),
+            network: Network::default(),
+            restart: RestartPolicy::default(),
+            idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
+            env: BTreeMap::new(),
+            mounts: Vec::new(),
+            limits: Limits::default(),
+            trust: TrustPolicy::default(),
+            decisions: DecisionPolicy::default(),
+        }
+    }
+
+    /// Check everything that can be checked without touching the machine.
+    pub fn validate(&self) -> Result<(), SpecError> {
+        validate_name(&self.name)?;
+        if !valid_ident(&self.harness) {
+            return Err(SpecError::new(
+                "harness",
+                "must be lowercase letters, digits and dashes",
+            ));
+        }
+        if !is_absolute(&self.dir) {
+            return Err(SpecError::new("dir", "must be an absolute path"));
+        }
+        for (i, room) in self.rooms.iter().enumerate() {
+            if room.is_empty() || room.len() > 100 || room.chars().any(char::is_whitespace) {
+                return Err(SpecError::new(
+                    "rooms",
+                    format!("bad room {room:?}: 1 to 100 characters, no spaces"),
+                ));
+            }
+            if self.rooms[..i].contains(room) {
+                return Err(SpecError::new(
+                    "rooms",
+                    format!("room {room:?} listed twice"),
+                ));
+            }
+        }
+        for k in self.env.keys() {
+            let ok = k
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                return Err(SpecError::new("env", format!("bad variable name {k:?}")));
+            }
+            if k.starts_with("CORTADIS_") {
+                return Err(SpecError::new(
+                    "env",
+                    format!("{k} is reserved (CORTADIS_ variables are set by the daemon)"),
+                ));
+            }
+        }
+        for m in &self.mounts {
+            if !is_absolute(&m.path) {
+                return Err(SpecError::new(
+                    "mounts",
+                    format!("mount {:?} must be an absolute path", m.path),
+                ));
+            }
+        }
+        if !self.limits.cpus.is_finite() || self.limits.cpus < 0.0 {
+            return Err(SpecError::new(
+                "limits.cpus",
+                "must be 0 (no limit) or more",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The spec with `patch` applied. Validate the result.
+    pub fn apply(&self, patch: &AgentPatch) -> AgentSpec {
+        let mut s = self.clone();
+        macro_rules! set {
+            ($($f:ident).+) => {
+                if let Some(v) = &patch.$($f).+ {
+                    s.$($f).+ = v.clone();
+                }
+            };
+        }
+        set!(name);
+        set!(harness);
+        set!(dir);
+        set!(rooms);
+        set!(worktree);
+        set!(isolation);
+        set!(network);
+        set!(restart);
+        set!(idle_timeout_secs);
+        set!(env);
+        set!(mounts);
+        set!(limits.cpus);
+        set!(limits.memory_mb);
+        set!(limits.wall_time_secs);
+        set!(trust.owner);
+        set!(trust.org);
+        set!(trust.outside);
+        set!(decisions.timeout_secs);
+        set!(decisions.on_timeout);
+        s
+    }
+
+    /// Read a field by its [`FieldInfo::path`], as JSON.
+    pub fn field(&self, path: &str) -> Option<Value> {
+        let mut v = serde_json::to_value(self).ok()?;
+        for part in path.split('.') {
+            v = v.get_mut(part)?.take();
+        }
+        Some(v)
+    }
+}
+
+pub fn validate_name(name: &str) -> Result<(), SpecError> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(SpecError::new(
+            "name",
+            "1 to 63 characters: lowercase letters, digits, '-', '_' or '.', starting with a letter or digit",
+        ))
+    }
+}
+
+fn valid_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn is_absolute(p: &str) -> bool {
+    std::path::Path::new(p).is_absolute()
+}
+
+/// Every leaf optional. Lists and `env` replace the whole value.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct AgentPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<WorktreeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mounts: Option<Vec<Mount>>,
+    #[serde(default, skip_serializing_if = "LimitsPatch::is_empty")]
+    pub limits: LimitsPatch,
+    #[serde(default, skip_serializing_if = "TrustPatch::is_empty")]
+    pub trust: TrustPatch,
+    #[serde(default, skip_serializing_if = "DecisionsPatch::is_empty")]
+    pub decisions: DecisionsPatch,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DecisionsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<OnTimeout>,
+}
+
+impl DecisionsPatch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct LimitsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_time_secs: Option<u64>,
+}
+
+impl LimitsPatch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct TrustPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<TrustAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<TrustAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<TrustAction>,
+}
+
+impl TrustPatch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+impl AgentPatch {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Set one field by its [`FieldInfo::path`] from JSON. Generic forms
+    /// (the TUI) can edit any field through this.
+    pub fn set(&mut self, path: &str, value: Value) -> Result<(), SpecError> {
+        if field(path).is_none() {
+            return Err(SpecError::new(path, "unknown field"));
+        }
+        let mut v =
+            serde_json::to_value(&*self).map_err(|e| SpecError::new(path, e.to_string()))?;
+        let mut cur = &mut v;
+        let parts: Vec<&str> = path.split('.').collect();
+        for part in &parts[..parts.len() - 1] {
+            let obj = cur.as_object_mut().expect("patch is an object");
+            cur = obj
+                .entry(part.to_string())
+                .or_insert_with(|| Value::Object(Default::default()));
+        }
+        cur.as_object_mut()
+            .expect("patch is an object")
+            .insert(parts[parts.len() - 1].to_string(), value);
+        *self = serde_json::from_value(v).map_err(|e| SpecError::new(path, e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// A validation error, sent as `data` with `INVALID_SPEC`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SpecError {
+    /// A [`FieldInfo::path`].
+    pub field: String,
+    pub message: String,
+}
+
+impl SpecError {
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for SpecError {}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldKind {
+    Text,
+    Path,
+    /// One of [`FieldInfo::choices`].
+    Choice,
+    Integer,
+    Number,
+    /// Repeatable text values.
+    List,
+    /// Repeatable `KEY=VALUE`.
+    Map,
+    /// Repeatable `PATH[:ro]`.
+    Mounts,
+}
+
+/// One leaf of [`AgentSpec`].
+#[derive(Serialize, Clone, Copy, Debug)]
+pub struct FieldInfo {
+    /// Dotted path in the spec JSON, e.g. `limits.cpus`.
+    pub path: &'static str,
+    /// Long CLI flag without dashes, e.g. `cpus` for `--cpus`. The CLI may
+    /// take `name` as a positional argument with this id.
+    pub flag: &'static str,
+    pub kind: FieldKind,
+    /// The flag can be given more than once.
+    pub repeatable: bool,
+    pub required: bool,
+    pub choices: &'static [&'static str],
+    pub description: &'static str,
+}
+
+const fn f(
+    path: &'static str,
+    flag: &'static str,
+    kind: FieldKind,
+    description: &'static str,
+) -> FieldInfo {
+    FieldInfo {
+        path,
+        flag,
+        kind,
+        repeatable: matches!(kind, FieldKind::List | FieldKind::Map | FieldKind::Mounts),
+        required: false,
+        choices: &[],
+        description,
+    }
+}
+
+const fn req(mut fi: FieldInfo) -> FieldInfo {
+    fi.required = true;
+    fi
+}
+
+const fn choice(mut fi: FieldInfo, choices: &'static [&'static str]) -> FieldInfo {
+    fi.choices = choices;
+    fi
+}
+
+use FieldKind as K;
+
+/// Every leaf field of [`AgentSpec`], in display order.
+pub const FIELDS: &[FieldInfo] = &[
+    req(f(
+        "name",
+        "name",
+        K::Text,
+        "Agent name, unique on this machine",
+    )),
+    req(f(
+        "harness",
+        "harness",
+        K::Text,
+        "Harness that runs the agent, e.g. claude-code or codex",
+    )),
+    req(f("dir", "dir", K::Path, "Working folder (absolute path)")),
+    f(
+        "rooms",
+        "room",
+        K::List,
+        "Rooms the agent is in (zero or more)",
+    ),
+    choice(
+        f(
+            "worktree",
+            "worktree",
+            K::Choice,
+            "auto gives the agent its own git worktree of dir",
+        ),
+        WorktreeMode::CHOICES,
+    ),
+    choice(
+        f(
+            "isolation",
+            "isolation",
+            K::Choice,
+            "Sandbox tier: none, process (OS sandbox) or vm",
+        ),
+        Isolation::CHOICES,
+    ),
+    choice(
+        f(
+            "network",
+            "network",
+            K::Choice,
+            "Network access: none, allowlist (through the daemon) or full",
+        ),
+        Network::CHOICES,
+    ),
+    choice(
+        f(
+            "restart",
+            "restart",
+            K::Choice,
+            "Restart policy after a crash or reboot",
+        ),
+        RestartPolicy::CHOICES,
+    ),
+    f(
+        "idle_timeout_secs",
+        "idle-timeout",
+        K::Integer,
+        "Seconds without activity before the session exits (0 = never)",
+    ),
+    f(
+        "env",
+        "env",
+        K::Map,
+        "Environment variables for the harness (KEY=VALUE)",
+    ),
+    f(
+        "mounts",
+        "mount",
+        K::Mounts,
+        "Extra paths the agent may use (PATH or PATH:ro)",
+    ),
+    f(
+        "limits.cpus",
+        "cpus",
+        K::Number,
+        "CPU cores the session may use (0 = no limit)",
+    ),
+    f(
+        "limits.memory_mb",
+        "memory",
+        K::Integer,
+        "Memory limit in MB (0 = no limit)",
+    ),
+    f(
+        "limits.wall_time_secs",
+        "wall-time",
+        K::Integer,
+        "Stop a session after this many seconds (0 = no limit)",
+    ),
+    choice(
+        f(
+            "trust.owner",
+            "trust-owner",
+            K::Choice,
+            "What to do with requests from the owner",
+        ),
+        TrustAction::CHOICES,
+    ),
+    choice(
+        f(
+            "trust.org",
+            "trust-org",
+            K::Choice,
+            "What to do with requests from org members",
+        ),
+        TrustAction::CHOICES,
+    ),
+    choice(
+        f(
+            "trust.outside",
+            "trust-outside",
+            K::Choice,
+            "What to do with requests from outside the owner's orgs",
+        ),
+        TrustAction::CHOICES,
+    ),
+    f(
+        "decisions.timeout_secs",
+        "decision-timeout",
+        K::Integer,
+        "Seconds a decision waits for an answer (0 = forever)",
+    ),
+    choice(
+        f(
+            "decisions.on_timeout",
+            "decision-on-timeout",
+            K::Choice,
+            "When a decision times out: deny, or take the recommended option",
+        ),
+        OnTimeout::CHOICES,
+    ),
+];
+
+/// Look up a field by path.
+pub fn field(path: &str) -> Option<&'static FieldInfo> {
+    FIELDS.iter().find(|f| f.path == path)
+}
+
+// Runtime view.
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// Exists, never run on this daemon.
+    Created,
+    /// Waiting for a free slot (max running agents reached).
+    Queued,
+    Running,
+    /// Stopped by the owner (or idle, or wall time).
+    Stopped,
+    /// The harness exited on its own.
+    Exited,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    /// Exited with status 0 on its own.
+    Exited,
+    /// Non-zero exit or killed by a signal.
+    Crashed,
+    /// `agent.stop`, `agent.restart` or `agent.rm`.
+    Stopped,
+    IdleTimeout,
+    WallTime,
+    DaemonShutdown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ExitInfo {
+    pub session: u64,
+    pub reason: ExitReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub pid: u32,
+    /// Unix seconds.
+    pub started_at: u64,
+    /// Where the harness runs: `dir`, or the agent's worktree.
+    pub workdir: String,
+}
+
+/// What `agent.get`, `agent.list` (ps) and events return.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AgentInfo {
+    pub spec: AgentSpec,
+    /// The machine this agent is bound to.
+    pub machine: String,
+    pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<ExitInfo>,
+    /// Automatic restarts since the last explicit run.
+    pub restarts: u32,
+    /// Interactive shells open in the agent's sandbox (`exec -it`).
+    pub shells: u32,
+}
+
+// Method params.
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct CreateParams {
+    pub spec: AgentSpec,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct UpdateParams {
+    pub name: String,
+    pub patch: AgentPatch,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NameParams {
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct ListParams {
+    /// Include agents that are not running or queued (`ps -a`).
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct RunParams {
+    pub name: String,
+    /// Create the agent from this spec first (for one-shots). Its name must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<AgentSpec>,
+    /// Remove the agent when the session ends (`run --rm`).
+    #[serde(default)]
+    pub rm: bool,
+    /// Queue instead of refusing when the machine is at its cap.
+    #[serde(default)]
+    pub queue: bool,
+    /// First prompt for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PromptParams {
+    pub name: String,
+    pub text: String,
+    /// Starts the session if needed; queue it when at the cap.
+    #[serde(default)]
+    pub queue: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LogsParams {
+    pub name: String,
+    /// Keep streaming new lines as `event` notifications (SessionOutput).
+    #[serde(default)]
+    pub follow: bool,
+    /// Only the last N lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LogsResult {
+    pub lines: Vec<String>,
+    /// Set when following; pass to `events.unsubscribe` to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RoomParams {
+    pub name: String,
+    pub room: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MoveParams {
+    pub name: String,
+    /// Target machine name.
+    pub to: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn full() -> AgentSpec {
+        let mut s = AgentSpec::new("reviewer", "claude-code", "/tmp/x");
+        s.rooms = vec!["#a".into()];
+        s.env.insert("A".into(), "b".into());
+        s.mounts.push("/tmp/m:ro".parse().unwrap());
+        s
+    }
+
+    fn leaves(v: &Value, prefix: &str, out: &mut Vec<String>) {
+        if let Value::Object(m) = v {
+            for (k, v) in m {
+                let p = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                if v.is_object() && k != "env" {
+                    leaves(v, &p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn fields_cover_spec_exactly() {
+        let mut got = Vec::new();
+        leaves(&serde_json::to_value(full()).unwrap(), "", &mut got);
+        let want: Vec<String> = FIELDS.iter().map(|f| f.path.to_string()).collect();
+        assert_eq!(sorted(got), sorted(want));
+    }
+
+    #[test]
+    fn patch_covers_every_field() {
+        let target = {
+            let mut s = full();
+            s.name = "other".into();
+            s.harness = "codex".into();
+            s.dir = "/srv".into();
+            s.rooms = vec!["#b".into(), "#c".into()];
+            s.worktree = WorktreeMode::Auto;
+            s.isolation = Isolation::Vm;
+            s.network = Network::Full;
+            s.restart = RestartPolicy::UnlessStopped;
+            s.idle_timeout_secs = 5;
+            s.env = BTreeMap::from([("X".into(), "1".into())]);
+            s.mounts = vec![];
+            s.limits = Limits {
+                cpus: 1.5,
+                memory_mb: 512,
+                wall_time_secs: 60,
+            };
+            s.trust = TrustPolicy {
+                owner: TrustAction::Vm,
+                org: TrustAction::Approval,
+                outside: TrustAction::Deny,
+            };
+            s.decisions = DecisionPolicy {
+                timeout_secs: 30,
+                on_timeout: OnTimeout::Recommended,
+            };
+            s
+        };
+        let mut patch = AgentPatch::default();
+        for fi in FIELDS {
+            patch.set(fi.path, target.field(fi.path).unwrap()).unwrap();
+        }
+        let mut keys = Vec::new();
+        leaves(&serde_json::to_value(&patch).unwrap(), "", &mut keys);
+        assert_eq!(keys.len(), FIELDS.len());
+        let applied = full().apply(&patch);
+        assert_eq!(applied, target);
+        for fi in FIELDS {
+            assert_ne!(
+                full().field(fi.path),
+                target.field(fi.path),
+                "test target must change {}",
+                fi.path
+            );
+        }
+    }
+
+    #[test]
+    fn flags_unique_and_choices_parse() {
+        let mut flags: Vec<_> = FIELDS.iter().map(|f| f.flag).collect();
+        flags.sort();
+        flags.dedup();
+        assert_eq!(flags.len(), FIELDS.len());
+        for fi in FIELDS {
+            assert_eq!(
+                fi.kind == FieldKind::Choice,
+                !fi.choices.is_empty(),
+                "{}",
+                fi.path
+            );
+            for c in fi.choices {
+                // Every choice round-trips through the spec.
+                let mut p = AgentPatch::default();
+                p.set(fi.path, Value::String(c.to_string())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn validation() {
+        assert!(full().validate().is_ok());
+        let bad = |f: &dyn Fn(&mut AgentSpec), field: &str| {
+            let mut s = full();
+            f(&mut s);
+            assert_eq!(s.validate().unwrap_err().field, field);
+        };
+        bad(&|s| s.name = "Bad Name".into(), "name");
+        bad(&|s| s.name = String::new(), "name");
+        bad(&|s| s.harness = "Claude".into(), "harness");
+        bad(&|s| s.dir = "relative".into(), "dir");
+        bad(&|s| s.rooms = vec!["#a".into(), "#a".into()], "rooms");
+        bad(&|s| s.rooms = vec!["has space".into()], "rooms");
+        bad(
+            &|s| {
+                s.env.insert("1X".into(), String::new());
+            },
+            "env",
+        );
+        bad(
+            &|s| {
+                s.env.insert("CORTADIS_TOKEN".into(), String::new());
+            },
+            "env",
+        );
+        bad(&|s| s.mounts = vec!["rel".parse().unwrap()], "mounts");
+        bad(&|s| s.limits.cpus = -1.0, "limits.cpus");
+    }
+
+    #[test]
+    fn mount_and_env_parsing() {
+        let m: Mount = "/a:ro".parse().unwrap();
+        assert_eq!(
+            m,
+            Mount {
+                path: "/a".into(),
+                read_only: true
+            }
+        );
+        assert_eq!(m.to_string(), "/a:ro");
+        assert!(!"/a".parse::<Mount>().unwrap().read_only);
+        assert_eq!(parse_env_pair("A=b=c").unwrap(), ("A".into(), "b=c".into()));
+        assert!(parse_env_pair("=x").is_err());
+        assert_eq!(
+            "on-failure".parse::<RestartPolicy>().unwrap(),
+            RestartPolicy::OnFailure
+        );
+        assert!("x".parse::<Isolation>().is_err());
+    }
+
+    #[test]
+    fn minimal_json_gets_defaults() {
+        let s: AgentSpec =
+            serde_json::from_str(r#"{"name":"a","harness":"codex","dir":"/x"}"#).unwrap();
+        assert_eq!(s, AgentSpec::new("a", "codex", "/x"));
+        assert_eq!(s.idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn unknown_patch_field() {
+        assert!(AgentPatch::default().set("nope", Value::Null).is_err());
+    }
+}

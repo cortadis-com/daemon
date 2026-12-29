@@ -26,7 +26,27 @@ Files, all under `~/.config/cortadis/` (`CORTADIS_HOME` overrides):
 - `daemon.sock`, `daemon.sock.lock`: the socket and the single-instance lock (holds the pid).
 - `logs/daemon.log`: JSON lines, rotated by size.
 
+- `agents/<name>.toml`: one file per agent spec (mode 0600).
+- `state/agents.json`: machine binding and whether each agent was running (for restart policies).
+- `logs/agents/<name>.log`: each agent's session log, size-capped.
+- `worktrees/<name>`: the agent's git worktree with `worktree = "auto"`.
+
 Tokens only ever go to the OS keychain.
+
+## Agents
+
+Agents work like containers: `agent.create` makes one (nothing runs), `agent.run` starts its one session, `agent.stop`, `agent.restart`, `agent.rm`, `agent.list` (ps), `agent.logs` (with follow), `agent.prompt`, `agent.exec` (a command or a PTY shell in the agent's sandbox), `agent.join` / `agent.leave` (rooms), `agent.move` (machine binding).
+
+The spec is one type, `AgentSpec`, in the protocol crate. `FIELDS` lists every field with its CLI flag and description so the CLI and the terminal dashboard can expose all of them; `AgentPatch` changes any subset; `AgentSpec::validate` is the one place for validation.
+
+Until the ACP adapters land, a harness is a command started in the agent's workdir that reads prompts from stdin as JSON lines (`{"type":"prompt","text":"..."}`). Override or add harness commands in `daemon.toml`:
+
+```toml
+max_running = 4
+
+[harnesses.codex]
+command = ["codex"]
+```
 
 ## Development
 

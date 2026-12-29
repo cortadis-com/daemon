@@ -1,5 +1,6 @@
 //! `daemon.toml`. Every key is optional.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -17,6 +18,23 @@ pub struct Config {
     pub keychain: String,
     /// Name of this machine; defaults to the hostname.
     pub machine: Option<String>,
+    /// Max agents running at once; defaults from cores and memory.
+    pub max_running: Option<u32>,
+    /// First automatic restart delay; doubles per restart up to the max.
+    pub restart_backoff_ms: u64,
+    pub restart_backoff_max_ms: u64,
+    /// How long a harness gets after SIGTERM before SIGKILL.
+    pub stop_grace_ms: u64,
+    /// Size cap for each agent's session log (one rotated file kept).
+    pub agent_log_max_bytes: u64,
+    /// Override or add harness commands: `[harnesses.codex] command = ["codex", "acp"]`.
+    pub harnesses: BTreeMap<String, HarnessConfig>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessConfig {
+    pub command: Vec<String>,
 }
 
 impl Default for Config {
@@ -27,6 +45,12 @@ impl Default for Config {
             log_level: "info".into(),
             keychain: "os".into(),
             machine: None,
+            max_running: None,
+            restart_backoff_ms: 1000,
+            restart_backoff_max_ms: 60_000,
+            stop_grace_ms: 5000,
+            agent_log_max_bytes: 2 * 1024 * 1024,
+            harnesses: BTreeMap::new(),
         }
     }
 }
@@ -50,8 +74,40 @@ impl Config {
         if cfg.log_max_bytes < 4096 {
             return Err("log_max_bytes must be at least 4096".into());
         }
+        if cfg.max_running == Some(0) {
+            return Err("max_running must be at least 1".into());
+        }
+        if cfg.harnesses.values().any(|h| h.command.is_empty()) {
+            return Err("harness command must not be empty".into());
+        }
         Ok(cfg)
     }
+
+    /// `max_running`, or one agent per core, at most one per GB of memory.
+    pub fn max_running(&self) -> u32 {
+        self.max_running.unwrap_or_else(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+            let gb = memory_bytes().map_or(u32::MAX, |b| (b >> 30) as u32);
+            cores.min(gb).max(1)
+        })
+    }
+}
+
+#[cfg(unix)]
+fn memory_bytes() -> Option<u64> {
+    // SAFETY: sysconf has no preconditions.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    (pages > 0 && size > 0).then(|| pages as u64 * size as u64)
+}
+
+#[cfg(not(unix))]
+fn memory_bytes() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -64,5 +120,8 @@ mod tests {
         assert_eq!(c.log_files, 5);
         assert_eq!(c.log_max_bytes, 5 * 1024 * 1024);
         assert!(toml::from_str::<Config>("nope = 1").is_err());
+        let c: Config = toml::from_str("[harnesses.fake]\ncommand = [\"/bin/sh\", \"x\"]").unwrap();
+        assert_eq!(c.harnesses["fake"].command.len(), 2);
+        assert!(Config::default().max_running() >= 1);
     }
 }
