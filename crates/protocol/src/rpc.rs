@@ -186,4 +186,9 @@ pub mod codes {
     pub const HARNESS_DISABLED: i32 = -32022;
     /// The agent's trust policy refuses requests from this origin.
     pub const TRUST_REFUSED: i32 = -32023;
+    /// A sandboxed session needs a stored harness token (`harness.login`).
+    pub const HARNESS_NOT_SIGNED_IN: i32 = -32024;
+    /// The git settings in the agent's folder changed since its last
+    /// sandboxed session (hooks, core.hooksPath, includes, ...).
+    pub const GIT_CONFIG_CHANGED: i32 = -32025;
 }

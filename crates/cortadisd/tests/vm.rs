@@ -263,7 +263,8 @@ fn vm_network_goes_through_the_allowlist() {
     let mut c = env.d.client();
     let port = test_server("HELLO-FROM-TEST-SERVER");
     let mut s = vm_spec("vm-net", env.d.project("vm-net"), Network::Allowlist);
-    s.network_allow = vec!["localhost".into()];
+    // The proxy runs on the host: its loopback is reachable on named ports only.
+    s.network_allow = vec![format!("localhost:{port}")];
     create(&mut c, s);
     let script = format!(
         "curl -sS -m 20 http://localhost:{port}/ok; echo; \
@@ -272,7 +273,7 @@ fn vm_network_goes_through_the_allowlist() {
     );
     let o = exec(&mut c, "vm-net", &script, false);
     let sb = o.started.sandbox.clone().expect("sandbox info");
-    assert!(sb.allow.contains(&"localhost".to_string()));
+    assert!(sb.allow.contains(&format!("localhost:{port}")));
     assert!(o.text.contains("HELLO-FROM-TEST-SERVER"), "{:?}", o.text);
     assert!(o.text.contains("BLOCKED-403"), "{:?}", o.text);
     assert!(o.text.contains("NO-DIRECT"), "{:?}", o.text);

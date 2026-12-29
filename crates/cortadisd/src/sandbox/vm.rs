@@ -936,12 +936,11 @@ pub fn exec_argv(
 }
 
 /// Credentials the daemon itself injects into an agent's container, as
-/// environment variables. Empty for now: the harness gets only what the
-/// spec mounts or sets in `env` (for example `CLAUDE_CODE_OAUTH_TOKEN`, or
-/// a mounted `~/.claude`). This is the hook for a daemon-brokered sign-in
-/// (pending decision): values returned here are set on the helper process
-/// and forwarded by name, never written into the image or onto a command
-/// line.
+/// environment variables. Empty: the harness token stored with
+/// `harness.login` is set by the session code and forwarded by name
+/// through [`super::Opts::env_keys`] (see `credentials::for_session`).
+/// Values returned here are set on the helper process and forwarded by
+/// name, never written into the image or onto a command line.
 pub fn injected_credentials(_spec: &AgentSpec) -> Vec<(String, String)> {
     Vec::new()
 }

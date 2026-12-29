@@ -174,7 +174,10 @@ impl Agent {
                 eprintln!("bye");
                 std::process::exit(0);
             }
-            "env" => format!("FOO={}", std::env::var("FOO").unwrap_or_default()),
+            "env" => {
+                let var = text.split_whitespace().nth(1).unwrap_or("FOO");
+                format!("{var}={}", std::env::var(var).unwrap_or_default())
+            }
             "history" => format!("history: {} prompts", history.len()),
             "slow" => {
                 self.say(session, "working");

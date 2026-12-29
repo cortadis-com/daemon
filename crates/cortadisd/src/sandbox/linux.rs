@@ -51,7 +51,7 @@ pub struct Wrapped {
 pub fn wrap(p: &Policy, argv: &[String]) -> Result<Wrapped, String> {
     let abi = landlock_abi();
     let mut notes = vec![
-        "git hooks and harness settings stay writable inside writable folders (Landlock cannot carve them out)".to_string(),
+        "git config and hooks and harness settings stay writable inside writable folders (Landlock cannot carve them out); the daemon refuses a session if the git config changed".to_string(),
         ".env files outside the folder are hidden only directly in HOME".to_string(),
     ];
     if abi >= 1 {
@@ -59,6 +59,11 @@ pub fn wrap(p: &Policy, argv: &[String]) -> Result<Wrapped, String> {
             notes.push(format!(
                 "TCP outside the proxy is not blocked: Landlock ABI {abi} has no network rules (needs Linux 6.7); UDP and raw sockets are"
             ));
+        }
+        if p.network == Network::Allowlist && abi >= 4 && !p.loopback_ports.is_empty() {
+            notes.push(
+                "listed local ports are reachable directly on any host, not only loopback (Landlock network rules match ports only)".into(),
+            );
         }
         if abi < 9 {
             notes.push(format!(
@@ -117,7 +122,12 @@ fn bwrap_argv(bwrap: &Path, p: &Policy, argv: &[String]) -> Vec<String> {
     {
         v.extend(["--bind".into(), s(w), s(w)]);
     }
-    for r in p.read_only.iter().filter(|r| r.exists()) {
+    for r in p
+        .read_only
+        .iter()
+        .chain(&p.deny_write)
+        .filter(|r| r.exists())
+    {
         v.extend(["--ro-bind".into(), s(r), s(r)]);
     }
     for d in p
@@ -246,6 +256,11 @@ fn landlock_restrict(p: &Policy) -> Result<(), Box<dyn std::error::Error>> {
     }
     if net && let Some(port) = p.proxy_port {
         rc = rc.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
+        // Landlock rules are per port, not per host: a listed local port
+        // is reachable on any host directly.
+        for lp in &p.loopback_ports {
+            rc = rc.add_rule(NetPort::new(*lp, AccessNet::ConnectTcp))?;
+        }
     }
     let st = rc.restrict_self()?;
     if st.ruleset == RulesetStatus::NotEnforced {

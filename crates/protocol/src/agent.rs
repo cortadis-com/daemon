@@ -296,7 +296,10 @@ pub struct AgentSpec {
     #[serde(default)]
     pub network: Network,
     /// Hosts reachable with `network = allowlist`, on top of the harness's
-    /// defaults. `example.com`, or `*.example.com` for its subdomains.
+    /// defaults. `example.com`, or `*.example.com` for its subdomains, on
+    /// any port; `host:port` for one port. Loopback (`localhost`,
+    /// `127.0.0.1`, `::1`) is reachable only on named ports:
+    /// `127.0.0.1:8787`, `[::1]:8787`.
     #[serde(default)]
     pub network_allow: Vec<String>,
     #[serde(default)]
@@ -389,12 +392,7 @@ impl AgentSpec {
             }
         }
         for h in &self.network_allow {
-            if !valid_host_pattern(h) {
-                return Err(SpecError::new(
-                    "network_allow",
-                    format!("bad host {h:?}: a host name like example.com or *.example.com"),
-                ));
-            }
+            check_allow(h).map_err(|m| SpecError::new("network_allow", m))?;
         }
         for m in &self.mounts {
             if !is_absolute(&m.path) {
@@ -494,6 +492,63 @@ pub fn valid_host_pattern(h: &str) -> bool {
             .split('.')
             .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         || h.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Split a `network_allow` entry into host pattern and optional port:
+/// `example.com`, `example.com:8443`, `127.0.0.1:8787`, `::1`, `[::1]:8787`.
+/// None when the port is not a number in 1..=65535.
+pub fn split_allow(entry: &str) -> Option<(String, Option<u16>)> {
+    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0);
+    if let Some(rest) = entry.strip_prefix('[') {
+        let (h, after) = rest.split_once(']')?;
+        return match after {
+            "" => Some((h.to_string(), None)),
+            _ => Some((h.to_string(), Some(port(after.strip_prefix(':')?)?))),
+        };
+    }
+    if entry.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some((entry.to_string(), None));
+    }
+    match entry.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), Some(port(p)?))),
+        None => Some((entry.to_string(), None)),
+    }
+}
+
+/// `localhost`, `*.localhost`, or a loopback or unspecified IP address:
+/// the machine itself.
+pub fn is_loopback_host(h: &str) -> bool {
+    let h = h.trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(is_local_ip)
+}
+
+/// A loopback or unspecified address (IPv4-mapped included).
+pub fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    ip.is_loopback() || ip.is_unspecified()
+}
+
+/// A valid `network_allow` entry, or why not.
+pub fn check_allow(entry: &str) -> Result<(), String> {
+    let bad = || {
+        format!(
+            "bad entry {entry:?}: a host like example.com or *.example.com, optionally with :port"
+        )
+    };
+    let (host, port) = split_allow(entry).ok_or_else(bad)?;
+    if !valid_host_pattern(&host) {
+        return Err(bad());
+    }
+    if port.is_none()
+        && (is_loopback_host(&host) || host.strip_prefix("*.").is_some_and(is_loopback_host))
+    {
+        return Err(format!(
+            "{entry:?} would open every port on this machine; name the port, e.g. 127.0.0.1:8787"
+        ));
+    }
+    Ok(())
 }
 
 fn is_absolute(p: &str) -> bool {
@@ -762,7 +817,7 @@ pub const FIELDS: &[FieldInfo] = &[
         "network_allow",
         "network-allow",
         K::List,
-        "Extra hosts for network allowlist (example.com or *.example.com)",
+        "Extra hosts for network allowlist (example.com, *.example.com, host:port; loopback needs a port)",
     ),
     choice(
         f(
@@ -1239,13 +1294,33 @@ mod tests {
         bad(&|s| s.limits.cpus = -1.0, "limits.cpus");
         bad(&|s| s.network_allow = vec!["a b".into()], "network_allow");
         bad(&|s| s.network_allow = vec!["*.".into()], "network_allow");
+        bad(
+            &|s| s.network_allow = vec!["127.0.0.1".into()],
+            "network_allow",
+        );
+        bad(
+            &|s| s.network_allow = vec!["localhost".into()],
+            "network_allow",
+        );
+        bad(&|s| s.network_allow = vec!["[::1]".into()], "network_allow");
+        bad(&|s| s.network_allow = vec!["a.b:0".into()], "network_allow");
+        bad(&|s| s.network_allow = vec!["a.b:x".into()], "network_allow");
         let mut ok = full();
         ok.network_allow = vec![
             "*.example.com".into(),
-            "127.0.0.1".into(),
-            "localhost".into(),
+            "example.com:8443".into(),
+            "127.0.0.1:8787".into(),
+            "localhost:3000".into(),
+            "[::1]:9".into(),
+            "10.0.0.1".into(),
         ];
         assert!(ok.validate().is_ok());
+        assert_eq!(split_allow("::1"), Some(("::1".into(), None)));
+        assert_eq!(split_allow("[::1]:9"), Some(("::1".into(), Some(9))));
+        assert_eq!(split_allow("a.b:80"), Some(("a.b".into(), Some(80))));
+        assert!(is_loopback_host("127.0.0.2") && is_loopback_host("0.0.0.0"));
+        assert!(is_loopback_host("::ffff:127.0.0.1"));
+        assert!(is_loopback_host("app.localhost") && !is_loopback_host("example.com"));
     }
 
     #[test]

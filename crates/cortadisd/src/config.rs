@@ -41,6 +41,9 @@ pub struct HarnessConfig {
     pub supported_versions: Option<String>,
     /// `false` refuses new sessions on this harness (`harness.set`).
     pub enabled: Option<bool>,
+    /// The variable sandboxed sessions get the token stored with
+    /// `harness.login` in. Built in for claude-code and codex.
+    pub token_env: Option<String>,
 }
 
 impl HarnessConfig {

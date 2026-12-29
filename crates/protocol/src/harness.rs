@@ -26,6 +26,30 @@ pub struct HarnessSetParams {
     pub enabled: Option<bool>,
 }
 
+/// `harness.login`: store the sign-in token sandboxed sessions of this
+/// harness get (`claude setup-token` for Claude Code, an API key for Codex).
+/// Kept in the daemon's keychain entry; never logged or returned.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub struct HarnessLoginParams {
+    pub name: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for HarnessLoginParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessLoginParams")
+            .field("name", &self.name)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// `harness.logout`: forget the stored token.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HarnessNameParams {
+    pub name: String,
+}
+
 /// How the daemon talks to a harness.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +134,13 @@ pub struct HarnessInfo {
     /// `[harnesses.<name>]` in `daemon.toml`) turns it off.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// The variable sandboxed sessions get the stored token in, e.g.
+    /// `CLAUDE_CODE_OAUTH_TOKEN`. None when the harness takes no token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    /// A token is stored (`harness.login`). Sandboxed sessions need one.
+    #[serde(default)]
+    pub token_stored: bool,
     /// Anything the user should know (why it is not ready, probe errors).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

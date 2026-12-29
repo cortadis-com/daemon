@@ -22,13 +22,17 @@ use serde::{Deserialize, Serialize};
 ///
 /// 3: tier 2 isolation: the `vm_backend` spec field and `container` /
 /// `image` in `SandboxInfo`. Additive: version 2 clients ignore them.
-pub const PROTOCOL_VERSION: u32 = 3;
+///
+/// 4: `harness.login` / `harness.logout`, `token_env` / `token_stored` in
+/// `HarnessInfo`, `host:port` entries in `network_allow`, and the error
+/// codes `HARNESS_NOT_SIGNED_IN` and `GIT_CONFIG_CHANGED`. Additive.
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Lowest protocol version this crate still speaks.
 ///
 /// 2: the daemon sends the version 2 shapes on every connection, and a
 /// version 1 client fails to decode the new enum variants, so it is told
-/// to upgrade at the handshake instead of breaking mid-stream. Version 3
-/// only adds fields, which version 2 clients skip.
+/// to upgrade at the handshake instead of breaking mid-stream. Versions 3
+/// and 4 only add fields and methods, which version 2 clients skip.
 pub const MIN_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -140,7 +144,7 @@ mod tests {
 
     #[test]
     fn current_range() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 3));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 4));
         // A version 1 client (before paused states and ACP streams) is told to upgrade.
         let e = negotiate(1, 1, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION).unwrap_err();
         assert!(!e.daemon_too_old());
