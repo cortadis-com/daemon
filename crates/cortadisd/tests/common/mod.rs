@@ -71,6 +71,7 @@ pub fn command(home: &Path) -> Command {
     c.env("CORTADIS_HOME", home)
         .env_remove("CORTADIS_SOCKET")
         .env("CORTADIS_KEYCHAIN", "memory")
+        .env("CORTADIS_LINK", "off")
         .env("CORTADIS_LOG", "debug")
         // Test homes sit inside this repository's target dir; keep git
         // from finding the repository above them.

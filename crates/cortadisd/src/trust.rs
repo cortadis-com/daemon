@@ -32,24 +32,23 @@ pub fn action(policy: &TrustPolicy, origin: Origin) -> TrustAction {
     }
 }
 
-/// A prompt from `origin` (None: the owner), gated by the agent's policy.
+/// A prompt from its origin (None: the owner), gated by the agent's policy.
 /// With `approval` the prompt waits for the decision and the agent's
 /// current state is returned right away.
 pub fn prompt(
     d: &Arc<Daemon>,
     name: &str,
-    text: String,
+    prompt: agents::Prompt,
     queue: bool,
-    origin: Option<Origin>,
     requested_by: Option<String>,
 ) -> Result<AgentInfo, RpcError> {
     let info = d.agents.info(name)?;
-    let origin = origin.unwrap_or_default();
+    let origin = prompt.origin.unwrap_or_default();
     let who = requested_by
         .clone()
         .unwrap_or_else(|| origin.as_str().to_string());
     match action(&info.spec.trust, origin) {
-        TrustAction::Process => agents::prompt(d, name, text, queue),
+        TrustAction::Process => agents::prompt_with(d, name, prompt, queue),
         TrustAction::Vm => {
             if info.spec.isolation != Isolation::Vm {
                 session_log(
@@ -63,7 +62,7 @@ pub fn prompt(
             agents::prompt_tier2(
                 d,
                 name,
-                text,
+                prompt,
                 queue,
                 &format!(
                     "{name}'s trust policy runs requests from {origin} at isolation vm (tier 2)"
@@ -105,9 +104,9 @@ pub fn prompt(
                 recommended: None,
                 allow_text: false,
                 context: DecisionContext {
-                    room: None,
+                    room: prompt.item.as_ref().and_then(|i| i.room.clone()),
                     requested_by,
-                    detail: Some(text.clone()),
+                    detail: Some(prompt.text.clone()),
                     extra: serde_json::Value::Null,
                 },
                 asked_at: 0,
@@ -128,7 +127,7 @@ pub fn prompt(
                     );
                     return;
                 }
-                if let Err(e) = agents::prompt(&d, &name, text, queue) {
+                if let Err(e) = agents::prompt_with(&d, &name, prompt, queue) {
                     session_log(
                         &d,
                         &name,
