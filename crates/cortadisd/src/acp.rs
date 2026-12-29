@@ -29,6 +29,7 @@ pub mod method {
     pub const SESSION_CANCEL: &str = "session/cancel";
     pub const SESSION_UPDATE: &str = "session/update";
     pub const REQUEST_PERMISSION: &str = "session/request_permission";
+    pub const ELICITATION_CREATE: &str = "elicitation/create";
 }
 
 /// Largest line accepted from a harness.

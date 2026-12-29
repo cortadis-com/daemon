@@ -5,6 +5,7 @@ pub mod acp;
 pub mod acp_proxy;
 pub mod agents;
 pub mod api;
+pub mod ask;
 pub mod attach;
 pub mod config;
 pub mod credentials;

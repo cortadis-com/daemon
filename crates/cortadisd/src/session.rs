@@ -2,7 +2,8 @@
 //! `session/load` or `session/new` (cwd = the agent's workdir), then one
 //! `session/prompt` turn at a time. `session/update` notifications become
 //! session log lines and SessionOutput events; `session/request_permission`
-//! becomes a decision; `agent.cancel` sends `session/cancel`.
+//! becomes a permission or plan decision and `elicitation/create` question
+//! decisions (see `ask`); `agent.cancel` sends `session/cancel`.
 //!
 //! The supervisor task owns the harness process and is the only writer of
 //! its session's runtime fields.
@@ -236,6 +237,14 @@ pub(crate) async fn supervise(
                 } if m == method::REQUEST_PERMISSION => {
                     lines.flush(&d, &s);
                     permission(&d, &s, &peer, id, params, current.as_ref());
+                }
+                Incoming::Request {
+                    id,
+                    method: m,
+                    params,
+                } if m == method::ELICITATION_CREATE => {
+                    lines.flush(&d, &s);
+                    elicitation(&d, &s, &peer, id, params, current.as_ref());
                 }
                 Incoming::Request { id, method: m, .. } => {
                     // No fs or terminal capabilities were offered.
@@ -690,7 +699,7 @@ fn publish(d: &Arc<Daemon>, s: &Start, busy: bool, queued: usize, usage: &Usage)
     });
 }
 
-fn word<T: serde::Serialize>(v: &T) -> String {
+pub(crate) fn word<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -844,6 +853,9 @@ fn permission(
             return;
         }
     };
+    if let Some(plan) = crate::ask::plan_of(&req) {
+        return plan_decision(d, s, peer, id, req, plan, item);
+    }
     let kind_of = |o: &acp::PermissionOption| word(&o.kind);
     let deny = ["reject_once", "reject_always"].iter().find_map(|k| {
         req.options
@@ -907,6 +919,182 @@ fn permission(
         };
         let resp = acp::RequestPermissionResponse::new(outcome);
         peer.respond(id, serde_json::to_value(resp).unwrap_or_default());
+    });
+}
+
+fn context_of(item: Option<&WorkItem>, detail: Option<String>, extra: Value) -> DecisionContext {
+    DecisionContext {
+        room: item.and_then(|w| w.room.clone()),
+        requested_by: item.and_then(|w| w.requested_by.clone()),
+        detail,
+        extra,
+    }
+}
+
+/// A plan the harness proposes: a plan decision; the answer picks the
+/// harness option, and changes go to the session as its next prompt.
+fn plan_decision(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Arc<Peer>,
+    id: Value,
+    req: acp::RequestPermissionRequest,
+    plan: String,
+    item: Option<&WorkItem>,
+) {
+    let (yes, no) = crate::ask::plan_answers(&req, s.permissions);
+    let decision = Decision {
+        id: String::new(),
+        agent: s.name.clone(),
+        session: Some(s.session),
+        kind: DecisionKind::Plan,
+        prompt: "Approve this plan?".into(),
+        options: crate::ask::plan_options(),
+        recommended: None,
+        allow_text: true,
+        context: context_of(
+            item,
+            Some(plan),
+            json!({
+                "item": item.map(|w| w.id.clone()),
+                "harness": s.harness,
+                "tool_call_id": req.tool_call.tool_call_id.0.to_string(),
+                "harness_options": {"yes": yes, "no": no},
+                "acp_tool_call": serde_json::to_value(&req.tool_call).unwrap_or_default(),
+            }),
+        ),
+        asked_at: 0,
+        deadline: None,
+    };
+    let (_, rx) = decisions::ask(
+        d,
+        decision,
+        Some(cortadis_daemon_protocol::decision::plan::NO.into()),
+        &s.decisions,
+    );
+    let peer = peer.clone();
+    let (d, name, item) = (d.clone(), s.name.clone(), item.cloned());
+    tokio::spawn(async move {
+        let verdict = rx.await.ok().and_then(|a| {
+            let by = a.by.clone();
+            crate::ask::plan_verdict(&a).map(|v| (v, by))
+        });
+        let (outcome, changes) = match verdict {
+            Some((Ok(()), _)) => (Some(yes), None),
+            Some((Err(changes), by)) => (Some(no), changes.map(|c| (c, by))),
+            None => (None, None),
+        };
+        let outcome = match outcome {
+            Some(opt) if !opt.is_empty() => {
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(opt))
+            }
+            _ => acp::RequestPermissionOutcome::Cancelled,
+        };
+        let resp = acp::RequestPermissionResponse::new(outcome);
+        peer.respond(id, serde_json::to_value(resp).unwrap_or_default());
+        if let Some((text, by)) = changes {
+            // The harness stops planning on a reject; the changes start the
+            // next turn, which plans again.
+            let origin = if by == "owner" {
+                Origin::Owner
+            } else {
+                Origin::Org
+            };
+            let p = Prompt {
+                text: format!("Revise the plan: {text}"),
+                origin: Some(origin),
+                item,
+            };
+            if let Err(e) = agents::prompt_with(&d, &name, p, false) {
+                log::warn!("agent {name}: sending the plan changes: {}", e.message);
+            }
+        }
+    });
+}
+
+/// A harness question (form elicitation): one decision per question, in
+/// order; the form is answered once all are, or cancelled.
+fn elicitation(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Arc<Peer>,
+    id: Value,
+    params: Value,
+    item: Option<&WorkItem>,
+) {
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("");
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let questions = match params.get("requestedSchema") {
+        Some(schema) if mode == "form" => crate::ask::questions(&message, schema),
+        _ => Vec::new(),
+    };
+    if questions.is_empty() {
+        // URL mode (never advertised) or a form with nothing to ask.
+        session_log(
+            d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- declined a {mode} elicitation with nothing to ask: {message}"),
+        );
+        peer.respond(id, json!({"action": "decline"}));
+        return;
+    }
+    let tool_call_id = params
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let total = questions.len();
+    let (d, peer, policy) = (d.clone(), peer.clone(), s.decisions.clone());
+    let base = Decision {
+        id: String::new(),
+        agent: s.name.clone(),
+        session: Some(s.session),
+        kind: DecisionKind::Question,
+        prompt: String::new(),
+        options: Vec::new(),
+        recommended: None,
+        allow_text: false,
+        context: context_of(
+            item,
+            None,
+            json!({
+                "item": item.map(|w| w.id.clone()),
+                "harness": s.harness,
+                "tool_call_id": tool_call_id,
+            }),
+        ),
+        asked_at: 0,
+        deadline: None,
+    };
+    tokio::spawn(async move {
+        let mut content = serde_json::Map::new();
+        for (i, q) in questions.iter().enumerate() {
+            let mut dec = base.clone();
+            dec.prompt = q.prompt.clone();
+            dec.options = q.options();
+            dec.recommended = q.recommended_id();
+            dec.allow_text = q.allow_text();
+            dec.context.detail =
+                (message.trim() != q.prompt && !message.trim().is_empty()).then(|| message.clone());
+            if total > 1 {
+                dec.context.extra["question"] = json!({"index": i + 1, "of": total});
+            }
+            let (_, rx) = decisions::ask(&d, dec, None, &policy);
+            let answered = match rx.await {
+                Ok(a) => q.fill(&a, &mut content),
+                Err(_) => false,
+            };
+            if !answered {
+                peer.respond(id, json!({"action": "cancel"}));
+                return;
+            }
+        }
+        peer.respond(id, json!({"action": "accept", "content": content}));
     });
 }
 

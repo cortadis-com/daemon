@@ -4,7 +4,8 @@
 //! attach with replay, prompt and stream, a permission routed to the
 //! driving client, room prompts queued behind the driver, cancel, take-over,
 //! a read-only watcher refused, a permission decided elsewhere, detach
-//! leaving the agent running, and the empty state. No model calls.
+//! leaving the agent running, questions and plans as forms (or permission
+//! requests without forms), and the empty state. No model calls.
 
 mod common;
 
@@ -34,6 +35,10 @@ struct Editor {
 
 impl Editor {
     fn start(d: &TestDaemon, client: &str) -> Self {
+        Self::start_with(d, client, json!({}))
+    }
+
+    fn start_with(d: &TestDaemon, client: &str, caps: Value) -> Self {
         let mut cmd = command(&d.home.0);
         cmd.arg("acp")
             .stdin(Stdio::piped())
@@ -65,7 +70,7 @@ impl Editor {
         let init = e
             .call(
                 "initialize",
-                json!({"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": client.to_lowercase(), "title": client, "version": "1.0"}}),
+                json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": client.to_lowercase(), "title": client, "version": "1.0"}}),
             )
             .unwrap();
         let init: acp::InitializeResponse = serde_json::from_value(init).unwrap();
@@ -157,6 +162,13 @@ impl Editor {
         self.wait(|m| {
             (m["method"] == "session/request_permission")
                 .then(|| (m["id"].clone(), m["params"].clone()))
+        })
+    }
+
+    /// The next `elicitation/create`: (request id, params).
+    fn elicitation(&mut self) -> (Value, Value) {
+        self.wait(|m| {
+            (m["method"] == "elicitation/create").then(|| (m["id"].clone(), m["params"].clone()))
         })
     }
 
@@ -418,6 +430,95 @@ fn attach_drive_take_over_and_detach() {
     assert_eq!(state(&mut c, "rev"), AgentState::Stopped);
     zed.close();
     assert_eq!(state(&mut c, "rev"), AgentState::Stopped);
+}
+
+#[test]
+fn questions_and_plans_reach_the_driving_client() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = events(&d, "rev");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "rev"),
+        move_here: false,
+    })
+    .unwrap();
+    c.call::<AgentRun>(&RunParams {
+        name: "rev".into(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Zed takes forms: a plan comes as one, and changes typed there reject
+    // it and become the next prompt.
+    let mut zed = Editor::start_with(&d, "Zed", json!({"elicitation": {"form": {}}}));
+    let id = zed.load("rev");
+    zed.response(id).unwrap();
+    let id = zed.prompt("rev", "propose");
+    let (rid, params) = zed.elicitation();
+    let req: acp::CreateElicitationRequest = serde_json::from_value(params.clone()).unwrap();
+    assert!(req.message.contains("1. Add a cache"), "{}", req.message);
+    let props = &params["requestedSchema"]["properties"];
+    let options: Vec<&str> = props["answer"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, ["yes", "no", "changes"]);
+    assert_eq!(props["text"]["title"], "Changes");
+    zed.respond(
+        &rid,
+        json!({"action": "accept", "content": {"answer": "no", "text": "cache in Redis"}}),
+    );
+    let answer = wait_event(&mut ev, |e| match e {
+        Event::DecisionResolved { answer, .. } => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!(answer.via, "acp:Zed");
+    assert_eq!(answer.option.as_deref(), Some("changes"));
+    assert_eq!(answer.text.as_deref(), Some("cache in Redis"));
+    zed.agent_text("rev", "plan: reject");
+    assert_eq!(stop_reason(zed.response(id)), "cancelled");
+    let user = zed.wait(|m| chunk(m, "rev", "user_message_chunk"));
+    assert_eq!(user, "Revise the plan: cache in Redis");
+    zed.agent_text("rev", "revising: cache in Redis");
+
+    // A question as a form, answered with an option.
+    let id = zed.prompt("rev", "ask");
+    let (rid, params) = zed.elicitation();
+    assert_eq!(params["message"], "Which database should we use?");
+    assert_eq!(
+        params["requestedSchema"]["properties"]["answer"]["default"],
+        "1"
+    );
+    zed.respond(
+        &rid,
+        json!({"action": "accept", "content": {"answer": "2"}}),
+    );
+    zed.agent_text("rev", r#"answer: accept {"question_0":"SQLite"}"#);
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
+    zed.close();
+
+    // T3 Code takes no forms: the question comes as a permission request
+    // with its options.
+    let mut t3 = Editor::start(&d, "T3 Code");
+    let id = t3.load("rev");
+    t3.response(id).unwrap();
+    let id = t3.prompt("rev", "ask");
+    let (rid, params) = t3.permission_request();
+    let req: acp::RequestPermissionRequest = serde_json::from_value(params).unwrap();
+    let names: Vec<&str> = req.options.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Postgres (Recommended)", "SQLite"]);
+    t3.respond(
+        &rid,
+        json!({"outcome": {"outcome": "selected", "optionId": "1"}}),
+    );
+    t3.agent_text(
+        "rev",
+        r#"answer: accept {"question_0":"Postgres (Recommended)"}"#,
+    );
+    assert_eq!(stop_reason(t3.response(id)), "end_turn");
+    t3.close();
 }
 
 #[test]

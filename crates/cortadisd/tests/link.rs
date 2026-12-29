@@ -5,7 +5,9 @@
 //! decision, and the done line goes back. Then the socket drops, a request
 //! queues while the daemon is away, and the reconnect delivers it once and
 //! nothing twice. Then listening: plain room messages are heard, framed as
-//! not addressed, batched and debounced; the agent replies or passes.
+//! not addressed, batched and debounced; the agent replies or passes. Plans
+//! and questions as cards: approved, changed by a reply, voted, and a late
+//! answer told who decided first.
 
 #![cfg(unix)]
 
@@ -53,7 +55,7 @@ struct Fake {
     frames: Vec<Value>,
     connections: u32,
     seq: i64,
-    /// The approval card's message id, as the fake handed it out.
+    /// The last decision card's message id, as the fake handed it out.
     card: Option<String>,
     to_daemon: Option<mpsc::UnboundedSender<Message>>,
     /// Another room of the owner's (`#ops`).
@@ -303,7 +305,10 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
         ("POST", ["rooms", _, "messages"]) if agent => {
             f.seq += 1;
             let id = MessageId::new().to_string();
-            if body["body"]["block"] == "approval" {
+            if body["client_id"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("decision:"))
+            {
                 f.card = Some(id.clone());
             }
             (202, json!({"id": id}))
@@ -2014,4 +2019,184 @@ fn a_tier_2_session_on_a_mac_calls_tools_over_http() {
             .call::<AgentStop>(&NameParams { name: name.into() })
             .unwrap();
     }
+}
+
+/// A person's message in #eng answering `card`: an action or a reply.
+fn on_card(shared: &Shared, agent: &str, card: &str, kind: &str, body: Value, origin: &str) {
+    let (room, seq, person) = {
+        let mut f = shared.lock().unwrap();
+        f.seq += 1;
+        (f.room.clone(), f.seq, f.person_id.clone())
+    };
+    let agent_id: AgentId = agent.parse().unwrap();
+    let mut frame = wire::scope(
+        json!({"op": "event", "message": {
+            "v": 1, "id": MessageId::new(), "room": room,
+            "from": person, "from_handle": "@ada",
+            "type": kind, "correlation_id": card, "trust": "connected",
+            "seq": seq, "at": "2026-12-28T09:01:00Z", "summary": "answer",
+            "body": body,
+        }}),
+        &agent_id,
+    );
+    frame[wire::ORIGIN_KEY] = json!(origin);
+    push(shared, frame);
+}
+
+/// The next decision card posted in #eng after `before` posts.
+fn next_card(shared: &Shared, before: usize) -> (String, Value) {
+    let room = shared.lock().unwrap().room.clone();
+    let msgs = format!("/v1/rooms/{room}/messages");
+    let body = wait_for(30, || {
+        calls(shared, "POST", &msgs)
+            .into_iter()
+            .skip(before)
+            .find(|b| {
+                b["client_id"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("decision:"))
+            })
+    });
+    let id = shared.lock().unwrap().card.clone().unwrap();
+    (id, body)
+}
+
+fn post_count(shared: &Shared) -> usize {
+    posts(shared).len()
+}
+
+#[test]
+fn plans_and_questions_are_answered_in_the_room_once() {
+    let (shared, d, agent) = linked(|_| {});
+    let mut c = d.client();
+
+    // A plan becomes an approval card; the owner approves it there.
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "propose a cache");
+    push(&shared, request_frame(&agent, &req));
+    let (card, body) = next_card(&shared, before);
+    assert_eq!(body["body"]["block"], "approval");
+    assert_eq!(body["body"]["command"], "1. Add a cache\n2. Test it");
+    assert!(
+        body["body"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("reply to this card with what to change"),
+        "{body}"
+    );
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "action",
+        json!({"action": "approve"}),
+        "owner",
+    );
+    let log = turns_ended(&d, 1);
+    assert!(log.contains("plan: exit-plan-default"), "{log}");
+    assert!(log.contains(": yes by @ada via room:#eng"), "{log}");
+
+    // A reply to the card is the changes: rejected, then revised.
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "propose a cache");
+    push(&shared, request_frame(&agent, &req));
+    let (card, _) = next_card(&shared, before);
+    // Someone who is not the owner cannot answer by reply.
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "do nothing"}),
+        "org",
+    );
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "use Redis"}),
+        "owner",
+    );
+    let log = wait_for(30, || {
+        let log = agent_log(&d);
+        log.contains("revising: use Redis").then_some(log)
+    });
+    assert!(log.contains("plan: reject"), "{log}");
+    assert!(!log.contains("do nothing"), "{log}");
+    assert!(log.contains(": changes by @ada via room:#eng"), "{log}");
+
+    // A question becomes a poll; answered from the CLI first, the room
+    // hears it, and a late vote is told who decided.
+    turns_ended(&d, 3);
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "ask about the database");
+    push(&shared, request_frame(&agent, &req));
+    let (card, body) = next_card(&shared, before);
+    assert_eq!(body["body"]["block"], "poll");
+    assert_eq!(
+        body["body"]["question"],
+        "Which database should we use? (or reply in your own words)"
+    );
+    assert_eq!(
+        body["body"]["options"],
+        json!([{"id": "1", "label": "Postgres (Recommended)"}, {"id": "2", "label": "SQLite"}])
+    );
+    let dec = c
+        .call::<DecisionList>(&DecisionListParams::default())
+        .unwrap()
+        .remove(0);
+    c.call::<cortadis_daemon_protocol::methods::DecisionAnswer>(
+        &cortadis_daemon_protocol::decision::DecisionAnswerParams {
+            id: dec.id.clone(),
+            option: Some("2".into()),
+            text: None,
+            via: "cli".into(),
+        },
+    )
+    .unwrap();
+    wait_for(30, || {
+        posts(&shared)
+            .iter()
+            .any(|p| p == "Decided via cli by owner: 2.")
+            .then_some(())
+    });
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "action",
+        json!({"action": "vote", "option_id": "1"}),
+        "owner",
+    );
+    let late = format!("{} was already decided by owner via cli", dec.id);
+    wait_for(30, || {
+        posts(&shared).iter().any(|p| p == &late).then_some(())
+    });
+    let log = wait_for(30, || {
+        let log = agent_log(&d);
+        log.contains(r#"answer: accept {"question_0":"SQLite"}"#)
+            .then_some(log)
+    });
+    assert!(!log.contains("Postgres (Recommended)\"}"), "{log}");
+
+    // A question answered by a reply in the owner's words.
+    turns_ended(&d, 4);
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "ask about the database");
+    push(&shared, request_frame(&agent, &req));
+    let (card, _) = next_card(&shared, before);
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "DuckDB"}),
+        "owner",
+    );
+    wait_for(30, || {
+        agent_log(&d)
+            .contains(r#"answer: accept {"question_0_custom":"DuckDB"}"#)
+            .then_some(())
+    });
 }

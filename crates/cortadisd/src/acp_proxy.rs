@@ -30,6 +30,12 @@
 //!   driving client; its answer goes to `decision.answer` (first answer
 //!   wins wherever it comes from; a request answered elsewhere gets
 //!   `$/cancel_request`).
+//! - `elicitation/create`: questions and plans, to a client with form
+//!   elicitation: a form with the options (`answer`) and, when the decision
+//!   takes text, a free-text field (`text`; a plan's changes). A client
+//!   without it gets them as `session/request_permission` with the options
+//!   (no text: a plan's `changes` and free-text questions are left to the
+//!   other paths).
 //! - `session/cancel`: `agent.cancel`.
 //!
 //! Each ACP session has its own daemon connection, so closing it (or the
@@ -46,7 +52,9 @@ use cortadis_daemon_protocol::agent::{AgentInfo, AgentState, ListParams, NamePar
 use cortadis_daemon_protocol::attach::{
     AttachParams, AttachResult, Attachment, DetachParams, Role, SendResult,
 };
-use cortadis_daemon_protocol::decision::{Decision, DecisionAnswerParams, DecisionListParams};
+use cortadis_daemon_protocol::decision::{
+    Decision, DecisionAnswerParams, DecisionKind, DecisionListParams, plan,
+};
 use cortadis_daemon_protocol::events::{Event, EventNotification};
 use cortadis_daemon_protocol::handshake::HelloParams;
 use cortadis_daemon_protocol::harness::{HarnessInfo, HarnessListParams};
@@ -103,6 +111,8 @@ enum Msg {
     Permission {
         sid: String,
         decision: String,
+        /// Offered as a form (elicitation), not a permission request.
+        form: Option<DecisionKind>,
         reply: Reply,
     },
 }
@@ -133,6 +143,8 @@ struct Proxy {
     tx: mpsc::UnboundedSender<Msg>,
     socket: PathBuf,
     client: String,
+    /// The client takes form elicitations.
+    forms: bool,
     harness_names: HashMap<String, String>,
     sessions: HashMap<String, Sess>,
     next: u64,
@@ -157,6 +169,7 @@ async fn run(socket: PathBuf) {
         tx,
         socket,
         client: "ACP client".into(),
+        forms: false,
         harness_names: HashMap::new(),
         sessions: HashMap::new(),
         next: 1,
@@ -180,8 +193,9 @@ async fn run(socket: PathBuf) {
             Msg::Permission {
                 sid,
                 decision,
+                form,
                 reply,
-            } => p.permission_answer(&sid, &decision, reply).await,
+            } => p.permission_answer(&sid, &decision, form, reply).await,
         }
     }
     // Dropping the sessions closes their daemon connections: detached,
@@ -435,6 +449,9 @@ impl Proxy {
         {
             self.client = n.to_string();
         }
+        self.forms = params
+            .pointer("/clientCapabilities/elicitation/form")
+            .is_some_and(|f| !f.is_null());
         let agents = self.running().await.unwrap_or_default();
         let image = !agents.is_empty()
             && agents.iter().all(|a| {
@@ -989,52 +1006,73 @@ impl Proxy {
         self.say(sid, "The Cortadis daemon stopped; this thread is detached.");
     }
 
-    /// Offer a decision to the editor as `session/request_permission`.
+    /// Offer a decision to the editor: a form for a question or plan when
+    /// the client takes forms, else `session/request_permission`.
     fn offer(&mut self, sid: &str, decision: Decision) {
+        let forms = self.forms;
         let Some(s) = self.sessions.get_mut(sid) else {
             return;
         };
-        if decision.options.is_empty() || s.offered.contains_key(&decision.id) {
+        if s.offered.contains_key(&decision.id) {
             return;
         }
-        let tool_call = match decision.context.extra.get("acp_tool_call") {
-            Some(v) if v.get("toolCallId").is_some() => v.clone(),
-            _ => json!({
-                "toolCallId": decision.id,
-                "title": decision.prompt,
-                "kind": "other",
-                "rawInput": decision.context.detail,
-            }),
-        };
-        let options: Vec<Value> = decision
-            .options
-            .iter()
-            .map(|o| {
-                json!({
-                    "optionId": o.id,
-                    "name": o.label,
-                    "kind": option_kind(&o.id, o.description.as_deref()),
+        let form = matches!(decision.kind, DecisionKind::Question | DecisionKind::Plan) && forms;
+        let (method, params) = if form {
+            ("elicitation/create", form_request(sid, &decision))
+        } else {
+            // A plan's changes need text, which a permission cannot carry.
+            let options: Vec<Value> = decision
+                .options
+                .iter()
+                .filter(|o| !(decision.kind == DecisionKind::Plan && o.id == plan::CHANGES))
+                .map(|o| {
+                    json!({
+                        "optionId": o.id,
+                        "name": o.label,
+                        "kind": option_kind(&o.id, o.description.as_deref()),
+                    })
                 })
-            })
-            .collect();
-        let (rid, rx) = self.editor.request_with_id(
-            "session/request_permission",
-            &json!({"sessionId": sid, "toolCall": tool_call, "options": options}),
-        );
+                .collect();
+            if options.is_empty() {
+                return;
+            }
+            let tool_call = match decision.context.extra.get("acp_tool_call") {
+                Some(v) if v.get("toolCallId").is_some() => v.clone(),
+                _ => json!({
+                    "toolCallId": decision.id,
+                    "title": decision.prompt,
+                    "kind": "other",
+                    "rawInput": decision.context.detail,
+                }),
+            };
+            (
+                "session/request_permission",
+                json!({"sessionId": sid, "toolCall": tool_call, "options": options}),
+            )
+        };
+        let (rid, rx) = self.editor.request_with_id(method, &params);
         s.offered.insert(decision.id.clone(), rid);
         let tx = self.tx.clone();
         let sid = sid.to_string();
+        let form = form.then_some(decision.kind);
         tokio::spawn(async move {
             let reply = crate::acp::wait(rx.await);
             let _ = tx.send(Msg::Permission {
                 sid,
                 decision: decision.id,
+                form,
                 reply,
             });
         });
     }
 
-    async fn permission_answer(&mut self, sid: &str, decision: &str, reply: Reply) {
+    async fn permission_answer(
+        &mut self,
+        sid: &str,
+        decision: &str,
+        form: Option<DecisionKind>,
+        reply: Reply,
+    ) {
         let via = self.via();
         let Some(s) = self.sessions.get_mut(sid) else {
             return;
@@ -1043,19 +1081,29 @@ impl Proxy {
             return;
         }
         let Some(conn) = s.conn.clone() else { return };
-        let option = reply.ok().and_then(|v| {
-            (v.pointer("/outcome/outcome")?.as_str()? == "selected")
-                .then(|| v.pointer("/outcome/optionId")?.as_str().map(str::to_string))
-                .flatten()
-        });
-        // Cancelled: `session/cancel` (or the daemon) settles it.
-        let Some(option) = option else { return };
+        let (option, text) = match form {
+            Some(kind) => match reply.ok().and_then(|v| form_answer(kind, &v)) {
+                Some(a) => a,
+                // Declined or cancelled: the other paths still can answer.
+                None => return,
+            },
+            None => {
+                let option = reply.ok().and_then(|v| {
+                    (v.pointer("/outcome/outcome")?.as_str()? == "selected")
+                        .then(|| v.pointer("/outcome/optionId")?.as_str().map(str::to_string))
+                        .flatten()
+                });
+                // Cancelled: `session/cancel` (or the daemon) settles it.
+                let Some(option) = option else { return };
+                (Some(option), None)
+            }
+        };
         let res = call::<methods::DecisionAnswer>(
             &conn,
             &DecisionAnswerParams {
                 id: decision.to_string(),
-                option: Some(option),
-                text: None,
+                option,
+                text,
                 via,
             },
         )
@@ -1100,6 +1148,78 @@ async fn offer_waiting(
             return;
         }
     }
+}
+
+/// A question or plan as a form elicitation: `answer` (the options) and,
+/// when the decision takes text, `text`. A plan's message carries the plan.
+fn form_request(sid: &str, d: &Decision) -> Value {
+    let mut props = serde_json::Map::new();
+    if !d.options.is_empty() {
+        let one_of: Vec<Value> = d
+            .options
+            .iter()
+            .map(|o| {
+                let mut v = json!({"const": o.id, "title": o.label});
+                if let Some(desc) = &o.description {
+                    v["description"] = json!(desc);
+                }
+                v
+            })
+            .collect();
+        let mut answer = json!({"type": "string", "title": "Answer", "oneOf": one_of});
+        if let Some(r) = &d.recommended {
+            answer["default"] = json!(r);
+        }
+        props.insert("answer".into(), answer);
+    }
+    if d.allow_text {
+        let (title, desc) = if d.kind == DecisionKind::Plan {
+            (
+                "Changes",
+                "What to change; the agent revises the plan (optional)",
+            )
+        } else if d.options.is_empty() {
+            ("Answer", "Your answer")
+        } else {
+            ("Other", "Your own answer instead of an option (optional)")
+        };
+        props.insert(
+            "text".into(),
+            json!({"type": "string", "title": title, "description": desc}),
+        );
+    }
+    let mut message = d.prompt.clone();
+    if let Some(detail) = &d.context.detail {
+        message.push_str("\n\n");
+        message.push_str(detail);
+    }
+    json!({
+        "mode": "form",
+        "sessionId": sid,
+        "message": message,
+        "requestedSchema": {"type": "object", "properties": props},
+    })
+}
+
+/// The option and text of a form answer; None when declined or empty.
+fn form_answer(kind: DecisionKind, v: &Value) -> Option<(Option<String>, Option<String>)> {
+    if v.get("action")?.as_str()? != "accept" {
+        return None;
+    }
+    let field = |k: &str| {
+        v.pointer(&format!("/content/{k}"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let (mut option, text) = (field("answer"), field("text"));
+    // A plan with changes typed in is a "changes" answer, whatever was picked
+    // (or not) beside them, unless it was approved.
+    if kind == DecisionKind::Plan && text.is_some() && option.as_deref() != Some(plan::YES) {
+        option = Some(plan::CHANGES.into());
+    }
+    (option.is_some() || text.is_some()).then_some((option, text))
 }
 
 fn watching(agent: &str, client: &str) -> String {
@@ -1157,6 +1277,57 @@ mod tests {
         assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(1_798_416_000), "2026-12-28T00:00:00Z");
         assert_eq!(iso8601(951_782_400 + 3661), "2000-02-29T01:01:01Z");
+    }
+
+    #[test]
+    fn plan_forms() {
+        let d = Decision {
+            id: "dec-1".into(),
+            agent: "a".into(),
+            session: None,
+            kind: DecisionKind::Plan,
+            prompt: "Approve this plan?".into(),
+            options: crate::ask::plan_options(),
+            recommended: None,
+            allow_text: true,
+            context: cortadis_daemon_protocol::decision::DecisionContext {
+                detail: Some("1. x".into()),
+                ..Default::default()
+            },
+            asked_at: 0,
+            deadline: None,
+        };
+        let f = form_request("s", &d);
+        assert_eq!(f["message"], "Approve this plan?\n\n1. x");
+        assert_eq!(
+            f["requestedSchema"]["properties"]["answer"]["oneOf"][2]["const"],
+            "changes"
+        );
+        assert_eq!(
+            f["requestedSchema"]["properties"]["text"]["title"],
+            "Changes"
+        );
+        let v = json!({"action": "accept", "content": {"answer": "no", "text": "smaller"}});
+        assert_eq!(
+            form_answer(DecisionKind::Plan, &v),
+            Some((Some("changes".into()), Some("smaller".into())))
+        );
+        let v = json!({"action": "accept", "content": {"answer": "yes"}});
+        assert_eq!(
+            form_answer(DecisionKind::Plan, &v),
+            Some((Some("yes".into()), None))
+        );
+        assert_eq!(
+            form_answer(DecisionKind::Plan, &json!({"action": "decline"})),
+            None
+        );
+        assert_eq!(
+            form_answer(
+                DecisionKind::Question,
+                &json!({"action": "accept", "content": {}})
+            ),
+            None
+        );
     }
 
     #[test]
