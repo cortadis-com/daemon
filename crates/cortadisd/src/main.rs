@@ -224,12 +224,36 @@ fn run(in_service: bool) -> Result<(), String> {
         Err(LockError::Io(e)) => return Err(format!("lock: {e}")),
     };
 
+    // Started by launchd or systemd with a bare system PATH (a unit from
+    // before the PATH was written into it): take the login shell's, so
+    // harnesses under Node managers, Homebrew or ~/.local/bin are found.
+    let fixed_path = if in_service {
+        let current = std::env::var("PATH").unwrap_or_default();
+        service::is_bare_path(&current).then(|| {
+            let home = std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_default();
+            let shell = std::env::var_os("SHELL")
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            let p =
+                service::service_path(&service::SystemRunner, shell.as_deref(), &home, &current);
+            // SAFETY: still single threaded; no runtime or logger yet.
+            unsafe { std::env::set_var("PATH", &p) };
+            p
+        })
+    } else {
+        None
+    };
     logging::init(
         &paths.logs_dir(),
         &config.log_level,
         config.log_max_bytes,
         config.log_files,
     )?;
+    if let Some(p) = fixed_path {
+        log::info!("service started with a bare PATH; using the login shell's: {p}");
+    }
     let secrets = secrets::open(&config.keychain)?;
 
     let rt = tokio::runtime::Builder::new_current_thread()

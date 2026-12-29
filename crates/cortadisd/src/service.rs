@@ -58,6 +58,17 @@ impl Output {
 /// Runs service manager commands.
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output>;
+
+    /// [`Runner::run`] that gives up after `timeout` (the login shell, whose
+    /// startup files are the user's).
+    fn run_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        _timeout: std::time::Duration,
+    ) -> std::io::Result<Output> {
+        self.run(program, args)
+    }
 }
 
 /// The real system.
@@ -74,6 +85,49 @@ impl Runner for SystemRunner {
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
+    }
+
+    fn run_timeout(
+        &self,
+        program: &str,
+        args: &[String],
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Output> {
+        use std::process::Stdio;
+        let child = std::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(out) => {
+                let out = out?;
+                Ok(Output {
+                    code: out.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                    stderr: String::new(),
+                })
+            }
+            Err(_) => {
+                #[cfg(unix)]
+                // SAFETY: plain kill(2) on the child we started.
+                unsafe {
+                    libc::kill(pid as i32, libc::SIGKILL);
+                }
+                #[cfg(not(unix))]
+                let _ = pid;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("{program} took longer than {}s", timeout.as_secs()),
+                ))
+            }
+        }
     }
 }
 
@@ -114,6 +168,13 @@ pub struct ServiceEnv {
     pub exe: PathBuf,
     /// The daemon's folder and socket, passed to the unit explicitly.
     pub paths: Paths,
+    /// The user's login shell (`$SHELL`), asked for its PATH.
+    pub shell: Option<PathBuf>,
+    /// PATH for the unit. None until [`install`] resolves it from the login
+    /// shell: launchd and systemd start services with a bare system PATH,
+    /// where harnesses under Node managers, Homebrew or `~/.local/bin` are
+    /// not found.
+    pub path: Option<String>,
 }
 
 impl ServiceEnv {
@@ -138,6 +199,10 @@ impl ServiceEnv {
             uid: uid(),
             exe,
             paths: paths.clone(),
+            shell: std::env::var_os("SHELL")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            path: None,
         })
     }
 
@@ -175,6 +240,9 @@ impl ServiceEnv {
         let mut v = vec![("CORTADIS_HOME", self.paths.root.display().to_string())];
         if self.paths.socket != Paths::at(&self.paths.root).socket {
             v.push(("CORTADIS_SOCKET", self.paths.socket.display().to_string()));
+        }
+        if let Some(p) = &self.path {
+            v.push(("PATH", p.clone()));
         }
         v
     }
@@ -221,6 +289,88 @@ fn uid() -> u32 {
 #[cfg(not(unix))]
 fn uid() -> u32 {
     0
+}
+
+// PATH.
+
+const PATH_MARK: &str = "__CORTADIS_PATH__";
+const LOGIN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// What service managers start with, give or take.
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+];
+/// Where harnesses commonly live, for when the login shell does not answer.
+const USER_DIRS: &[&str] = &[
+    ".local/bin",
+    ".volta/bin",
+    ".bun/bin",
+    ".cargo/bin",
+    ".npm-global/bin",
+];
+const BREW_DIRS: &[&str] = &["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"];
+
+/// PATH holds nothing beyond the system folders (or is empty).
+pub fn is_bare_path(path: &str) -> bool {
+    path.split(':')
+        .filter(|p| !p.is_empty())
+        .all(|p| SYSTEM_DIRS.contains(&p.trim_end_matches('/')))
+}
+
+/// The PATH the user's login shell sets up (`$SHELL -lic`), with a
+/// timeout. Startup files may print; the value is read between markers.
+pub fn login_path(runner: &dyn Runner, shell: Option<&Path>) -> Option<String> {
+    let shell = shell?.display().to_string();
+    let script = format!("printf '{PATH_MARK}%s{PATH_MARK}' \"$PATH\"");
+    let out = runner
+        .run_timeout(&shell, &args(&["-lic", &script]), LOGIN_SHELL_TIMEOUT)
+        .ok()?;
+    let mut parts = out.stdout.split(PATH_MARK);
+    parts.next()?;
+    let p = parts.next()?.trim();
+    parts.next()?;
+    (!p.is_empty()).then(|| p.to_string())
+}
+
+/// The PATH a service should run with: the login shell's, else `current`
+/// (the caller's own), with the usual user and Homebrew folders that exist
+/// added when `current` is bare.
+pub fn service_path(
+    runner: &dyn Runner,
+    shell: Option<&Path>,
+    home: &Path,
+    current: &str,
+) -> String {
+    if let Some(p) = login_path(runner, shell) {
+        return p;
+    }
+    if !is_bare_path(current) {
+        return current.to_string();
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    let extra = USER_DIRS
+        .iter()
+        .map(|d| home.join(d))
+        .chain(BREW_DIRS.iter().map(PathBuf::from));
+    for d in extra {
+        let d = d.display().to_string();
+        if Path::new(&d).is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    for d in current.split(':').filter(|p| !p.is_empty()) {
+        if !dirs.iter().any(|x| x == d) {
+            dirs.push(d.to_string());
+        }
+    }
+    if dirs.is_empty() {
+        return SYSTEM_DIRS[..4].join(":");
+    }
+    dirs.join(":")
 }
 
 fn xml_escape(s: &str) -> String {
@@ -365,6 +515,21 @@ pub fn install(
     runner: &dyn Runner,
     in_service: bool,
 ) -> Result<ServiceStatus, String> {
+    // The unit gets the user's PATH, resolved now (so a reinstall updates it).
+    let resolved;
+    let env = if env.path.is_none() && env.manager != ServiceManager::Windows {
+        let mut e = env.clone();
+        e.path = Some(service_path(
+            runner,
+            env.shell.as_deref(),
+            &env.home,
+            &std::env::var("PATH").unwrap_or_default(),
+        ));
+        resolved = e;
+        &resolved
+    } else {
+        env
+    };
     let mut note = None;
     match env.manager {
         ServiceManager::Launchd => {
@@ -696,7 +861,87 @@ mod tests {
             uid: 501,
             exe: PathBuf::from("/opt/cortadis/bin/cortadisd"),
             paths: Paths::at(tmp.0.join("home/.config/cortadis")),
+            shell: None,
+            path: None,
         }
+    }
+
+    /// An env whose PATH is already known (no login shell asked).
+    fn env_with_path(manager: ServiceManager, tmp: &Tmp) -> ServiceEnv {
+        let mut e = env(manager, tmp);
+        e.path = Some("/usr/bin:/bin".into());
+        e
+    }
+
+    #[test]
+    fn install_puts_the_login_shell_path_in_the_unit() {
+        const P: &str =
+            "/Users/u/.vite-plus/js_runtime/node/24.1.0/bin:/opt/homebrew/bin:/usr/bin:/bin";
+        for manager in [ServiceManager::Launchd, ServiceManager::Systemd] {
+            let tmp = Tmp::new(&format!("path-{}", manager.as_str()));
+            let mut e = env(manager, &tmp);
+            e.shell = Some(PathBuf::from("/bin/zsh"));
+            let r = FakeRunner::default();
+            // Startup files print things around the marked value.
+            r.answer(
+                "/bin/zsh -lic",
+                Output::ok(format!("Welcome!\n{PATH_MARK}{P}{PATH_MARK}")),
+            );
+            install(&e, &r, false).unwrap();
+            assert!(
+                r.calls()[0].starts_with("/bin/zsh -lic printf"),
+                "{:?}",
+                r.calls()
+            );
+            let unit = std::fs::read_to_string(e.unit_path()).unwrap();
+            match manager {
+                ServiceManager::Launchd => assert!(
+                    unit.contains(&format!(
+                        "        <key>PATH</key>\n        <string>{P}</string>\n"
+                    )),
+                    "{unit}"
+                ),
+                _ => assert!(
+                    unit.contains(&format!("Environment=\"PATH={P}\"\n")),
+                    "{unit}"
+                ),
+            }
+            // Reinstalling picks up a changed PATH.
+            let r = FakeRunner::default();
+            r.answer(
+                "/bin/zsh -lic",
+                Output::ok(format!("{PATH_MARK}/new/bin:/usr/bin{PATH_MARK}")),
+            );
+            install(&e, &r, false).unwrap();
+            let unit = std::fs::read_to_string(e.unit_path()).unwrap();
+            assert!(
+                unit.contains("/new/bin:/usr/bin") && !unit.contains(P),
+                "{unit}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_fallbacks() {
+        let tmp = Tmp::new("pathfb");
+        let home = tmp.0.join("home");
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let r = FakeRunner::default();
+        // No marker (a shell that failed or printed nothing): the caller's
+        // own PATH when it is a real one.
+        r.answer("/bin/sh -lic", Output::fail(1, "nope"));
+        assert_eq!(
+            service_path(&r, Some(Path::new("/bin/sh")), &home, "/x/bin:/usr/bin"),
+            "/x/bin:/usr/bin"
+        );
+        // A bare PATH and no shell: user folders that exist come first.
+        let p = service_path(&r, None, &home, "/usr/bin:/bin:/usr/sbin:/sbin");
+        let local = home.join(".local/bin").display().to_string();
+        assert!(p.starts_with(&format!("{local}:")), "{p}");
+        assert!(p.ends_with("/usr/bin:/bin:/usr/sbin:/sbin"), "{p}");
+        assert!(is_bare_path("/usr/bin:/bin:/usr/sbin:/sbin"));
+        assert!(is_bare_path(""));
+        assert!(!is_bare_path("/usr/bin:/Users/u/.local/bin"));
     }
 
     #[test]
@@ -815,7 +1060,7 @@ WantedBy=default.target
     #[test]
     fn launchd_install_status_restart_uninstall() {
         let tmp = Tmp::new("ld");
-        let e = env(ServiceManager::Launchd, &tmp);
+        let e = env_with_path(ServiceManager::Launchd, &tmp);
         let r = FakeRunner::default();
         // Not loaded yet, then loaded and running.
         r.answer(
@@ -891,7 +1136,7 @@ WantedBy=default.target
     #[test]
     fn launchd_bootstrap_failure_is_reported() {
         let tmp = Tmp::new("ldf");
-        let e = env(ServiceManager::Launchd, &tmp);
+        let e = env_with_path(ServiceManager::Launchd, &tmp);
         let r = FakeRunner::default();
         r.answer("launchctl print", Output::fail(113, ""));
         r.answer(
@@ -905,7 +1150,7 @@ WantedBy=default.target
     #[test]
     fn systemd_install_status_restart_uninstall() {
         let tmp = Tmp::new("sd");
-        let e = env(ServiceManager::Systemd, &tmp);
+        let e = env_with_path(ServiceManager::Systemd, &tmp);
         let r = FakeRunner::default();
         r.answer(
             "systemctl --user show",
