@@ -10,6 +10,7 @@ use crate::decision;
 use crate::events;
 use crate::exec;
 use crate::handshake;
+use crate::service;
 
 pub trait Method {
     const NAME: &'static str;
@@ -143,6 +144,21 @@ method!(
     decision::DecisionAnswerParams,
     decision::DecisionAnswer
 );
+method!(
+    /// Install (or update) and start the per-user login service.
+    ServiceInstall,
+    "service.install",
+    service::InstallParams,
+    service::ServiceStatus
+);
+method!(
+    /// Stop and remove the login service.
+    ServiceUninstall,
+    "service.uninstall",
+    (),
+    service::ServiceStatus
+);
+method!(ServiceStatus, "service.status", (), service::ServiceStatus);
 
 /// Every method name the daemon serves, for clients and docs.
 pub const ALL: &[&str] = &[
@@ -170,4 +186,7 @@ pub const ALL: &[&str] = &[
     ExecKill::NAME,
     DecisionList::NAME,
     DecisionAnswer::NAME,
+    ServiceInstall::NAME,
+    ServiceUninstall::NAME,
+    ServiceStatus::NAME,
 ];

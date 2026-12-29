@@ -11,4 +11,5 @@ pub mod logging;
 pub mod sandbox;
 pub mod secrets;
 pub mod server;
+pub mod service;
 pub mod transport;

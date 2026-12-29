@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::agents;
 use crate::daemon::Daemon;
 use crate::exec::{ExecCtl, ExecHandle};
+use crate::service;
 use cortadis_daemon_protocol::agent as at;
 use cortadis_daemon_protocol::base64;
 use cortadis_daemon_protocol::events::Topic;
@@ -219,11 +220,73 @@ pub async fn dispatch(
                 format!("no decision {:?} is waiting", p.id),
             ))
         }
+        methods::ServiceInstall::NAME => {
+            let p: cortadis_daemon_protocol::service::InstallParams = params(p)?;
+            ok(service_call(d, ServiceOp::Install(p.exe.map(Into::into))).await?)
+        }
+        methods::ServiceUninstall::NAME => {
+            let _: Option<()> = params(p)?;
+            ok(service_call(d, ServiceOp::Uninstall).await?)
+        }
+        methods::ServiceStatus::NAME => {
+            let _: Option<()> = params(p)?;
+            ok(service_call(d, ServiceOp::Status).await?)
+        }
         _ => Err(RpcError::new(
             codes::METHOD_NOT_FOUND,
             format!("unknown method {method:?}"),
         )),
     }
+}
+
+enum ServiceOp {
+    Install(Option<std::path::PathBuf>),
+    Uninstall,
+    Status,
+}
+
+/// launchctl and systemctl block, so they run off the event loop.
+async fn service_call(
+    d: &Arc<Daemon>,
+    op: ServiceOp,
+) -> Result<cortadis_daemon_protocol::service::ServiceStatus, RpcError> {
+    let d = d.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let exe = match &op {
+            ServiceOp::Install(e) => e.clone(),
+            _ => None,
+        };
+        let env = service::ServiceEnv::detect(&d.paths, exe)?;
+        let runner = d.service_runner.as_ref();
+        let res = match op {
+            ServiceOp::Install(_) => service::install(&env, runner, d.in_service),
+            ServiceOp::Uninstall => service::uninstall(&env, runner, d.in_service),
+            ServiceOp::Status => service::status(&env, runner),
+        };
+        if let (Ok(st), true) = (&res, d.in_service)
+            && !st.installed
+            && let Some((prog, args)) = service::stop_command(&env)
+        {
+            // Uninstalled from inside the service: stop it once the reply is out.
+            log::info!("service uninstalled; stopping");
+            let d = d.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = d.service_runner.run(&prog, &args);
+            });
+        }
+        res
+    })
+    .await
+    .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?;
+    res.map_err(|m| {
+        let code = if cfg!(windows) {
+            codes::UNSUPPORTED
+        } else {
+            codes::SERVICE_FAILED
+        };
+        RpcError::new(code, m)
+    })
 }
 
 fn subscribe(d: &Daemon, conn: &mut Conn, sp: SubscribeParams) -> u64 {
