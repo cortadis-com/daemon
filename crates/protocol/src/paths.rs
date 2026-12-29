@@ -54,6 +54,11 @@ impl Paths {
         self.root.join("logs")
     }
 
+    /// Session transcripts, one folder per agent (encrypted at rest).
+    pub fn transcripts_dir(&self) -> PathBuf {
+        self.root.join("transcripts")
+    }
+
     /// Runtime state the daemon keeps between starts.
     pub fn state_dir(&self) -> PathBuf {
         self.root.join("state")

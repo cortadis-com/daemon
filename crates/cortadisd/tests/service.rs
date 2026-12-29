@@ -76,7 +76,7 @@ fn service_methods_over_the_api() {
         );
     }
 
-    let st = c.call::<ServiceUninstall>(&()).unwrap();
+    let st = c.call::<ServiceUninstall>(&Default::default()).unwrap();
     assert!(!st.installed);
     assert!(!unit_path(&d.home).exists());
     // The foreground daemon is not the service, so it keeps running.

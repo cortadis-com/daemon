@@ -315,6 +315,14 @@ pub(crate) async fn supervise(
                         _ => String::new(),
                     };
                     session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!(">{from} {}", p.text));
+                    crate::transcript::prompt(
+                        &d,
+                        &s.name,
+                        s.session,
+                        &p.text,
+                        p.origin.unwrap_or_default(),
+                        p.item.as_ref().and_then(|w| w.requested_by.clone()),
+                    );
                     queue.push_back(p);
                     if prompt_rx.is_none() && reason.is_none() && let Phase::Ready { sid } = &phase {
                         prompt_rx = next_prompt(&peer, sid, &mut queue, &mut current);
@@ -719,6 +727,15 @@ fn render(
         acp::SessionUpdate::UserMessageChunk(_) => {}
         acp::SessionUpdate::ToolCall(t) => {
             lines.flush(d, s);
+            crate::transcript::tool(
+                d,
+                &s.name,
+                s.session,
+                t.tool_call_id.0.to_string(),
+                Some(t.title.clone()),
+                Some(word(&t.kind)),
+                Some(word(&t.status)),
+            );
             log_line(
                 OutputStream::Tool,
                 &format!("{} [{}] {}", t.title, word(&t.kind), word(&t.status)),
@@ -727,6 +744,15 @@ fn render(
         acp::SessionUpdate::ToolCallUpdate(u) => {
             if u.fields.status.is_some() || u.fields.title.is_some() {
                 lines.flush(d, s);
+                crate::transcript::tool(
+                    d,
+                    &s.name,
+                    s.session,
+                    u.tool_call_id.0.to_string(),
+                    u.fields.title.clone(),
+                    u.fields.kind.as_ref().map(word),
+                    u.fields.status.as_ref().map(word),
+                );
                 let title = u
                     .fields
                     .title

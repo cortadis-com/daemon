@@ -261,12 +261,27 @@ pub async fn dispatch(
             ok(service_call(d, ServiceOp::Install(p.exe.map(Into::into))).await?)
         }
         methods::ServiceUninstall::NAME => {
-            let _: Option<()> = params(p)?;
-            ok(service_call(d, ServiceOp::Uninstall).await?)
+            let p: Option<cortadis_daemon_protocol::service::UninstallParams> = params(p)?;
+            let wipe = p.unwrap_or_default().wipe;
+            ok(service_call(d, ServiceOp::Uninstall { wipe }).await?)
         }
         methods::ServiceStatus::NAME => {
             let _: Option<()> = params(p)?;
             ok(service_call(d, ServiceOp::Status).await?)
+        }
+        methods::TranscriptList::NAME => {
+            let p: cortadis_daemon_protocol::transcript::TranscriptListParams = params(p)?;
+            ok(crate::transcript::list(d, &p.agent)?)
+        }
+        methods::TranscriptGet::NAME => {
+            let p: cortadis_daemon_protocol::transcript::TranscriptGetParams = params(p)?;
+            let d = d.clone();
+            ok(blocking(move || crate::transcript::get(&d, &p)).await?)
+        }
+        methods::TranscriptExport::NAME => {
+            let p: cortadis_daemon_protocol::transcript::TranscriptExportParams = params(p)?;
+            let d = d.clone();
+            ok(blocking(move || crate::transcript::export(&d, &p)).await?)
         }
         _ => Err(RpcError::new(
             codes::METHOD_NOT_FOUND,
@@ -329,9 +344,18 @@ async fn harness_set(
     Ok(harness_info(d, &p.name).await)
 }
 
+/// Decrypting a long transcript runs off the event loop.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, RpcError> + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?
+}
+
 enum ServiceOp {
     Install(Option<std::path::PathBuf>),
-    Uninstall,
+    Uninstall { wipe: bool },
     Status,
 }
 
@@ -340,6 +364,8 @@ async fn service_call(
     d: &Arc<Daemon>,
     op: ServiceOp,
 ) -> Result<cortadis_daemon_protocol::service::ServiceStatus, RpcError> {
+    let wipe = matches!(op, ServiceOp::Uninstall { wipe: true });
+    let d0 = d;
     let d = d.clone();
     let res = tokio::task::spawn_blocking(move || {
         let exe = match &op {
@@ -350,10 +376,10 @@ async fn service_call(
         let runner = d.service_runner.as_ref();
         let res = match op {
             ServiceOp::Install(_) => service::install(&env, runner, d.in_service),
-            ServiceOp::Uninstall => service::uninstall(&env, runner, d.in_service),
+            ServiceOp::Uninstall { .. } => service::uninstall(&env, runner, d.in_service),
             ServiceOp::Status => service::status(&env, runner),
         };
-        if let (Ok(st), true) = (&res, d.in_service)
+        if let (Ok(st), true, false) = (&res, d.in_service, wipe)
             && !st.installed
             && let Some((prog, args)) = service::stop_command(&env)
         {
@@ -369,6 +395,10 @@ async fn service_call(
     })
     .await
     .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, e.to_string()))?;
+    let res = match res {
+        Ok(st) if wipe => Ok(wipe_all(d0, st).await),
+        other => other,
+    };
     res.map_err(|m| {
         let code = if cfg!(windows) {
             codes::UNSUPPORTED
@@ -377,6 +407,48 @@ async fn service_call(
         };
         RpcError::new(code, m)
     })
+}
+
+/// After `service.uninstall` with `wipe`: stop every session, delete all
+/// daemon data, then stop this daemon once the reply is out.
+async fn wipe_all(
+    d: &Arc<Daemon>,
+    mut st: cortadis_daemon_protocol::service::ServiceStatus,
+) -> cortadis_daemon_protocol::service::ServiceStatus {
+    log::info!("wiping all daemon data");
+    crate::transcript::disable(d);
+    agents::shutdown(d).await;
+    let dd = d.clone();
+    let failed = tokio::task::spawn_blocking(move || {
+        service::wipe_data(&dd.paths, dd.secrets.as_ref(), &dd.config)
+    })
+    .await
+    .unwrap_or_else(|e| vec![e.to_string()]);
+    st.note = Some(if failed.is_empty() {
+        "all daemon data deleted; the daemon stops now".into()
+    } else {
+        format!(
+            "daemon data deleted except: {}; the daemon stops now",
+            failed.join("; ")
+        )
+    });
+    let stop = if d.in_service {
+        service::ServiceEnv::detect(&d.paths, None)
+            .ok()
+            .and_then(|env| service::stop_command(&env))
+    } else {
+        None
+    };
+    let d = d.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if let Some((prog, args)) = stop {
+            let _ = d.service_runner.run(&prog, &args);
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        std::process::exit(0);
+    });
+    st
 }
 
 fn subscribe(d: &Daemon, conn: &mut Conn, sp: SubscribeParams) -> u64 {

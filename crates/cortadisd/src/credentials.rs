@@ -84,6 +84,14 @@ fn key(harness: &str) -> String {
     format!("harness/{harness}")
 }
 
+/// Every keychain entry the daemon may hold for harness tokens.
+pub fn keychain_entries(config: &Config) -> Vec<String> {
+    crate::harness::known(config)
+        .iter()
+        .map(|h| key(h))
+        .collect()
+}
+
 fn keychain_err(e: impl std::fmt::Display) -> RpcError {
     RpcError::new(
         codes::INTERNAL_ERROR,

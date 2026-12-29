@@ -12,6 +12,7 @@ use crate::exec;
 use crate::handshake;
 use crate::harness;
 use crate::service;
+use crate::transcript;
 
 pub trait Method {
     const NAME: &'static str;
@@ -192,13 +193,36 @@ method!(
     service::ServiceStatus
 );
 method!(
-    /// Stop and remove the login service.
+    /// Stop and remove the login service. With `wipe`, also delete all of
+    /// the daemon's data for this flavor (agents, logs, transcripts and
+    /// their key, stored harness tokens); the daemon exits afterwards.
     ServiceUninstall,
     "service.uninstall",
-    (),
+    service::UninstallParams,
     service::ServiceStatus
 );
 method!(ServiceStatus, "service.status", (), service::ServiceStatus);
+method!(
+    /// The agent's session transcripts, newest first.
+    TranscriptList,
+    "transcript.list",
+    transcript::TranscriptListParams,
+    Vec<transcript::TranscriptInfo>
+);
+method!(
+    /// Decrypted records of one transcript, paged.
+    TranscriptGet,
+    "transcript.get",
+    transcript::TranscriptGetParams,
+    transcript::TranscriptPage
+);
+method!(
+    /// A whole transcript as JSON lines or Markdown.
+    TranscriptExport,
+    "transcript.export",
+    transcript::TranscriptExportParams,
+    transcript::TranscriptExportResult
+);
 
 /// Every method name the daemon serves, for clients and docs.
 pub const ALL: &[&str] = &[
@@ -234,4 +258,7 @@ pub const ALL: &[&str] = &[
     ServiceInstall::NAME,
     ServiceUninstall::NAME,
     ServiceStatus::NAME,
+    TranscriptList::NAME,
+    TranscriptGet::NAME,
+    TranscriptExport::NAME,
 ];

@@ -217,6 +217,10 @@ fn update_changes_every_field() {
         restart: RestartPolicy::UnlessStopped,
         idle_timeout_secs: 5,
         permissions: Permissions::AutoEdits,
+        transcript_keep_days: 7,
+        transcript_max_mb: 50,
+        sync: SyncMode::On,
+        secret_env: vec!["X".into()],
         env: BTreeMap::from([("X".into(), "1".into())]),
         mounts: vec![Mount {
             path: d.project("m"),
