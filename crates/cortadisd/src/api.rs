@@ -15,7 +15,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{broadcast, mpsc};
 
+use crate::agents;
 use crate::daemon::Daemon;
+use crate::exec::{ExecCtl, ExecHandle};
+use cortadis_daemon_protocol::agent as at;
+use cortadis_daemon_protocol::base64;
+use cortadis_daemon_protocol::events::Topic;
+use cortadis_daemon_protocol::exec as et;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,6 +31,7 @@ pub struct Conn {
     pub subs: HashMap<u64, SubscribeParams>,
     pub events: Option<broadcast::Receiver<Event>>,
     pub out: mpsc::Sender<String>,
+    pub execs: HashMap<u64, ExecHandle>,
 }
 
 impl Conn {
@@ -34,6 +41,7 @@ impl Conn {
             subs: HashMap::new(),
             events: None,
             out,
+            execs: HashMap::new(),
         }
     }
 
@@ -95,12 +103,7 @@ pub async fn dispatch(
         }),
         methods::DaemonStatus::NAME => ok(status(d, protocol)),
         methods::Subscribe::NAME => {
-            let sp: SubscribeParams = params(p)?;
-            let id = d.next_id();
-            if conn.events.is_none() {
-                conn.events = Some(d.subscribe());
-            }
-            conn.subs.insert(id, sp);
+            let id = subscribe(d, conn, params(p)?);
             ok(SubscribeResult { subscription: id })
         }
         methods::Unsubscribe::NAME => {
@@ -113,11 +116,135 @@ pub async fn dispatch(
             }
             ok(())
         }
+        methods::AgentCreate::NAME => {
+            let p: at::CreateParams = params(p)?;
+            ok(agents::create(d, p.spec)?)
+        }
+        methods::AgentUpdate::NAME => {
+            let p: at::UpdateParams = params(p)?;
+            ok(agents::update(d, &p.name, &p.patch)?)
+        }
+        methods::AgentGet::NAME => {
+            let p: at::NameParams = params(p)?;
+            ok(d.agents.info(&p.name)?)
+        }
+        methods::AgentList::NAME => {
+            let p: at::ListParams = params(p)?;
+            ok(d.agents.list(p.all))
+        }
+        methods::AgentRm::NAME => {
+            let p: at::NameParams = params(p)?;
+            ok(agents::rm(d, &p.name).await?)
+        }
+        methods::AgentRun::NAME => ok(agents::run(d, params(p)?)?),
+        methods::AgentStop::NAME => {
+            let p: at::NameParams = params(p)?;
+            ok(agents::stop(d, &p.name).await?)
+        }
+        methods::AgentRestart::NAME => {
+            let p: at::NameParams = params(p)?;
+            ok(agents::restart(d, &p.name).await?)
+        }
+        methods::AgentPrompt::NAME => {
+            let p: at::PromptParams = params(p)?;
+            ok(agents::prompt(d, &p.name, p.text, p.queue)?)
+        }
+        methods::AgentLogs::NAME => {
+            let p: at::LogsParams = params(p)?;
+            // Subscribe before reading so no line falls in between.
+            let sub = p.follow.then(|| {
+                subscribe(
+                    d,
+                    conn,
+                    SubscribeParams {
+                        topics: vec![Topic::Session],
+                        agent: Some(p.name.clone()),
+                    },
+                )
+            });
+            match agents::logs(d, &p.name, p.tail) {
+                Ok(mut r) => {
+                    r.subscription = sub;
+                    ok(r)
+                }
+                Err(e) => {
+                    if let Some(id) = sub {
+                        conn.subs.remove(&id);
+                    }
+                    Err(e)
+                }
+            }
+        }
+        methods::AgentJoin::NAME => {
+            let p: at::RoomParams = params(p)?;
+            ok(agents::join(d, &p.name, &p.room)?)
+        }
+        methods::AgentLeave::NAME => {
+            let p: at::RoomParams = params(p)?;
+            ok(agents::leave(d, &p.name, &p.room)?)
+        }
+        methods::AgentMove::NAME => {
+            let p: at::MoveParams = params(p)?;
+            ok(agents::move_to(d, &p.name, &p.to)?)
+        }
+        methods::AgentExec::NAME => {
+            let p: et::ExecParams = params(p)?;
+            let (started, handle) = crate::exec::start(d, conn.out.clone(), p).await?;
+            conn.execs.insert(started.exec_id, handle);
+            ok(started)
+        }
+        methods::ExecInput::NAME => {
+            let p: et::ExecInputParams = params(p)?;
+            let data =
+                base64::decode(&p.data).map_err(|e| RpcError::new(codes::INVALID_PARAMS, e))?;
+            exec_ctl(conn, p.exec_id, ExecCtl::Input(data, p.eof))
+        }
+        methods::ExecResize::NAME => {
+            let p: et::ExecResizeParams = params(p)?;
+            exec_ctl(conn, p.exec_id, ExecCtl::Resize(p.rows, p.cols))
+        }
+        methods::ExecKill::NAME => {
+            let p: et::ExecKillParams = params(p)?;
+            exec_ctl(conn, p.exec_id, ExecCtl::Kill(p.signal.unwrap_or(15)))
+        }
+        // The decision queue lands with daemon#15.
+        methods::DecisionList::NAME => {
+            let _: cortadis_daemon_protocol::decision::DecisionListParams = params(p)?;
+            ok(Vec::<cortadis_daemon_protocol::decision::Decision>::new())
+        }
+        methods::DecisionAnswer::NAME => {
+            let p: cortadis_daemon_protocol::decision::DecisionAnswerParams = params(p)?;
+            Err(RpcError::new(
+                codes::NOT_FOUND,
+                format!("no decision {:?} is waiting", p.id),
+            ))
+        }
         _ => Err(RpcError::new(
             codes::METHOD_NOT_FOUND,
             format!("unknown method {method:?}"),
         )),
     }
+}
+
+fn subscribe(d: &Daemon, conn: &mut Conn, sp: SubscribeParams) -> u64 {
+    let id = d.next_id();
+    if conn.events.is_none() {
+        conn.events = Some(d.subscribe());
+    }
+    conn.subs.insert(id, sp);
+    id
+}
+
+fn exec_ctl(conn: &mut Conn, exec_id: u64, c: ExecCtl) -> Result<Value, RpcError> {
+    let h = conn
+        .execs
+        .get(&exec_id)
+        .ok_or_else(|| RpcError::new(codes::NOT_FOUND, "no such exec on this connection"))?;
+    if h.tx.send(c).is_err() {
+        conn.execs.remove(&exec_id);
+        return Err(RpcError::new(codes::NOT_FOUND, "exec has finished"));
+    }
+    ok(())
 }
 
 fn hello(conn: &mut Conn, p: HelloParams) -> Result<Value, RpcError> {
@@ -153,6 +280,7 @@ fn hello(conn: &mut Conn, p: HelloParams) -> Result<Value, RpcError> {
 }
 
 fn status(d: &Daemon, protocol: u32) -> dtypes::DaemonStatus {
+    let (total, running, queued) = d.agents.counts();
     dtypes::DaemonStatus {
         pid: std::process::id(),
         version: VERSION.into(),
@@ -162,10 +290,10 @@ fn status(d: &Daemon, protocol: u32) -> dtypes::DaemonStatus {
         socket: d.paths.socket.display().to_string(),
         config_dir: d.paths.root.display().to_string(),
         machine: d.machine.clone(),
-        agents_total: 0,
-        agents_running: 0,
-        agents_queued: 0,
-        max_running: 0,
+        agents_total: total,
+        agents_running: running,
+        agents_queued: queued,
+        max_running: d.config.max_running(),
         keychain: d.secrets.kind().into(),
     }
 }
@@ -174,4 +302,6 @@ fn status(d: &Daemon, protocol: u32) -> dtypes::DaemonStatus {
 pub async fn close(_d: &Arc<Daemon>, conn: &mut Conn) {
     conn.subs.clear();
     conn.events = None;
+    // Dropping the handles kills any exec this connection started.
+    conn.execs.clear();
 }

@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::{AgentInfo, ExitInfo};
+use crate::decision::{Decision, DecisionAnswer};
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
@@ -14,13 +17,14 @@ pub enum Topic {
     Agent,
     /// Session started, exited, output lines, shells.
     Session,
-    /// Approval requests and answers.
-    Approval,
+    /// Decisions waiting and answered (permissions, questions, plans, trust).
+    #[serde(alias = "approval")]
+    Decision,
 }
 
 impl Topic {
     pub const ALL: &'static [Topic] =
-        &[Topic::Daemon, Topic::Agent, Topic::Session, Topic::Approval];
+        &[Topic::Daemon, Topic::Agent, Topic::Session, Topic::Decision];
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -53,12 +57,74 @@ pub struct EventNotification {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     DaemonShuttingDown,
+    AgentCreated {
+        agent: AgentInfo,
+    },
+    /// Spec or state changed (including running, queued, stopped).
+    AgentUpdated {
+        agent: AgentInfo,
+    },
+    AgentRemoved {
+        name: String,
+    },
+    SessionStarted {
+        name: String,
+        session: u64,
+        pid: u32,
+    },
+    SessionExited {
+        name: String,
+        exit: ExitInfo,
+    },
+    /// One line of the agent's session log.
+    SessionOutput {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<u64>,
+        stream: OutputStream,
+        line: String,
+    },
+    /// The owner opened an interactive shell in the agent's sandbox.
+    ShellOpened {
+        name: String,
+        exec_id: u64,
+    },
+    ShellClosed {
+        name: String,
+        exec_id: u64,
+    },
+    DecisionRequested {
+        decision: Decision,
+    },
+    DecisionResolved {
+        id: String,
+        agent: String,
+        answer: DecisionAnswer,
+    },
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+    /// Lines the daemon writes (session started, shell opened, prompts).
+    Daemon,
 }
 
 impl Event {
     pub fn topic(&self) -> Topic {
         match self {
             Event::DaemonShuttingDown => Topic::Daemon,
+            Event::AgentCreated { .. }
+            | Event::AgentUpdated { .. }
+            | Event::AgentRemoved { .. } => Topic::Agent,
+            Event::SessionStarted { .. }
+            | Event::SessionExited { .. }
+            | Event::SessionOutput { .. }
+            | Event::ShellOpened { .. }
+            | Event::ShellClosed { .. } => Topic::Session,
+            Event::DecisionRequested { .. } | Event::DecisionResolved { .. } => Topic::Decision,
         }
     }
 
@@ -66,6 +132,15 @@ impl Event {
     pub fn agent(&self) -> Option<&str> {
         match self {
             Event::DaemonShuttingDown => None,
+            Event::AgentCreated { agent } | Event::AgentUpdated { agent } => Some(&agent.spec.name),
+            Event::AgentRemoved { name }
+            | Event::SessionStarted { name, .. }
+            | Event::SessionExited { name, .. }
+            | Event::SessionOutput { name, .. }
+            | Event::ShellOpened { name, .. }
+            | Event::ShellClosed { name, .. } => Some(name),
+            Event::DecisionRequested { decision } => Some(&decision.agent),
+            Event::DecisionResolved { agent, .. } => Some(agent),
         }
     }
 }

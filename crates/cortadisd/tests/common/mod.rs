@@ -55,6 +55,17 @@ pub fn command(home: &Path) -> Command {
     c
 }
 
+/// daemon.toml for agent tests: the fake harness and fast restarts.
+pub fn fake_config(extra: &str) -> String {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/fake-harness.sh"
+    );
+    format!(
+        "restart_backoff_ms = 50\nrestart_backoff_max_ms = 200\nstop_grace_ms = 1000\n{extra}\n[harnesses.fake]\ncommand = [\"/bin/sh\", \"{script}\"]\n"
+    )
+}
+
 pub struct TestDaemon {
     pub home: Home,
     pub child: Child,
@@ -63,6 +74,26 @@ pub struct TestDaemon {
 impl TestDaemon {
     pub fn start() -> Self {
         Self::start_in(Home::new())
+    }
+
+    /// Start with the fake harness configured.
+    pub fn with_fake(extra: &str) -> Self {
+        let home = Home::new();
+        home.write("daemon.toml", &fake_config(extra));
+        Self::start_in(home)
+    }
+
+    /// A project folder inside the test home.
+    pub fn project(&self, name: &str) -> String {
+        let p = self.home.0.join("projects").join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p.display().to_string()
+    }
+
+    /// Stop and start again on the same home.
+    pub fn restart_daemon(self) -> Self {
+        let (home, _) = self.stop();
+        Self::start_in(home)
     }
 
     pub fn start_in(home: Home) -> Self {

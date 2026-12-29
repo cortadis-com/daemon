@@ -4,8 +4,11 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::agent::{self, AgentInfo};
 use crate::daemon;
+use crate::decision;
 use crate::events;
+use crate::exec;
 use crate::handshake;
 
 pub trait Method {
@@ -49,6 +52,98 @@ method!(
     ()
 );
 
+method!(
+    /// Create an agent. Nothing runs yet.
+    AgentCreate,
+    "agent.create",
+    agent::CreateParams,
+    AgentInfo
+);
+method!(
+    /// Change any spec fields; same validation as create. Applies from the next session.
+    AgentUpdate,
+    "agent.update",
+    agent::UpdateParams,
+    AgentInfo
+);
+method!(AgentGet, "agent.get", agent::NameParams, AgentInfo);
+method!(
+    /// Running and queued agents (`ps`), or all with `all: true`.
+    AgentList,
+    "agent.list",
+    agent::ListParams,
+    Vec<AgentInfo>
+);
+method!(
+    /// Stop if running, then remove the agent.
+    AgentRm,
+    "agent.rm",
+    agent::NameParams,
+    ()
+);
+method!(
+    /// Start a session. One session per agent at a time.
+    AgentRun,
+    "agent.run",
+    agent::RunParams,
+    AgentInfo
+);
+method!(
+    /// Stop the session (or leave the queue). Waits for the harness to exit.
+    AgentStop,
+    "agent.stop",
+    agent::NameParams,
+    AgentInfo
+);
+method!(AgentRestart, "agent.restart", agent::NameParams, AgentInfo);
+method!(
+    /// Run a command or a shell in the agent's sandbox.
+    AgentExec,
+    "agent.exec",
+    exec::ExecParams,
+    exec::ExecStarted
+);
+method!(
+    /// Send a prompt to the agent's session, starting it if needed.
+    AgentPrompt,
+    "agent.prompt",
+    agent::PromptParams,
+    AgentInfo
+);
+method!(
+    /// Session log lines, optionally followed.
+    AgentLogs,
+    "agent.logs",
+    agent::LogsParams,
+    agent::LogsResult
+);
+method!(AgentJoin, "agent.join", agent::RoomParams, AgentInfo);
+method!(AgentLeave, "agent.leave", agent::RoomParams, AgentInfo);
+method!(
+    /// Bind the agent to another machine. It then refuses to run here.
+    AgentMove,
+    "agent.move",
+    agent::MoveParams,
+    AgentInfo
+);
+method!(ExecInput, "exec.input", exec::ExecInputParams, ());
+method!(ExecResize, "exec.resize", exec::ExecResizeParams, ());
+method!(ExecKill, "exec.kill", exec::ExecKillParams, ());
+method!(
+    /// Decisions waiting, optionally for one agent. Empty until #15.
+    DecisionList,
+    "decision.list",
+    decision::DecisionListParams,
+    Vec<decision::Decision>
+);
+method!(
+    /// Answer a decision. The first answer wins; later ones get CONFLICT.
+    DecisionAnswer,
+    "decision.answer",
+    decision::DecisionAnswerParams,
+    decision::DecisionAnswer
+);
+
 /// Every method name the daemon serves, for clients and docs.
 pub const ALL: &[&str] = &[
     Hello::NAME,
@@ -56,4 +151,23 @@ pub const ALL: &[&str] = &[
     DaemonVersion::NAME,
     Subscribe::NAME,
     Unsubscribe::NAME,
+    AgentCreate::NAME,
+    AgentUpdate::NAME,
+    AgentGet::NAME,
+    AgentList::NAME,
+    AgentRm::NAME,
+    AgentRun::NAME,
+    AgentStop::NAME,
+    AgentRestart::NAME,
+    AgentExec::NAME,
+    AgentPrompt::NAME,
+    AgentLogs::NAME,
+    AgentJoin::NAME,
+    AgentLeave::NAME,
+    AgentMove::NAME,
+    ExecInput::NAME,
+    ExecResize::NAME,
+    ExecKill::NAME,
+    DecisionList::NAME,
+    DecisionAnswer::NAME,
 ];

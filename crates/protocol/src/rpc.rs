@@ -174,4 +174,6 @@ pub mod codes {
     pub const WRONG_MACHINE: i32 = -32016;
     /// Not available on this platform or in this build.
     pub const UNSUPPORTED: i32 = -32017;
+    /// The harness command is not installed on this machine.
+    pub const HARNESS_NOT_INSTALLED: i32 = -32018;
 }

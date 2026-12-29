@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 log = { version = "0.4", features = ["std"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "display"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "sync", "macros", "signal", "time"] }
+tokio = { version = "1.55", default-features = false, features = ["rt", "net", "io-util", "sync", "macros", "signal", "time", "process"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
