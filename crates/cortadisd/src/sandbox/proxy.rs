@@ -9,7 +9,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const MAX_HEAD: usize = 16 * 1024;
@@ -50,6 +50,30 @@ pub fn start(agent: &str, allow: Vec<String>) -> io::Result<Proxy> {
     Ok(Proxy { port, task })
 }
 
+/// Start a proxy for `agent` on a unix socket at `path` (tier 2 on Linux:
+/// the socket is bind-mounted into the agent's proxy sidecar). `port` is 0.
+#[cfg(unix)]
+pub fn start_unix(agent: &str, allow: Vec<String>, path: &std::path::Path) -> io::Result<Proxy> {
+    let _ = std::fs::remove_file(path);
+    let std = std::os::unix::net::UnixListener::bind(path)?;
+    std.set_nonblocking(true)?;
+    let listener = tokio::net::UnixListener::from_std(std)?;
+    let allow = Arc::new(allow);
+    let agent: Arc<str> = agent.into();
+    let task = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((s, _)) => {
+                    tokio::spawn(handle(s, allow.clone(), agent.clone()));
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+    })
+    .abort_handle();
+    Ok(Proxy { port: 0, task })
+}
+
 /// `host` matches `example.com` exactly, `*.example.com` for subdomains,
 /// or `*` for anything.
 pub fn allowed(host: &str, allow: &[String]) -> bool {
@@ -83,7 +107,7 @@ fn host_port(s: &str, default: u16) -> Option<(String, u16)> {
     }
 }
 
-async fn reply(s: &mut TcpStream, status: &str, body: &str) {
+async fn reply<S: AsyncWrite + Unpin>(s: &mut S, status: &str, body: &str) {
     let msg = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -92,7 +116,11 @@ async fn reply(s: &mut TcpStream, status: &str, body: &str) {
     let _ = s.shutdown().await;
 }
 
-async fn handle(mut client: TcpStream, allow: Arc<Vec<String>>, agent: Arc<str>) {
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
+    mut client: S,
+    allow: Arc<Vec<String>>,
+    agent: Arc<str>,
+) {
     let mut buf = Vec::with_capacity(1024);
     let head_end = loop {
         if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {

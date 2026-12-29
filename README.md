@@ -67,7 +67,7 @@ supported_versions = ">=0.20.0, <1.0.0"
 
 `harness.list` reports every known harness, installed or not, and whether it is enabled: CLI path and version, whether the ACP command is installed and its version, where that version sits in the matrix, and an install link. With `probe: true` it also starts each ready harness briefly to read its capabilities and sign-in state (`auth/status`).
 
-Local API protocol: version 2 (minimum 2). Version 1 clients predate the `paused` state and the ACP output streams and cannot decode them, so the handshake tells them to upgrade.
+Local API protocol: version 3 (minimum 2). Version 3 adds the `vm_backend` spec field and `container` / `image` in `SandboxInfo`; version 2 clients ignore them. Version 1 clients predate the `paused` state and the ACP output streams and cannot decode them, so the handshake tells them to upgrade.
 
 Version matrix: each built-in shim has a supported range (Claude Code `>=0.100.0, <1.0.0`, Codex `>=2.0.0, <3.0.0`), checked against the version the harness reports in `initialize`, along with ACP protocol version 1. Outside it, the session stops before any prompt is sent and the agent goes to state `paused` with the reason in `paused`; restart policies leave it paused, and `agent.run` checks again.
 
@@ -95,7 +95,14 @@ Every process the daemon starts for an agent, harness sessions and `agent.exec` 
   - macOS: Seatbelt through `/usr/bin/sandbox-exec` with a generated profile.
   - Linux: Landlock (filesystem, and TCP connect on Linux 6.7+) plus a seccomp filter (UDP and raw sockets, io_uring), applied by `cortadisd __sandbox` before it execs the command. Without Landlock it falls back to bubblewrap; with neither, `process` is refused (set `isolation none` to run unsandboxed).
   - Windows: not yet; `process` answers UNSUPPORTED.
-- `vm` (tier 2, a container or microVM per agent): #19. UNSUPPORTED until that backend lands.
+- `vm` (tier 2): one container or light VM per agent, shared by its session and its `agent.exec` shells, removed when the last of them ends (the runner image is kept). `vm_backend` picks it; `auto` (the default) takes the first that works:
+  - `apple`: Apple's `container` CLI (macOS 26), a light VM per agent. Network `full` only for now.
+  - `docker-sandbox`: Docker Desktop's microVM sandboxes; their own proxy enforces the network policy. No cpu or memory limits.
+  - `docker`: a hardened Docker or OrbStack container: no capabilities, read-only root, no new privileges, your uid, pids, cpu and memory limits.
+  - `gvisor` / `kata`: Docker with the `runsc` or a `kata` runtime (Linux; `auto` prefers Kata, then gVisor).
+  - `firecracker`: refused, it cannot share the agent's folder.
+
+  The container sees the agent's folder (and a worktree's main git dir) and the spec's mounts at the same paths, git hooks read-only, and an empty tmpfs HOME and /tmp; nothing else from the host. Network `none` has no interface; `allowlist` reaches only the daemon's allowlist proxy, through a proxy sidecar on an internal network; `full` is Docker's default bridge. The daemon starts `cortadisd __vm`, which builds the `cortadis-runner` image on first use (a few minutes; the log is in `<daemon dir>/vm/image/build.log`), starts the container if needed, then execs `docker exec -i` into it, so the harness's stdio is the container's. The harness CLIs come from the image, not the host. `session.sandbox` shows the backend, `container` and `image`.
 - `none`: no sandbox. An explicit choice, shown as backend `none`.
 
 What `process` allows:
@@ -107,7 +114,7 @@ What `process` allows:
 
 Claude Code on macOS keeps its sign-in in the Keychain, which is hidden; mount `~/Library/Keychains:ro` for such an agent (this also exposes other Keychain items readable by `/usr/bin/security`). A model API gateway on localhost needs `network_allow = ["127.0.0.1"]`.
 
-Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outside`; absent means owner) and `requested_by`. The agent's `trust.<origin>` decides: `process` delivers, `approval` queues a decision of kind `trust` and delivers only on `allow`, `deny` refuses with TRUST_REFUSED, `vm` needs the agent at isolation `vm`.
+Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outside`; absent means owner) and `requested_by`. The agent's `trust.<origin>` decides: `process` delivers, `approval` queues a decision of kind `trust` and delivers only on `allow`, `deny` refuses with TRUST_REFUSED, `vm` runs the prompt at tier 2: in the running session if it is at isolation `vm`, otherwise in a new session started at isolation `vm` (its shells join that container); refused with CONFLICT while a tier 1 session runs.
 
 ## Login service
 

@@ -245,9 +245,11 @@ fn session_runs_sandboxed_and_isolation_is_shown() {
     );
     assert!(o.text.contains("DAEMON-REACHED"), "{:?}", o.text);
 
-    // vm (tier 2) is refused until its backend lands.
+    // vm (tier 2) with a backend this machine cannot have is refused
+    // with the reason.
     let mut s = AgentSpec::new("vm", "fake", env.d.project("vm"));
     s.isolation = Isolation::Vm;
+    s.vm_backend = VmBackend::Firecracker;
     create(&mut c, s);
     let e = c
         .call::<AgentRun>(&RunParams {
@@ -256,7 +258,7 @@ fn session_runs_sandboxed_and_isolation_is_shown() {
         })
         .unwrap_err();
     assert_eq!(e.code(), Some(codes::UNSUPPORTED));
-    assert!(e.to_string().contains("daemon#19"), "{e}");
+    assert!(e.to_string().contains("folder sharing"), "{e}");
 }
 
 fn logs(c: &mut Client, name: &str) -> Vec<String> {
@@ -353,9 +355,10 @@ fn trust_gate_uses_the_decision_queue() {
             .then_some(())
     });
 
-    // org -> vm while the agent is at tier 1: refused with a pointer to tier 2.
+    // org -> vm while a tier 1 session runs: refused until it ends.
     let e = prompt(&mut c, "t", "x", Origin::Org).unwrap_err();
-    assert!(e.contains(&codes::UNSUPPORTED.to_string()), "{e}");
+    assert!(e.contains(&codes::CONFLICT.to_string()), "{e}");
+    assert!(e.contains("isolation vm"), "{e}");
 
     // deny refuses outright.
     c.call::<AgentUpdate>(&UpdateParams {

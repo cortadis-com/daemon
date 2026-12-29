@@ -7,12 +7,14 @@
 //!   Landlock plus seccomp (or bubblewrap) on Linux. Writes only inside
 //!   the workdir, its mounts and the harness's own state; secret locations
 //!   hidden; network none, through the allowlist proxy, or full.
-//! - `vm` (tier 2): a container or microVM per agent, cortadis-com/daemon#19.
-//!   UNSUPPORTED until that backend lands here.
+//! - `vm` (tier 2): a container or light VM per agent ([`vm`]): Apple
+//!   `container`, Docker Sandboxes, Docker/OrbStack, or Docker with gVisor
+//!   or Kata. The session and its shells share one container.
 //! - `none`: no sandbox, an explicit opt-in shown in `ps` and `inspect`.
 
 pub mod policy;
 pub mod proxy;
+pub mod vm;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -25,7 +27,24 @@ use tokio::process::Command;
 
 use crate::daemon::Daemon;
 
-pub const TIER2_ISSUE: &str = "cortadis-com/daemon#19";
+/// How a process joins the sandbox, beyond the spec.
+#[derive(Clone, Debug, Default)]
+pub struct Opts {
+    /// An interactive terminal (`exec -it`).
+    pub tty: bool,
+    /// Variables the caller sets on the command after [`command`] returns;
+    /// a tier 2 container gets them by name.
+    pub env_keys: Vec<String>,
+}
+
+/// Variables the daemon sets on every sandboxed process.
+const DAEMON_ENV: &[&str] = &[
+    "CORTADIS_AGENT",
+    "CORTADIS_ISOLATION",
+    "CORTADIS_NETWORK",
+    "CORTADIS_SESSION",
+    "CORTADIS_EXEC",
+];
 
 /// How a sandboxed process is built. A new tier is a new variant here and
 /// an arm in [`Backend::prepare`].
@@ -52,6 +71,7 @@ impl Backend {
         spec: &AgentSpec,
         workdir: &str,
         argv: &[String],
+        opts: &Opts,
     ) -> Result<Prepared, RpcError> {
         match self {
             Backend::None => Ok(Prepared {
@@ -63,16 +83,16 @@ impl Backend {
                     proxy_port: None,
                     allow: Vec::new(),
                     notes: vec!["no sandbox (isolation none)".into()],
+                    container: None,
+                    image: None,
                 },
-                proxy: None,
+                hold: None,
+                host_proxy: None,
+                limits: true,
+                env: Vec::new(),
             }),
             Backend::Process => process(d, spec, workdir, argv),
-            Backend::Vm => Err(RpcError::new(
-                codes::UNSUPPORTED,
-                format!(
-                    "isolation vm (tier 2: a container or microVM per agent) is not available yet ({TIER2_ISSUE}); use isolation process"
-                ),
-            )),
+            Backend::Vm => vm_prepare(d, spec, workdir, argv, opts),
         }
     }
 }
@@ -80,13 +100,21 @@ impl Backend {
 struct Prepared {
     argv: Vec<String>,
     info: SandboxInfo,
-    proxy: Option<proxy::Proxy>,
+    /// What the process depends on: its allowlist proxy, its container.
+    hold: Option<Box<dyn Send + Sync>>,
+    /// Point the host process at the allowlist proxy on this port.
+    host_proxy: Option<u16>,
+    /// Apply `setrlimit` limits to the host process (not for vm: the
+    /// container enforces them, the host process is only its CLI).
+    limits: bool,
+    /// Extra variables for the host process.
+    env: Vec<(String, String)>,
 }
 
-/// Keeps what the sandboxed process depends on (its allowlist proxy)
-/// alive; drop it once the process has exited.
+/// Keeps what the sandboxed process depends on (its allowlist proxy, its
+/// tier 2 container) alive; drop it once the process has exited.
 pub struct Guard {
-    _proxy: Option<proxy::Proxy>,
+    _hold: Option<Box<dyn Send + Sync>>,
 }
 
 pub struct Sandboxed {
@@ -134,6 +162,7 @@ pub fn command(
     spec: &AgentSpec,
     workdir: &str,
     argv: &[String],
+    opts: &Opts,
 ) -> Result<Sandboxed, RpcError> {
     if argv.is_empty() {
         return Err(RpcError::new(codes::INVALID_PARAMS, "empty command"));
@@ -141,17 +170,21 @@ pub fn command(
     let Prepared {
         argv,
         mut info,
-        proxy,
-    } = Backend::of(spec).prepare(d, spec, workdir, argv)?;
+        hold,
+        host_proxy,
+        limits: host_limits,
+        env,
+    } = Backend::of(spec).prepare(d, spec, workdir, argv, opts)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(workdir)
         .envs(&spec.env)
+        .envs(env)
         .env("CORTADIS_AGENT", &spec.name)
         .env("CORTADIS_ISOLATION", spec.isolation.as_str())
         .env("CORTADIS_NETWORK", info.network.as_str());
-    if let Some(p) = &proxy {
-        let url = format!("http://127.0.0.1:{}", p.port);
+    if let Some(port) = host_proxy {
+        let url = format!("http://127.0.0.1:{port}");
         for k in [
             "HTTPS_PROXY",
             "HTTP_PROXY",
@@ -167,12 +200,142 @@ pub fn command(
             .env_remove("NO_PROXY")
             .env_remove("no_proxy");
     }
-    info.notes.extend(limits(&mut cmd, &spec.limits));
+    if host_limits {
+        info.notes.extend(limits(&mut cmd, &spec.limits));
+    }
     Ok(Sandboxed {
         cmd,
-        guard: Guard { _proxy: proxy },
+        guard: Guard { _hold: hold },
         info,
     })
+}
+
+fn unsupported(m: impl Into<String>) -> RpcError {
+    RpcError::new(codes::UNSUPPORTED, m)
+}
+
+/// Tier 2: run `argv` in the agent's container through `cortadisd __vm`.
+fn vm_prepare(
+    d: &Daemon,
+    spec: &AgentSpec,
+    workdir: &str,
+    argv: &[String],
+    opts: &Opts,
+) -> Result<Prepared, RpcError> {
+    let sel = vm::select(spec.vm_backend, spec.network, &vm::RealHost).map_err(unsupported)?;
+    let allow = if spec.network == Network::Allowlist {
+        policy::allowlist(spec)
+    } else {
+        Vec::new()
+    };
+    let os = vm::Os::current();
+    let wants_proxy =
+        spec.network == Network::Allowlist && matches!(sel.kind, vm::Kind::Docker { .. });
+    let allow2 = allow.clone();
+    let name = spec.name.clone();
+    let start_proxy: vm::ProxyStart = &move |dir: &std::path::Path| {
+        if !wants_proxy {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        if os == vm::Os::Linux {
+            let sock = dir.join("proxy.sock");
+            let p = proxy::start_unix(&name, allow2.clone(), &sock)?;
+            return Ok(Some((p, vm::Upstream::Unix(sock), None)));
+        }
+        let _ = dir;
+        let p = proxy::start(&name, allow2.clone())?;
+        let port = p.port;
+        Ok(Some((p, vm::Upstream::Tcp(port), Some(port))))
+    };
+    let leased = vm::lease(&d.paths.root, &spec.name, start_proxy).map_err(|e| {
+        RpcError::new(
+            codes::INTERNAL_ERROR,
+            format!("preparing the container: {e}"),
+        )
+    })?;
+    let (uid, gid) = ids();
+    let ctx = vm::Ctx {
+        spec,
+        workdir: policy::canon(std::path::Path::new(workdir)),
+        home: std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| policy::canon(std::path::Path::new(&h))),
+        uid,
+        gid,
+        os,
+        state_dir: leased.state_dir.clone(),
+        image_dir: d.paths.root.join("vm").join("image"),
+        container: leased.container.clone(),
+        label: vm::label(&d.paths.root),
+        upstream: leased.upstream.clone(),
+        allow: allow.clone(),
+    };
+    let plan = vm::plan(&sel, &ctx).map_err(|m| {
+        crate::agents::spec_err(cortadis_daemon_protocol::agent::SpecError::new("dir", m))
+    })?;
+    for (path, body) in &plan.files {
+        std::fs::write(path, body).map_err(|e| {
+            RpcError::new(codes::INTERNAL_ERROR, format!("{}: {e}", path.display()))
+        })?;
+    }
+    leased.lease.set_cleanup(plan.cleanup.clone());
+    let creds = vm::injected_credentials(spec);
+    let mut keys: Vec<String> = spec
+        .env
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "PATH" | "HOME"))
+        .cloned()
+        .chain(DAEMON_ENV.iter().map(|s| s.to_string()))
+        .chain(opts.env_keys.iter().cloned())
+        .chain(creds.iter().map(|(k, _)| k.clone()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let exec = vm::exec_argv(&sel, &ctx, argv, opts.tty, &keys);
+    let helper = vm::HelperArgs {
+        steps: plan.steps,
+        exec,
+    };
+    let exe = std::env::current_exe().map_err(|e| {
+        RpcError::new(
+            codes::INTERNAL_ERROR,
+            format!("finding the daemon binary: {e}"),
+        )
+    })?;
+    let argv = vec![
+        exe.display().to_string(),
+        vm::HELPER_ARG.into(),
+        serde_json::to_string(&helper).unwrap_or_default(),
+    ];
+    Ok(Prepared {
+        argv,
+        info: SandboxInfo {
+            isolation: Isolation::Vm,
+            backend: sel.name(),
+            network: spec.network,
+            proxy_port: leased.proxy_port,
+            allow,
+            notes: plan.notes,
+            container: Some(leased.container.clone()),
+            image: Some(plan.image),
+        },
+        hold: Some(Box::new(leased.lease)),
+        host_proxy: None,
+        limits: false,
+        env: creds,
+    })
+}
+
+#[cfg(unix)]
+fn ids() -> (u32, u32) {
+    // SAFETY: getuid and getgid cannot fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+#[cfg(not(unix))]
+fn ids() -> (u32, u32) {
+    (1000, 1000)
 }
 
 fn process(
@@ -209,8 +372,13 @@ fn process(
             proxy_port: pol.proxy_port,
             allow,
             notes,
+            container: None,
+            image: None,
         },
-        proxy,
+        host_proxy: pol.proxy_port,
+        hold: proxy.map(|p| Box::new(p) as Box<dyn Send + Sync>),
+        limits: true,
+        env: Vec::new(),
     })
 }
 

@@ -211,6 +211,7 @@ fn update_changes_every_field() {
         rooms: vec!["#b".into(), "#c".into()],
         worktree: WorktreeMode::Auto,
         isolation: Isolation::Vm,
+        vm_backend: VmBackend::Docker,
         network: Network::Full,
         network_allow: vec!["example.com".into()],
         restart: RestartPolicy::UnlessStopped,

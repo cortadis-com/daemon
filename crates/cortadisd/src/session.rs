@@ -30,9 +30,6 @@ use crate::decisions;
 use crate::harness;
 use crate::modes::{self, Offer};
 
-/// How long a harness gets to answer `initialize` and open its session.
-const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
-
 pub struct Start {
     pub name: String,
     pub session: u64,
@@ -45,6 +42,9 @@ pub struct Start {
     pub permissions: Permissions,
     pub idle_secs: u64,
     pub wall_secs: u64,
+    /// How long the harness gets to answer `initialize` and open its
+    /// session (longer for tier 2, whose first start builds an image).
+    pub setup_secs: u64,
     /// Kept until the session ends (the allowlist proxy).
     pub sandbox: crate::sandbox::Guard,
 }
@@ -150,7 +150,7 @@ pub(crate) async fn supervise(
     let idle = (s.idle_secs > 0).then(|| Duration::from_secs(s.idle_secs));
     let wall_at = (s.wall_secs > 0).then(|| Instant::now() + Duration::from_secs(s.wall_secs));
     let grace = Duration::from_millis(d.config.stop_grace_ms);
-    let mut setup_at = Some(Instant::now() + SETUP_TIMEOUT);
+    let mut setup_at = Some(Instant::now() + Duration::from_secs(s.setup_secs));
     let mut idle_at: Option<Instant> = None;
     let mut kill_at: Option<Instant> = None;
     let mut reason: Option<ExitReason> = None;
