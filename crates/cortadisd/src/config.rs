@@ -30,6 +30,38 @@ pub struct Config {
     /// Override or add harnesses: `[harnesses.gemini] command = ["gemini", "--experimental-acp"]`.
     /// The command must speak ACP on stdio.
     pub harnesses: BTreeMap<String, HarnessConfig>,
+    /// The Cortadis link: `[cortadis] api_url = "https://api.cortadis.com"`.
+    pub cortadis: LinkConfig,
+}
+
+/// `[cortadis]`: where the link connects and how it paces itself.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinkConfig {
+    /// Off keeps the daemon local. `CORTADIS_LINK=off` overrides.
+    pub enabled: bool,
+    /// The REST API; defaults to https://api.cortadis.com.
+    pub api_url: Option<String>,
+    /// The socket; defaults to the one that goes with `api_url`.
+    pub socket_url: Option<String>,
+    /// Seconds between heartbeats; never less than 30.
+    pub heartbeat_secs: u64,
+    /// Reconnect backoff: the first wait's cap, doubling up to the max.
+    pub reconnect_min_ms: u64,
+    pub reconnect_max_ms: u64,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            api_url: None,
+            socket_url: None,
+            heartbeat_secs: 30,
+            reconnect_min_ms: 1000,
+            reconnect_max_ms: 300_000,
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, Default)]
@@ -64,6 +96,7 @@ impl Default for Config {
             stop_grace_ms: 5000,
             agent_log_max_bytes: 2 * 1024 * 1024,
             harnesses: BTreeMap::new(),
+            cortadis: LinkConfig::default(),
         }
     }
 }

@@ -17,6 +17,18 @@ log = { version = "0.4", features = ["std"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "display"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tokio = { version = "1.55", default-features = false, features = ["rt", "net", "io-util", "sync", "macros", "signal", "time", "process"] }
+# The Cortadis link: one WebSocket (rustls with ring and the webpki roots) and a small
+# blocking HTTP client for the few REST calls, run off the event loop.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+dirs = "6"
+# Socket frames and IDs shared with the Cortadis server (Round Table Protocol).
+rtp = { package = "round-table-protocol", git = "https://github.com/cortadis-com/rtp", rev = "55836553a0d63964d24749b18c7240799da7dbff" }
+
+[dev-dependencies]
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

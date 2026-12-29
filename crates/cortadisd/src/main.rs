@@ -30,7 +30,9 @@ Environment:
   CORTADIS_HOME      config folder (default ~/.config/cortadis)
   CORTADIS_SOCKET    socket path (default $CORTADIS_HOME/daemon.sock)
   CORTADIS_LOG       log level: error, warn, info, debug, trace
-  CORTADIS_KEYCHAIN  os (default) or memory";
+  CORTADIS_KEYCHAIN  os (default) or memory
+  CORTADIS_LINK      off: do not connect to Cortadis
+  CORTADIS_CONFIG_DIR  where the cortadis CLI keeps its sign-in";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -164,9 +166,13 @@ async fn serve(
 
     let accept = tokio::spawn(listener.run(d.clone()));
     agents::boot(&d);
+    let link = link::spawn(&d);
     shutdown_signal().await;
     log::info!("shutting down");
     accept.abort();
+    if let Some(l) = link {
+        l.abort();
+    }
     d.emit(Event::DaemonShuttingDown);
     agents::shutdown(&d).await;
     // Let connection tasks flush the shutdown event.

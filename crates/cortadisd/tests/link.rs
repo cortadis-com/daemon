@@ -1,0 +1,546 @@
+//! The Cortadis link end to end, against a fake Cortadis that speaks the
+//! machine socket protocol (`rtp::machine`) and the few REST calls the link
+//! makes: a room request becomes a prompt, the harness's permission prompt
+//! becomes an approval card in the room, approving it there settles the
+//! decision, and the done line goes back. Then the socket drops, a request
+//! queues while the daemon is away, and the reconnect delivers it once and
+//! nothing twice.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use cortadis_daemon_protocol::agent::{AgentSpec, CreateParams, TrustAction};
+use cortadis_daemon_protocol::methods::AgentCreate;
+use futures_util::{SinkExt, StreamExt};
+use rtp::machine::{self as wire, MachineServerFrame};
+use rtp::{AgentId, MachineId, MessageId, PersonId, RequestId, RoomId};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+const PERSON: &str = "person-tok";
+const AGENT_TOKEN: &str = "agent-secret-1";
+
+#[derive(Default)]
+struct Fake {
+    room: String,
+    person_id: String,
+    agent: Option<(String, String)>,
+    /// Requests sent on every attach (a real server drops delivered ones; the
+    /// fake does not, so the daemon's own dedupe is tested too).
+    queued: Vec<Value>,
+    /// (method, path, body).
+    http: Vec<(String, String, Value)>,
+    /// Frames from the daemon.
+    frames: Vec<Value>,
+    connections: u32,
+    seq: i64,
+    /// The approval card's message id, as the fake handed it out.
+    card: Option<String>,
+    to_daemon: Option<mpsc::UnboundedSender<Message>>,
+}
+
+type Shared = Arc<Mutex<Fake>>;
+
+fn request(f: &Fake, title: &str) -> Value {
+    let (agent, handle) = f.agent.clone().expect("agent created");
+    json!({
+        "id": RequestId::new(), "room": f.room, "requester": f.person_id,
+        "requester_handle": "@ada", "assignee": agent, "assignee_handle": handle,
+        "title": title, "blocking": false, "status": "open",
+        "created_at": "2026-12-28T09:00:00Z", "updated_at": "2026-12-28T09:00:00Z",
+        "overdue": false, "trust": "connected", "checklist": [],
+        "progress": {"done": 0, "total": 0}, "runs": [], "acceptance": [],
+    })
+}
+
+fn request_frame(agent: &str, req: &Value) -> Value {
+    let id: AgentId = agent.parse().unwrap();
+    let mut f = wire::scope(json!({"op": "request", "request": req}), &id);
+    f[wire::ORIGIN_KEY] = json!("owner");
+    f
+}
+
+async fn serve_http(shared: Shared, listener: TcpListener) {
+    loop {
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let head_end = loop {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let len: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            while buf.len() < head_end + len {
+                let n = sock.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let mut first = head.lines().next().unwrap_or("").split(' ');
+            let method = first.next().unwrap_or("").to_string();
+            let path = first.next().unwrap_or("").to_string();
+            let auth = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                })
+                .unwrap_or_default();
+            let body: Value =
+                serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+            let (status, reply) = route(&shared, &method, &path, &auth, body);
+            let text = reply.to_string();
+            let resp = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+    }
+}
+
+fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> (u16, Value) {
+    let mut f = shared.lock().unwrap();
+    f.http.push((method.into(), path.into(), body.clone()));
+    let person = auth == format!("Bearer {PERSON}");
+    let agent = auth == format!("Bearer {AGENT_TOKEN}");
+    let parts: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
+    match (method, parts.as_slice()) {
+        ("GET", ["agents"]) if person => {
+            let list: Vec<Value> = f
+                .agent
+                .iter()
+                .map(|(id, h)| json!({"id": id, "handle": h}))
+                .collect();
+            (200, json!({"agents": list}))
+        }
+        ("POST", ["agents"]) if person => {
+            let id = AgentId::new().to_string();
+            let handle = format!("@ada/{}", body["name"].as_str().unwrap());
+            f.agent = Some((id.clone(), handle.clone()));
+            (201, json!({"id": id, "handle": handle}))
+        }
+        ("POST", ["agents", _, "tokens"]) if person => {
+            (201, json!({"id": "tok_1", "token": AGENT_TOKEN}))
+        }
+        ("GET", ["rooms"]) if agent || person => {
+            (200, json!({"rooms": [{"id": f.room, "name": "eng"}]}))
+        }
+        ("POST", ["requests", _]) if agent => (200, json!({"ok": true})),
+        ("POST", ["rooms", _, "messages"]) if agent => {
+            f.seq += 1;
+            let id = MessageId::new().to_string();
+            if body["body"]["block"] == "approval" {
+                f.card = Some(id.clone());
+            }
+            (202, json!({"id": id}))
+        }
+        _ => (
+            401,
+            json!({"error": {"code": "unauthenticated", "message": auth}}),
+        ),
+    }
+}
+
+async fn serve_ws(shared: Shared, listener: TcpListener) {
+    loop {
+        let Ok((sock, _)) = listener.accept().await else {
+            return;
+        };
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let check = |req: &Request, resp: Response| {
+                let ok = req
+                    .headers()
+                    .get("authorization")
+                    .is_some_and(|v| v == format!("Bearer {PERSON}").as_str());
+                if ok {
+                    Ok(resp)
+                } else {
+                    let mut r = tokio_tungstenite::tungstenite::http::Response::new(None);
+                    *r.status_mut() =
+                        tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+                    Err(r)
+                }
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(sock, check).await else {
+                return;
+            };
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            {
+                let mut f = shared.lock().unwrap();
+                f.connections += 1;
+                f.to_daemon = Some(tx);
+            }
+            let machine = MachineId::new();
+            loop {
+                tokio::select! {
+                    out = rx.recv() => match out {
+                        Some(Message::Close(_)) | None => { let _ = ws.close(None).await; return; }
+                        Some(m) => { let _ = ws.send(m).await; }
+                    },
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(t))) = msg else {
+                            if matches!(msg, Some(Ok(_))) { continue; }
+                            return;
+                        };
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                        let replies = answer(&shared, &machine, v);
+                        for r in replies {
+                            let _ = ws.send(Message::Text(r.to_string().into())).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn answer(shared: &Shared, machine: &MachineId, v: Value) -> Vec<Value> {
+    let mut f = shared.lock().unwrap();
+    f.frames.push(v.clone());
+    let (agent, frame) = wire::unscope(v).unwrap();
+    match frame["op"].as_str().unwrap_or("") {
+        "hello" => vec![
+            serde_json::to_value(MachineServerFrame::Machine {
+                id: machine.clone(),
+                name: frame["machine"]["name"].as_str().unwrap().into(),
+            })
+            .unwrap(),
+        ],
+        "attach" => {
+            assert_eq!(
+                frame["token"], AGENT_TOKEN,
+                "attach carries the agent token"
+            );
+            // `agent` is both attach's field and the scope key; unscope took it.
+            let id = agent.expect("attach names its agent");
+            let mut out = vec![
+                serde_json::to_value(MachineServerFrame::Attached {
+                    agent: id.clone(),
+                    machine: machine.clone(),
+                    queued: f.queued.len() as u32,
+                })
+                .unwrap(),
+            ];
+            out.extend(f.queued.iter().map(|r| request_frame(id.as_str(), r)));
+            out
+        }
+        "subscribe" => {
+            let id = agent.unwrap();
+            vec![wire::scope(
+                json!({"op": "subscribed", "room": frame["room"], "seq": f.seq}),
+                &id,
+            )]
+        }
+        "ping" => vec![json!({"op": "pong"})],
+        _ => vec![],
+    }
+}
+
+fn start_fake() -> (Shared, u16, u16) {
+    let shared: Shared = Arc::new(Mutex::new(Fake {
+        room: RoomId::new().to_string(),
+        person_id: PersonId::new().to_string(),
+        ..Fake::default()
+    }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let s = shared.clone();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send((
+                http.local_addr().unwrap().port(),
+                ws.local_addr().unwrap().port(),
+            ))
+            .unwrap();
+            tokio::spawn(serve_http(s.clone(), http));
+            serve_ws(s, ws).await;
+        });
+    });
+    let (h, w) = rx.recv().unwrap();
+    (shared, h, w)
+}
+
+fn push(shared: &Shared, frame: Value) {
+    let f = shared.lock().unwrap();
+    f.to_daemon
+        .as_ref()
+        .expect("connected")
+        .send(Message::Text(frame.to_string().into()))
+        .unwrap();
+}
+
+fn calls(shared: &Shared, method: &str, path: &str) -> Vec<Value> {
+    shared
+        .lock()
+        .unwrap()
+        .http
+        .iter()
+        .filter(|(m, p, _)| m == method && p == path)
+        .map(|(_, _, b)| b.clone())
+        .collect()
+}
+
+fn frames(shared: &Shared, op: &str) -> Vec<Value> {
+    shared
+        .lock()
+        .unwrap()
+        .frames
+        .iter()
+        .filter(|f| f["op"] == op)
+        .cloned()
+        .collect()
+}
+
+fn statuses(shared: &Shared, req: &str) -> Vec<String> {
+    calls(shared, "POST", &format!("/v1/requests/{req}"))
+        .iter()
+        .map(|b| b["status"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
+    let (shared, http_port, ws_port) = start_fake();
+    let home = Home::new();
+    let creds = home.0.join("cli");
+    std::fs::create_dir_all(&creds).unwrap();
+    std::fs::write(
+        creds.join("credentials.toml"),
+        format!("token = \"{PERSON}\"\nhandle = \"ada\"\n"),
+    )
+    .unwrap();
+    home.write(
+        "daemon.toml",
+        &fake_config(&format!(
+            "machine = \"ada-mbp\"\n[cortadis]\napi_url = \"http://127.0.0.1:{http_port}\"\nsocket_url = \"ws://127.0.0.1:{ws_port}/v1/socket\"\nreconnect_min_ms = 200\nreconnect_max_ms = 1000\n"
+        )),
+    );
+    let creds_s = creds.display().to_string();
+    let d = TestDaemon::start_with(
+        home,
+        &[("CORTADIS_LINK", "on"), ("CORTADIS_CONFIG_DIR", &creds_s)],
+    );
+    let dir = d.project("rev");
+    let mut spec = AgentSpec::new("rev", "fake", dir);
+    spec.rooms = vec!["#eng".into()];
+    d.client()
+        .call::<AgentCreate>(&CreateParams { spec })
+        .unwrap();
+
+    // Hello, the agent created on Cortadis, attached and subscribed.
+    wait_for(20, || {
+        (!frames(&shared, "subscribe").is_empty()).then_some(())
+    });
+    let hello = &frames(&shared, "hello")[0];
+    assert_eq!(hello["machine"]["name"], "ada-mbp");
+    let (agent, _) = shared.lock().unwrap().agent.clone().unwrap();
+    let room = shared.lock().unwrap().room.clone();
+    let sub = &frames(&shared, "subscribe")[0];
+    assert_eq!(
+        (sub["agent"].as_str(), sub["room"].as_str()),
+        (Some(agent.as_str()), Some(room.as_str()))
+    );
+
+    // A room request becomes a prompt; the permission prompt becomes a card.
+    let req1 = request(&shared.lock().unwrap(), "permission to clean the build");
+    let req1_id = req1["id"].as_str().unwrap().to_string();
+    push(&shared, request_frame(&agent, &req1));
+    let msgs = format!("/v1/rooms/{room}/messages");
+    let card = wait_for(30, || {
+        calls(&shared, "POST", &msgs)
+            .into_iter()
+            .find(|b| b["body"]["block"] == "approval")
+    });
+    assert_eq!(card["body"]["command"], "rm -rf build");
+    assert!(card["client_id"].as_str().unwrap().starts_with("decision:"));
+    assert_eq!(statuses(&shared, &req1_id), ["accepted"]);
+    let delivered = frames(&shared, "delivered");
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0]["request"], req1_id.as_str());
+
+    // The room owner approves the card.
+    let card_id = shared.lock().unwrap().card.clone().unwrap();
+    let seq = {
+        let mut f = shared.lock().unwrap();
+        f.seq += 1;
+        f.seq
+    };
+    let agent_id: AgentId = agent.parse().unwrap();
+    push(
+        &shared,
+        wire::scope(
+            json!({"op": "event", "message": {
+                "v": 1, "id": MessageId::new(), "room": room,
+                "from": shared.lock().unwrap().person_id, "from_handle": "@ada",
+                "type": "action", "correlation_id": card_id, "trust": "connected",
+                "seq": seq, "at": "2026-12-28T09:01:00Z", "summary": "Approved: rm -rf build",
+                "body": {"action": "approve"},
+            }}),
+            &agent_id,
+        ),
+    );
+
+    // The decision settles, the turn ends, the request is done.
+    wait_for(30, || {
+        (statuses(&shared, &req1_id).len() == 2).then_some(())
+    });
+    assert_eq!(statuses(&shared, &req1_id), ["accepted", "done"]);
+    let done = wait_for(10, || {
+        calls(&shared, "POST", &msgs)
+            .into_iter()
+            .find(|b| b["client_id"] == format!("done:{req1_id}"))
+    });
+    let text = done["body"]["text"].as_str().unwrap();
+    assert!(text.contains("permission: allow"), "{text}");
+    assert!(text.contains("lives on @ada's machine (ada-mbp)"), "{text}");
+    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap();
+    assert!(log.contains("by @ada via room:#eng"), "{log}");
+
+    // Drop the socket. While the daemon is away, another request queues, and
+    // the fake (unlike a real server) offers the first one again.
+    let req2 = request(&shared.lock().unwrap(), "hello from the queue");
+    let req2_id = req2["id"].as_str().unwrap().to_string();
+    {
+        let mut f = shared.lock().unwrap();
+        f.queued = vec![req1.clone(), req2.clone()];
+        let _ = f.to_daemon.take().unwrap().send(Message::Close(None));
+    }
+    wait_for(30, || {
+        (shared.lock().unwrap().connections == 2 && statuses(&shared, &req2_id).len() == 2)
+            .then_some(())
+    });
+    assert_eq!(statuses(&shared, &req2_id), ["accepted", "done"]);
+    assert_eq!(
+        statuses(&shared, &req1_id),
+        ["accepted", "done"],
+        "no redelivery"
+    );
+    // Resubscribed from the last seq seen.
+    let subs = frames(&shared, "subscribe");
+    assert_eq!(subs.last().unwrap()["after"], seq);
+    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap();
+    assert_eq!(
+        log.matches("> [@ada] hello from the queue").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(
+        log.matches("> [@ada] permission to clean").count(),
+        1,
+        "{log}"
+    );
+
+    // The token never lands in a file.
+    for entry in walk(&d.home.0) {
+        let text = std::fs::read(&entry).unwrap_or_default();
+        assert!(
+            !String::from_utf8_lossy(&text).contains(AGENT_TOKEN),
+            "token in {}",
+            entry.display()
+        );
+    }
+}
+
+#[test]
+fn an_outside_request_follows_the_trust_policy() {
+    let (shared, http_port, ws_port) = start_fake();
+    let home = Home::new();
+    let creds = home.0.join("cli");
+    std::fs::create_dir_all(&creds).unwrap();
+    std::fs::write(
+        creds.join("credentials.toml"),
+        format!("token = \"{PERSON}\"\nhandle = \"ada\"\n"),
+    )
+    .unwrap();
+    home.write(
+        "daemon.toml",
+        &fake_config(&format!(
+            "machine = \"ada-mbp\"\n[cortadis]\napi_url = \"http://127.0.0.1:{http_port}\"\nsocket_url = \"ws://127.0.0.1:{ws_port}/v1/socket\"\n"
+        )),
+    );
+    let creds_s = creds.display().to_string();
+    let d = TestDaemon::start_with(
+        home,
+        &[("CORTADIS_LINK", "on"), ("CORTADIS_CONFIG_DIR", &creds_s)],
+    );
+    let mut spec = AgentSpec::new("rev", "fake", d.project("rev"));
+    spec.rooms = vec!["#eng".into()];
+    spec.trust.outside = TrustAction::Deny;
+    d.client()
+        .call::<AgentCreate>(&CreateParams { spec })
+        .unwrap();
+    wait_for(20, || {
+        (!frames(&shared, "subscribe").is_empty()).then_some(())
+    });
+    let (agent, _) = shared.lock().unwrap().agent.clone().unwrap();
+
+    let req = request(&shared.lock().unwrap(), "hello from outside");
+    let mut frame = request_frame(&agent, &req);
+    frame[wire::ORIGIN_KEY] = json!("outside");
+    push(&shared, frame);
+
+    // Refused before the session sees it; the request is declined with why.
+    let req_id = req["id"].as_str().unwrap().to_string();
+    wait_for(30, || {
+        (statuses(&shared, &req_id).last().map(String::as_str) == Some("declined")).then_some(())
+    });
+    let posts = calls(&shared, "POST", &format!("/v1/requests/{req_id}"));
+    let note = posts.last().unwrap()["note"].as_str().unwrap();
+    assert!(note.contains("refuses requests from outside"), "{note}");
+    let log = std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap_or_default();
+    assert!(!log.contains("> [@ada] hello from outside"), "{log}");
+    assert!(
+        log.contains("-- trust: refused a prompt from @ada (outside)"),
+        "{log}"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

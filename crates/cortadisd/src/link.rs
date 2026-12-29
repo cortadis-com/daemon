@@ -1,0 +1,1405 @@
+//! The Cortadis link (cortadis-com/daemon#6): one WebSocket from this daemon to
+//! Cortadis, acting for every local agent that is in a room.
+//!
+//! The socket authenticates as the owner (the `cortadis` CLI's sign-in, read
+//! from its credentials file and never copied), says `hello` to register this
+//! machine, then `attach`es each agent with that agent's own token. Agent
+//! tokens are minted with the owner's sign-in and kept in the OS keychain only.
+//! Frames for an agent carry its ID (`rtp::machine`, spec section 5.6A).
+//!
+//! Room to session: a request or handoff assigned to the agent, or a mention of
+//! it, becomes a prompt in its session, gated by the agent's trust policy
+//! (`trust::prompt`) with the sender's origin.
+//! Session to room: the request is accepted, the room sees the agent's working
+//! status while it runs, each permission prompt becomes an approval card, and
+//! the turn's end posts a short done line with where the session lives. The
+//! transcript stays on this machine.
+//!
+//! Exactly once: each request is marked `delivered` to the server and kept in
+//! `state/link.json` (no secrets there), and every room is subscribed from the
+//! last `seq` seen, so a reconnect delivers what queued and nothing twice.
+//!
+//! One task, event driven: daemon events, socket frames, the heartbeat (no more
+//! often than every 30 s) and the reconnect timer (exponential backoff with
+//! full jitter). REST calls run on the blocking pool.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use cortadis_daemon_protocol::agent::{AgentInfo, Origin};
+use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer};
+use cortadis_daemon_protocol::events::{Event, OutputStream};
+use futures_util::{SinkExt, StreamExt};
+use rtp::machine::{self as wire, MachineClientFrame};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{Message, http::HeaderValue};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::agents::{Prompt, WorkItem, now_unix};
+use crate::config::Config;
+use crate::daemon::Daemon;
+use crate::decisions;
+
+pub const DEFAULT_API: &str = "https://api.cortadis.com";
+/// The server's own floor for heartbeats.
+const MIN_HEARTBEAT: Duration = Duration::from_secs(30);
+/// How long `hello` may take.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// A connection that lasted this long resets the backoff.
+const STABLE: Duration = Duration::from_secs(60);
+/// Typing renews at most this often per agent.
+const TYPING_EVERY: Duration = Duration::from_secs(3);
+/// Handled request IDs kept per agent.
+const KEEP_HANDLED: usize = 2000;
+const MAX_STATUS: usize = 120;
+const MAX_SUMMARY: usize = 600;
+const NOT_SIGNED_IN: &str = "not signed in";
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Where the link connects, from `[cortadis]` in daemon.toml.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub api_url: String,
+    pub socket_url: String,
+    pub heartbeat: Duration,
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Settings {
+    /// None when the link is off (`enabled = false` or `CORTADIS_LINK=off`).
+    pub fn from_config(c: &Config) -> Option<Self> {
+        let off = std::env::var("CORTADIS_LINK").is_ok_and(|v| v == "off" || v == "0");
+        if off || !c.cortadis.enabled {
+            return None;
+        }
+        let api_url = c
+            .cortadis
+            .api_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_API.into())
+            .trim_end_matches('/')
+            .to_string();
+        let socket_url = c
+            .cortadis
+            .socket_url
+            .clone()
+            .unwrap_or_else(|| socket_for(&api_url));
+        Some(Self {
+            api_url,
+            socket_url,
+            heartbeat: Duration::from_secs(c.cortadis.heartbeat_secs).max(MIN_HEARTBEAT),
+            backoff_min: Duration::from_millis(c.cortadis.reconnect_min_ms.max(100)),
+            backoff_max: Duration::from_millis(c.cortadis.reconnect_max_ms.max(1000)),
+        })
+    }
+}
+
+/// The socket that goes with an API, by the CLI's rule.
+pub fn socket_for(api: &str) -> String {
+    match api {
+        "https://api.cortadis.com" => "wss://ws.cortadis.com/v1/socket".into(),
+        "https://api.cortadis.dev" => "wss://wss.cortadis.dev/v1/socket".into(),
+        a if is_dev(a) => "ws://localhost:8091/v1/socket".into(),
+        a => format!(
+            "{}/v1/socket",
+            a.replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1)
+        ),
+    }
+}
+
+fn host_of(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', '?'])
+        .next()
+        .unwrap_or_default()
+}
+
+/// A server on this machine, as the CLI decides it.
+pub fn is_dev(api: &str) -> bool {
+    let host = host_of(api);
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// The owner's session token from the CLI's credentials file for this server.
+/// Read on every connect, so signing in later is picked up; never stored.
+pub fn person_token(api: &str) -> Option<String> {
+    let dir = match std::env::var_os("CORTADIS_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => std::path::PathBuf::from(d),
+        None => dirs::config_dir()?.join("dev.cortadis"),
+    };
+    let file = if is_dev(api) {
+        dir.join("credentials.toml")
+    } else {
+        let key: String = host_of(api)
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        dir.join("servers").join(format!("{key}.toml"))
+    };
+    let text = std::fs::read_to_string(file).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    table
+        .get("token")
+        .and_then(|t| t.as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+// State on disk (no secrets).
+
+#[derive(Serialize, Deserialize, Default)]
+struct State {
+    /// The server this state is for; anything else starts over.
+    #[serde(default)]
+    api: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+    /// By local agent name.
+    #[serde(default)]
+    agents: BTreeMap<String, Linked>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Linked {
+    /// The Cortadis agent ID and handle.
+    id: String,
+    handle: String,
+    /// Room ID -> the last `seq` seen.
+    #[serde(default)]
+    rooms: BTreeMap<String, i64>,
+    /// Room ID -> name, for messages.
+    #[serde(default)]
+    names: BTreeMap<String, String>,
+    /// Requests already turned into prompts, oldest first.
+    #[serde(default)]
+    handled: VecDeque<String>,
+}
+
+/// A piece of room work in a session.
+struct Item {
+    local: String,
+    agent: String,
+    room: String,
+    request: Option<String>,
+    title: String,
+}
+
+/// An approval card posted for a daemon decision.
+struct Card {
+    decision: String,
+    local: String,
+    agent: String,
+    room: String,
+}
+
+struct Link {
+    d: Arc<Daemon>,
+    s: Settings,
+    http: ureq::Agent,
+    state: State,
+    /// Agent ID -> local name, while attached.
+    attached: HashMap<String, String>,
+    /// Agents whose attach was refused because they are bound elsewhere.
+    elsewhere: HashMap<String, String>,
+    /// Agents that already had their token re-minted once this connection.
+    reminted: Vec<String>,
+    items: HashMap<String, Item>,
+    /// Card message ID -> card; decision ID -> card message ID.
+    cards: HashMap<String, Card>,
+    card_of: HashMap<String, String>,
+    /// The agent's latest reply lines in the turn, for the done line.
+    replies: HashMap<String, VecDeque<String>>,
+    typed: HashMap<String, Instant>,
+    machine_name: String,
+}
+
+/// Start the link if it is on. It runs until the daemon exits.
+pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
+    let s = Settings::from_config(&d.config)?;
+    // ring is the one crypto provider in the build (no C toolchain needed);
+    // the socket and the HTTP client both use the process default.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let events = d.subscribe();
+    let http: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .user_agent(format!("cortadisd/{}", crate::api::VERSION))
+        .build()
+        .into();
+    let state = load_state(d, &s.api_url);
+    let link = Link {
+        machine_name: d.machine.clone(),
+        d: d.clone(),
+        s,
+        http,
+        state,
+        attached: HashMap::new(),
+        elsewhere: HashMap::new(),
+        reminted: Vec::new(),
+        items: HashMap::new(),
+        cards: HashMap::new(),
+        card_of: HashMap::new(),
+        replies: HashMap::new(),
+        typed: HashMap::new(),
+    };
+    log::info!("cortadis link: {} ({})", link.s.api_url, link.s.socket_url);
+    Some(tokio::spawn(link.run(events)))
+}
+
+fn state_path(d: &Daemon) -> std::path::PathBuf {
+    d.paths.state_dir().join("link.json")
+}
+
+fn load_state(d: &Daemon, api: &str) -> State {
+    let st: State = std::fs::read_to_string(state_path(d))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if st.api == api {
+        st
+    } else {
+        State {
+            api: api.to_string(),
+            ..State::default()
+        }
+    }
+}
+
+async fn next_ws(ws: &mut Option<Ws>) -> Option<Result<Message, String>> {
+    match ws {
+        Some(w) => w.next().await.map(|r| r.map_err(|e| e.to_string())),
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(t: Option<Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Full jitter: a random wait in [0, min(max, min * 2^attempt)].
+pub fn backoff(min: Duration, max: Duration, attempt: u32) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let cap = min
+        .saturating_mul(1u32 << attempt.min(20))
+        .min(max)
+        .as_millis() as u64;
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(attempt);
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    Duration::from_millis(h.finish() % (cap + 1))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn origin_of(v: &Value) -> Option<Origin> {
+    v.get(wire::ORIGIN_KEY)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+}
+
+impl Link {
+    async fn run(mut self, mut events: broadcast::Receiver<Event>) {
+        let mut ws: Option<Ws> = None;
+        let mut retry_at = Some(Instant::now());
+        let mut attempt = 0u32;
+        let mut connected_at = Instant::now();
+        let mut ping_at: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Ok(e) => self.on_event(&mut ws, e).await,
+                    Err(broadcast::error::RecvError::Lagged(n)) => log::warn!("cortadis link: missed {n} daemon events"),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+                msg = next_ws(&mut ws) => {
+                    let gone = match msg {
+                        Some(Ok(Message::Text(t))) => {
+                            match serde_json::from_str::<Value>(t.as_str()) {
+                                Ok(v) => self.on_frame(&mut ws, v).await,
+                                Err(_) => log::debug!("cortadis link: unreadable frame"),
+                            }
+                            false
+                        }
+                        Some(Ok(Message::Close(f))) => {
+                            log::info!("cortadis link: server closed the socket ({:?})", f.map(|f| f.reason.to_string()));
+                            true
+                        }
+                        Some(Ok(_)) => false,
+                        Some(Err(e)) => { log::info!("cortadis link: socket error: {e}"); true }
+                        None => true,
+                    };
+                    if gone {
+                        ws = None;
+                        ping_at = None;
+                        self.attached.clear();
+                        if connected_at.elapsed() >= STABLE { attempt = 0; }
+                        let wait = backoff(self.s.backoff_min, self.s.backoff_max, attempt);
+                        attempt = attempt.saturating_add(1);
+                        log::info!("cortadis link: reconnecting in {} ms", wait.as_millis());
+                        retry_at = Some(Instant::now() + wait);
+                    }
+                }
+                _ = sleep_opt(retry_at) => {
+                    retry_at = None;
+                    match self.connect().await {
+                        Ok(w) => {
+                            ws = Some(w);
+                            connected_at = Instant::now();
+                            ping_at = Some(Instant::now() + self.s.heartbeat);
+                            self.attach_all(&mut ws).await;
+                        }
+                        Err(e) => {
+                            // Signed out: nothing changes until `cortadis login`, so
+                            // look again rarely instead of waking up.
+                            let wait = if e.starts_with(NOT_SIGNED_IN) {
+                                self.s.backoff_max
+                            } else {
+                                backoff(self.s.backoff_min, self.s.backoff_max, attempt)
+                            };
+                            attempt = attempt.saturating_add(1);
+                            log::info!("cortadis link: {e}; retrying in {} ms", wait.as_millis());
+                            retry_at = Some(Instant::now() + wait);
+                        }
+                    }
+                }
+                _ = sleep_opt(ping_at) => {
+                    // TODO: stretch the heartbeat on battery power.
+                    ping_at = Some(Instant::now() + self.s.heartbeat);
+                    self.send(&mut ws, json!({"op": "ping"})).await;
+                }
+            }
+        }
+    }
+
+    fn save(&self) {
+        let text = serde_json::to_string_pretty(&self.state).unwrap_or_default();
+        let path = state_path(&self.d);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+
+    // REST.
+
+    async fn http(
+        &self,
+        method: &'static str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let url = format!("{}/v1{path}", self.s.api_url);
+        let agent = self.http.clone();
+        let auth = format!("Bearer {token}");
+        tokio::task::spawn_blocking(move || {
+            let resp = match (method, body) {
+                ("GET", _) => agent.get(&url).header("authorization", &auth).call(),
+                (m, b) => {
+                    let b = b.unwrap_or(json!({})).to_string();
+                    let req = match m {
+                        "PATCH" => agent.patch(&url),
+                        "PUT" => agent.put(&url),
+                        _ => agent.post(&url),
+                    };
+                    req.header("authorization", &auth)
+                        .header("content-type", "application/json")
+                        .send(b)
+                }
+            };
+            let mut resp = resp.map_err(|e| format!("{method} {url}: {e}"))?;
+            let status = resp.status().as_u16();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if (200..300).contains(&status) {
+                Ok(v)
+            } else {
+                let code = v
+                    .pointer("/error/code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("error");
+                let msg = v
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                Err(format!("{method} {url}: HTTP {status} {code} {msg}"))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    fn token_key(&self, agent: &str) -> String {
+        format!("agent-token:{}:{agent}", host_of(&self.s.api_url))
+    }
+
+    /// The agent's token: the keychain's, or a new one minted with the owner's
+    /// sign-in and put there. Never logged.
+    async fn agent_token(&self, person: &str, agent: &str) -> Result<String, String> {
+        let key = self.token_key(agent);
+        if let Ok(Some(t)) = self.d.secrets.get(&key) {
+            return Ok(t);
+        }
+        let minted = self
+            .http(
+                "POST",
+                &format!("/agents/{agent}/tokens"),
+                person,
+                Some(json!({"label": format!("cortadis daemon on {}", self.machine_name)})),
+            )
+            .await?;
+        let token = str_of(&minted, "token").to_string();
+        if token.is_empty() {
+            return Err("minting an agent token returned none".into());
+        }
+        self.d
+            .secrets
+            .set(&key, &token)
+            .map_err(|e| format!("keychain: {e}"))?;
+        log::info!("cortadis link: minted a token for agent {agent} (kept in the keychain)");
+        Ok(token)
+    }
+
+    fn token_of(&self, agent: &str) -> Option<String> {
+        self.d.secrets.get(&self.token_key(agent)).ok().flatten()
+    }
+
+    // Socket.
+
+    async fn send(&self, ws: &mut Option<Ws>, frame: Value) {
+        if let Some(w) = ws
+            && let Err(e) = w.send(Message::Text(frame.to_string().into())).await
+        {
+            log::debug!("cortadis link: send failed: {e}");
+        }
+    }
+
+    async fn send_as(&self, ws: &mut Option<Ws>, agent: &str, frame: Value) {
+        match agent.parse::<rtp::AgentId>() {
+            Ok(id) => self.send(ws, wire::scope(frame, &id)).await,
+            Err(_) => log::warn!("cortadis link: bad agent id {agent}"),
+        }
+    }
+
+    async fn connect(&mut self) -> Result<Ws, String> {
+        let person = person_token(&self.s.api_url)
+            .ok_or_else(|| format!("{NOT_SIGNED_IN}: run `cortadis login` for this server"))?;
+        let mut req = self
+            .s
+            .socket_url
+            .as_str()
+            .into_client_request()
+            .map_err(|e| format!("socket url: {e}"))?;
+        req.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {person}")).map_err(|e| e.to_string())?,
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .map_err(|e| format!("connecting to {}: {e}", self.s.socket_url))?;
+        let hello = MachineClientFrame::Hello(wire::Hello {
+            machine: wire::MachineInfo {
+                name: self.machine_name.clone(),
+                os: Some(format!(
+                    "{}-{}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )),
+                daemon_version: Some(crate::api::VERSION.into()),
+            },
+        });
+        let hello = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
+        ws.send(Message::Text(hello.into()))
+            .await
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + HELLO_TIMEOUT;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, ws.next())
+                .await
+                .map_err(|_| "no answer to hello".to_string())?;
+            let Some(Ok(Message::Text(t))) = msg else {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => return Err("closed during hello".into()),
+                    Some(Err(e)) => return Err(e.to_string()),
+                    _ => continue,
+                }
+            };
+            let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
+            match str_of(&v, "op") {
+                "machine" => {
+                    let id = str_of(&v, "id").to_string();
+                    log::info!(
+                        "cortadis link: connected as machine {} ({id})",
+                        self.machine_name
+                    );
+                    if self.state.machine.as_deref() != Some(&id) {
+                        self.state.machine = Some(id);
+                        self.save();
+                    }
+                    return Ok(ws);
+                }
+                "error" => return Err(format!("hello refused: {}", str_of(&v, "message"))),
+                _ => {}
+            }
+        }
+    }
+
+    /// The local agents the link acts for: bound here, in at least one room.
+    fn linkable(&self) -> Vec<AgentInfo> {
+        self.d
+            .agents
+            .list(true)
+            .into_iter()
+            .filter(|a| a.machine == self.d.machine && !a.spec.rooms.is_empty())
+            .collect()
+    }
+
+    async fn attach_all(&mut self, ws: &mut Option<Ws>) {
+        self.reminted.clear();
+        for a in self.linkable() {
+            if let Err(e) = self.attach(ws, &a).await {
+                log::warn!("cortadis link: agent {}: {e}", a.spec.name);
+            }
+        }
+    }
+
+    /// Find or create the Cortadis agent for a local one, make sure it has a
+    /// token, and attach it.
+    async fn attach(&mut self, ws: &mut Option<Ws>, a: &AgentInfo) -> Result<(), String> {
+        let name = a.spec.name.clone();
+        let person = person_token(&self.s.api_url).ok_or(NOT_SIGNED_IN)?;
+        let linked = match self.state.agents.get(&name) {
+            Some(l) if !l.id.is_empty() => l.clone(),
+            _ => {
+                let list = self.http("GET", "/agents", &person, None).await?;
+                let items = match &list {
+                    Value::Array(a) => a.clone(),
+                    v => v
+                        .get("agents")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                let suffix = format!("/{name}");
+                let found = items
+                    .into_iter()
+                    .find(|v| str_of(v, "handle").to_ascii_lowercase().ends_with(&suffix));
+                let v = match found {
+                    Some(v) => v,
+                    None => {
+                        log::info!("cortadis link: creating Cortadis agent {name}");
+                        self.http("POST", "/agents", &person, Some(json!({"name": name})))
+                            .await?
+                    }
+                };
+                let l = Linked {
+                    id: str_of(&v, "id").to_string(),
+                    handle: str_of(&v, "handle").to_string(),
+                    ..Linked::default()
+                };
+                if l.id.is_empty() {
+                    return Err("the server returned no agent id".into());
+                }
+                self.state.agents.insert(name.clone(), l.clone());
+                self.save();
+                l
+            }
+        };
+        let token = self.agent_token(&person, &linked.id).await?;
+        self.send(
+            ws,
+            json!({"op": "attach", "agent": linked.id, "token": token}),
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Room IDs for the agent's spec rooms, joining it to ones it is not in.
+    async fn resolve_rooms(&mut self, local: &str) -> Vec<String> {
+        let Some(spec) = self.d.agents.info(local).ok().map(|i| i.spec) else {
+            return vec![];
+        };
+        let Some(l) = self.state.agents.get(local).cloned() else {
+            return vec![];
+        };
+        let Some(token) = self.token_of(&l.id) else {
+            return vec![];
+        };
+        let list_rooms = |v: Value| -> Vec<(String, String)> {
+            let items = match &v {
+                Value::Array(a) => a.clone(),
+                v => v
+                    .get("rooms")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            };
+            items
+                .iter()
+                .map(|r| (str_of(r, "id").to_string(), str_of(r, "name").to_string()))
+                .collect()
+        };
+        let mine = match self.http("GET", "/rooms", &token, None).await {
+            Ok(v) => list_rooms(v),
+            Err(e) => {
+                log::warn!("cortadis link: listing rooms for {local}: {e}");
+                return vec![];
+            }
+        };
+        let mut ids = Vec::new();
+        for want in &spec.rooms {
+            let bare = want.trim_start_matches('#');
+            let hit = mine.iter().find(|(id, name)| id == want || name == bare);
+            let hit = match hit {
+                Some(h) => Some(h.clone()),
+                None => self.join_room(local, &l.handle, bare).await,
+            };
+            match hit {
+                Some((id, name)) => {
+                    let e = self.state.agents.get_mut(local).expect("linked above");
+                    e.names.insert(id.clone(), name);
+                    e.rooms.entry(id.clone()).or_insert(0);
+                    ids.push(id);
+                }
+                None => log::warn!("cortadis link: {local}: no room {want} on Cortadis"),
+            }
+        }
+        self.save();
+        ids
+    }
+
+    /// Add the agent to a room of its owner's, best effort.
+    async fn join_room(&self, local: &str, handle: &str, name: &str) -> Option<(String, String)> {
+        let person = person_token(&self.s.api_url)?;
+        let rooms = self.http("GET", "/rooms", &person, None).await.ok()?;
+        let items = match &rooms {
+            Value::Array(a) => a.clone(),
+            v => v
+                .get("rooms")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let room = items
+            .iter()
+            .find(|r| str_of(r, "id") == name || str_of(r, "name") == name)?;
+        let id = str_of(room, "id").to_string();
+        match self
+            .http(
+                "POST",
+                &format!("/rooms/{id}/members"),
+                &person,
+                Some(json!({"handle": handle})),
+            )
+            .await
+        {
+            Ok(_) => {
+                log::info!("cortadis link: added {local} to #{name}");
+                Some((id, str_of(room, "name").to_string()))
+            }
+            Err(e) => {
+                log::warn!("cortadis link: adding {local} to #{name}: {e}");
+                None
+            }
+        }
+    }
+
+    async fn subscribe_all(&mut self, ws: &mut Option<Ws>, local: &str) {
+        let ids = self.resolve_rooms(local).await;
+        let Some(l) = self.state.agents.get(local).cloned() else {
+            return;
+        };
+        for id in ids {
+            let after = l.rooms.get(&id).copied().unwrap_or(0);
+            self.send_as(
+                ws,
+                &l.id,
+                json!({"op": "subscribe", "room": id, "after": after}),
+            )
+            .await;
+        }
+    }
+
+    fn local_of(&self, agent: &str) -> Option<String> {
+        self.attached.get(agent).cloned().or_else(|| {
+            self.state
+                .agents
+                .iter()
+                .find(|(_, l)| l.id == agent)
+                .map(|(n, _)| n.clone())
+        })
+    }
+
+    // Frames from the server.
+
+    async fn on_frame(&mut self, ws: &mut Option<Ws>, frame: Value) {
+        let origin = origin_of(&frame);
+        let (agent, frame) = match wire::unscope(frame) {
+            Ok((a, f)) => (a.map(|a| a.to_string()), f),
+            Err(e) => {
+                log::debug!("cortadis link: {e}");
+                return;
+            }
+        };
+        let op = str_of(&frame, "op").to_string();
+        match (op.as_str(), agent) {
+            ("attached", Some(agent)) => {
+                let Some(local) = self.local_of(&agent) else {
+                    return;
+                };
+                log::info!(
+                    "cortadis link: {local} attached ({} queued)",
+                    frame.get("queued").and_then(Value::as_u64).unwrap_or(0)
+                );
+                self.elsewhere.remove(&local);
+                self.attached.insert(agent, local.clone());
+                self.subscribe_all(ws, &local).await;
+            }
+            ("detached", Some(agent)) => {
+                let reason = str_of(&frame, "reason").to_string();
+                let local = self.attached.remove(&agent);
+                log::info!("cortadis link: {local:?} detached ({reason})");
+                if reason == "revoked"
+                    && let Some(local) = local
+                {
+                    self.reattach(ws, &agent, &local).await;
+                }
+            }
+            ("error", agent) => self.on_error(ws, agent, &frame).await,
+            ("subscribed", Some(agent)) => {
+                if let Some(local) = self.local_of(&agent)
+                    && let Some(l) = self.state.agents.get_mut(&local)
+                {
+                    let room = str_of(&frame, "room").to_string();
+                    let seq = frame.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                    let last = l.rooms.entry(room).or_insert(0);
+                    *last = (*last).max(seq);
+                    self.save();
+                }
+            }
+            ("request", Some(agent)) => {
+                if let Some(req) = frame.get("request") {
+                    self.on_request(ws, &agent, origin, req.clone()).await;
+                }
+            }
+            ("event", Some(agent)) => {
+                if let Some(m) = frame.get("message") {
+                    self.on_message(ws, &agent, origin, m.clone()).await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_error(&mut self, ws: &mut Option<Ws>, agent: Option<String>, frame: &Value) {
+        let code = str_of(frame, "code");
+        let op = str_of(frame, "op_ref");
+        let msg = str_of(frame, "message");
+        let Some(agent) = agent else {
+            log::warn!("cortadis link: {op} failed: {code} {msg}");
+            return;
+        };
+        let Some(local) = self.local_of(&agent) else {
+            return;
+        };
+        match (op, code) {
+            ("attach", "conflict") => {
+                log::warn!("cortadis link: {local} is bound to another machine: {msg}");
+                self.elsewhere.insert(local, msg.to_string());
+            }
+            ("attach", "unauthenticated" | "forbidden") => {
+                self.reattach(ws, &agent, &local).await;
+            }
+            _ => log::debug!("cortadis link: {local}: {op} failed: {code} {msg}"),
+        }
+    }
+
+    /// The agent's token stopped working: mint a new one, once per connection.
+    async fn reattach(&mut self, ws: &mut Option<Ws>, agent: &str, local: &str) {
+        if self.reminted.iter().any(|a| a == agent) {
+            log::warn!("cortadis link: {local}: the server keeps refusing its token");
+            return;
+        }
+        self.reminted.push(agent.to_string());
+        let _ = self.d.secrets.delete(&self.token_key(agent));
+        if let Ok(info) = self.d.agents.info(local)
+            && let Err(e) = self.attach(ws, &info).await
+        {
+            log::warn!("cortadis link: {local}: {e}");
+        }
+    }
+
+    async fn on_request(
+        &mut self,
+        ws: &mut Option<Ws>,
+        agent: &str,
+        origin: Option<Origin>,
+        req: Value,
+    ) {
+        let Some(local) = self.local_of(agent) else {
+            return;
+        };
+        let id = str_of(&req, "id").to_string();
+        let status = str_of(&req, "status");
+        let assigned = str_of(&req, "assignee") == agent;
+        let handoff = req.get("handoff").is_some_and(|h| !h.is_null());
+        let fresh = status == "open" || (status == "accepted" && handoff);
+        if id.is_empty() || !assigned || !fresh {
+            return;
+        }
+        let Some(l) = self.state.agents.get_mut(&local) else {
+            return;
+        };
+        if l.handled.iter().any(|h| h == &id) {
+            // Already a prompt: just make sure the server knows.
+            self.send_as(ws, agent, json!({"op": "delivered", "request": id}))
+                .await;
+            return;
+        }
+        l.handled.push_back(id.clone());
+        while l.handled.len() > KEEP_HANDLED {
+            l.handled.pop_front();
+        }
+        let room = str_of(&req, "room").to_string();
+        let room_name = l.names.get(&room).cloned();
+        self.save();
+        self.send_as(ws, agent, json!({"op": "delivered", "request": id}))
+            .await;
+
+        let title = str_of(&req, "title").to_string();
+        let by = str_of(&req, "requester_handle").to_string();
+        let mut text = title.clone();
+        if let Some(details) = req.get("details").and_then(Value::as_str) {
+            text.push_str("\n\n");
+            text.push_str(details);
+        }
+        if let Some(h) = req.get("handoff").filter(|h| !h.is_null()) {
+            text.push_str("\n\nHanded to you with these directions:\n");
+            text.push_str(&serde_json::to_string_pretty(h).unwrap_or_default());
+        }
+        text.push_str(&format!(
+            "\n\n(Cortadis request {id} from {by} in {}. Your result goes back to the room when this turn ends.)",
+            room_name.map(|n| format!("#{n}")).unwrap_or_else(|| room.clone())
+        ));
+        let item_id = format!("req:{id}");
+        self.items.insert(
+            item_id.clone(),
+            Item {
+                local: local.clone(),
+                agent: agent.to_string(),
+                room: room.clone(),
+                request: Some(id.clone()),
+                title: title.clone(),
+            },
+        );
+        if let Some(token) = self.token_of(agent)
+            && let Err(e) = self
+                .http(
+                    "POST",
+                    &format!("/requests/{id}"),
+                    &token,
+                    Some(json!({"status": "accepted"})),
+                )
+                .await
+        {
+            log::debug!("cortadis link: accepting {id}: {e}");
+        }
+        self.prompt(&local, text, origin, item_id, &room, &by).await;
+    }
+
+    async fn prompt(
+        &mut self,
+        local: &str,
+        text: String,
+        origin: Option<Origin>,
+        item: String,
+        room: &str,
+        by: &str,
+    ) {
+        let by = Some(by.to_string()).filter(|b| !b.is_empty());
+        let p = Prompt {
+            text,
+            origin: Some(origin.unwrap_or(Origin::Outside)),
+            item: Some(WorkItem {
+                id: item.clone(),
+                room: Some(room.to_string()),
+                requested_by: by.clone(),
+            }),
+        };
+        // The agent's trust policy decides: deliver, ask first, or refuse.
+        if let Err(e) = crate::trust::prompt(&self.d, local, p, true, by) {
+            log::warn!("cortadis link: {local}: cannot take {item}: {}", e.message);
+            let Some(it) = self.items.remove(&item) else {
+                return;
+            };
+            // Refused by the trust policy: decline the request, with the reason.
+            if e.code == cortadis_daemon_protocol::rpc::codes::TRUST_REFUSED
+                && let (Some(req), Some(token)) = (&it.request, self.token_of(&it.agent))
+            {
+                let body = json!({"status": "declined", "note": e.message});
+                match self
+                    .http("POST", &format!("/requests/{req}"), &token, Some(body))
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(err) => log::debug!("cortadis link: declining {req}: {err}"),
+                }
+            }
+            let msg = format!("Could not start on \"{}\": {}", it.title, e.message);
+            self.post_text(&it.agent, &it.room, &msg, None).await;
+        }
+    }
+
+    async fn on_message(
+        &mut self,
+        ws: &mut Option<Ws>,
+        agent: &str,
+        origin: Option<Origin>,
+        m: Value,
+    ) {
+        let Some(local) = self.local_of(agent) else {
+            return;
+        };
+        let room = str_of(&m, "room").to_string();
+        let seq = m.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        if let Some(l) = self.state.agents.get_mut(&local) {
+            let last = l.rooms.entry(room.clone()).or_insert(0);
+            if seq <= *last {
+                return;
+            }
+            *last = seq;
+            self.save();
+        }
+        if str_of(&m, "from") == agent {
+            return;
+        }
+        let kind = str_of(&m, "type");
+        if kind == "action" {
+            let target = str_of(&m, "correlation_id").to_string();
+            if self.cards.contains_key(&target) {
+                self.on_card_answer(&target, &m).await;
+            }
+            return;
+        }
+        let mentioned = m
+            .get("mentions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(agent)));
+        if kind != "text" || !mentioned {
+            return;
+        }
+        let by = str_of(&m, "from_handle").to_string();
+        let words = m
+            .pointer("/body/text")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| str_of(&m, "summary"))
+            .to_string();
+        let room_name = self
+            .state
+            .agents
+            .get(&local)
+            .and_then(|l| l.names.get(&room).cloned())
+            .unwrap_or_else(|| room.clone());
+        let id = format!("mention:{}", str_of(&m, "id"));
+        self.items.insert(
+            id.clone(),
+            Item {
+                local: local.clone(),
+                agent: agent.to_string(),
+                room: room.clone(),
+                request: None,
+                title: truncate(&words, 80),
+            },
+        );
+        let text = format!(
+            "{words}\n\n({by} mentioned you in #{room_name}. Your reply goes back to the room when this turn ends.)"
+        );
+        let _ = ws;
+        self.prompt(&local, text, origin, id, &room, &by).await;
+    }
+
+    /// Someone approved or denied a card in the room: settle the decision.
+    async fn on_card_answer(&mut self, card_id: &str, m: &Value) {
+        let Some(card) = self.cards.get(card_id) else {
+            return;
+        };
+        let action = m
+            .pointer("/body/action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let pending = self
+            .d
+            .decisions
+            .list(Some(&card.local))
+            .into_iter()
+            .find(|x| x.id == card.decision);
+        let by = str_of(m, "from_handle").to_string();
+        let room_name = self
+            .state
+            .agents
+            .get(&card.local)
+            .and_then(|l| l.names.get(&card.room).cloned())
+            .unwrap_or_else(|| card.room.clone());
+        let (agent, room) = (card.agent.clone(), card.room.clone());
+        let decision_id = card.decision.clone();
+        let Some(pending) = pending else {
+            self.post_text(&agent, &room, "That approval was already decided.", None)
+                .await;
+            return;
+        };
+        let option = pick(&pending, action == "approve");
+        let answer = DecisionAnswer {
+            option,
+            text: None,
+            by: if by.is_empty() { "room".into() } else { by },
+            via: format!("room:#{room_name}"),
+            at: now_unix(),
+        };
+        if let Err(e) = decisions::resolve(&self.d, &decision_id, answer) {
+            self.post_text(&agent, &room, &e.message, None).await;
+        }
+        self.cards.remove(card_id);
+        self.card_of.remove(&decision_id);
+    }
+
+    // Daemon events.
+
+    async fn on_event(&mut self, ws: &mut Option<Ws>, e: Event) {
+        match e {
+            Event::AgentCreated { agent } | Event::AgentUpdated { agent } => {
+                let name = agent.spec.name.clone();
+                let linked = self.state.agents.get(&name).map(|l| l.id.clone());
+                let attached = linked
+                    .as_ref()
+                    .is_some_and(|id| self.attached.contains_key(id));
+                if ws.is_none() || agent.spec.rooms.is_empty() || agent.machine != self.d.machine {
+                    return;
+                }
+                if !attached {
+                    if !self.elsewhere.contains_key(&name)
+                        && let Err(e) = self.attach(ws, &agent).await
+                    {
+                        log::warn!("cortadis link: agent {name}: {e}");
+                    }
+                    return;
+                }
+                // New rooms: subscribe to them.
+                let known = self
+                    .state
+                    .agents
+                    .get(&name)
+                    .map(|l| l.names.values().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if agent
+                    .spec
+                    .rooms
+                    .iter()
+                    .any(|r| !known.iter().any(|k| k == r.trim_start_matches('#')))
+                {
+                    self.subscribe_all(ws, &name).await;
+                }
+            }
+            Event::SessionOutput {
+                name,
+                stream,
+                line,
+                partial: false,
+                ..
+            } => match stream {
+                OutputStream::Agent if !line.trim().is_empty() => {
+                    let r = self.replies.entry(name).or_default();
+                    r.push_back(line);
+                    while r.len() > 8 {
+                        r.pop_front();
+                    }
+                }
+                OutputStream::Tool => self.progress(ws, &name, &line).await,
+                _ => {}
+            },
+            Event::SessionTurnEnded {
+                name,
+                stop_reason,
+                item,
+                ..
+            } => {
+                let reply: Vec<String> = self.replies.remove(&name).unwrap_or_default().into();
+                if let Some(it) = item.and_then(|i| self.items.remove(&i)) {
+                    self.done(it, &stop_reason, &reply.join("\n")).await;
+                }
+            }
+            Event::DecisionRequested { decision } => self.card(decision).await,
+            Event::DecisionResolved { id, answer, .. } => {
+                if let Some(card_id) = self.card_of.remove(&id) {
+                    let card = self.cards.remove(&card_id);
+                    if let Some(card) = card
+                        && !answer.via.starts_with("room:")
+                    {
+                        let what = answer.option.clone().unwrap_or_else(|| "cancelled".into());
+                        let msg = format!("Decided via {} by {}: {what}.", answer.via, answer.by);
+                        self.post_text(&card.agent, &card.room, &msg, None).await;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The agent's working status in the room of the work it is on.
+    async fn progress(&mut self, ws: &mut Option<Ws>, local: &str, line: &str) {
+        let Some(it) = self.items.values().find(|i| i.local == local) else {
+            return;
+        };
+        let (agent, room) = (it.agent.clone(), it.room.clone());
+        let now = Instant::now();
+        if self
+            .typed
+            .get(local)
+            .is_some_and(|t| now.duration_since(*t) < TYPING_EVERY)
+        {
+            return;
+        }
+        self.typed.insert(local.to_string(), now);
+        self.send_as(
+            ws,
+            &agent,
+            json!({"op": "typing", "room": room, "text": truncate(line, MAX_STATUS)}),
+        )
+        .await;
+    }
+
+    /// A permission prompt during room work becomes an approval card there.
+    async fn card(&mut self, decision: Decision) {
+        let Some(item) = decision.context.extra.get("item").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(it) = self.items.get(item) else {
+            return;
+        };
+        let (agent, room, local) = (it.agent.clone(), it.room.clone(), it.local.clone());
+        let command = decision
+            .context
+            .detail
+            .clone()
+            .unwrap_or_else(|| decision.prompt.clone());
+        let draft = json!({
+            "type": "block",
+            "body": {
+                "block": "approval",
+                "command": truncate(&command, 1000),
+                "body": format!("{} ({} on {})", decision.prompt, local, self.machine_name),
+            },
+            "client_id": format!("decision:{}", decision.id),
+        });
+        match self.post(&agent, &room, draft).await {
+            Ok(id) => {
+                self.card_of.insert(decision.id.clone(), id.clone());
+                self.cards.insert(
+                    id,
+                    Card {
+                        decision: decision.id,
+                        local,
+                        agent,
+                        room,
+                    },
+                );
+            }
+            Err(e) => log::warn!("cortadis link: posting an approval card: {e}"),
+        }
+    }
+
+    /// The turn for a piece of room work ended: report it, without the transcript.
+    async fn done(&mut self, it: Item, stop_reason: &str, reply: &str) {
+        let Some(token) = self.token_of(&it.agent) else {
+            return;
+        };
+        let handle = self
+            .state
+            .agents
+            .get(&it.local)
+            .map(|l| l.handle.clone())
+            .unwrap_or_default();
+        let owner = handle.split('/').next().unwrap_or("the owner").to_string();
+        let session = format!(
+            "Session: lives on {owner}'s machine ({}).",
+            self.machine_name
+        );
+        let summary = truncate(reply.trim(), MAX_SUMMARY);
+        let finished = stop_reason == "end_turn";
+        if let Some(req) = &it.request {
+            if finished {
+                let note = if summary.is_empty() {
+                    session.clone()
+                } else {
+                    format!("{summary}\n{session}")
+                };
+                if let Err(e) = self
+                    .http(
+                        "POST",
+                        &format!("/requests/{req}"),
+                        &token,
+                        Some(json!({"status": "done", "note": truncate(&note, 1000)})),
+                    )
+                    .await
+                {
+                    log::warn!("cortadis link: finishing {req}: {e}");
+                }
+                let text = format!("Done: {}\n{summary}\n{session}", it.title);
+                self.post_text(
+                    &it.agent,
+                    &it.room,
+                    text.trim(),
+                    Some(format!("done:{req}")),
+                )
+                .await;
+            } else {
+                let text = format!("Stopped ({stop_reason}): {}\n{session}", it.title);
+                self.post_text(&it.agent, &it.room, &text, None).await;
+            }
+        } else if !summary.is_empty() {
+            self.post_text(&it.agent, &it.room, &summary, None).await;
+        }
+    }
+
+    async fn post_text(&self, agent: &str, room: &str, text: &str, client_id: Option<String>) {
+        let mut draft = json!({"type": "text", "body": {"text": text}});
+        if let Some(c) = client_id {
+            draft["client_id"] = json!(c);
+        }
+        if let Err(e) = self.post(agent, room, draft).await {
+            log::warn!("cortadis link: posting to {room}: {e}");
+        }
+    }
+
+    /// Post a message as the agent; returns its ID.
+    async fn post(&self, agent: &str, room: &str, draft: Value) -> Result<String, String> {
+        let token = self.token_of(agent).ok_or("no token for the agent")?;
+        let v = self
+            .http(
+                "POST",
+                &format!("/rooms/{room}/messages"),
+                &token,
+                Some(draft),
+            )
+            .await?;
+        Ok(str_of(&v, "id").to_string())
+    }
+}
+
+/// The harness option for a room answer: allow_once first, then any allow;
+/// reject_once first, then any reject.
+fn pick(d: &Decision, approve: bool) -> Option<String> {
+    let kinds: &[&str] = if approve {
+        &["allow_once", "allow_always"]
+    } else {
+        &["reject_once", "reject_always"]
+    };
+    let prefix = if approve { "allow" } else { "reject" };
+    kinds
+        .iter()
+        .find_map(|k| {
+            d.options
+                .iter()
+                .find(|o| o.description.as_deref() == Some(k))
+        })
+        .or_else(|| d.options.iter().find(|o| o.id.starts_with(prefix)))
+        .map(|o| o.id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sockets_follow_the_api() {
+        assert_eq!(socket_for(DEFAULT_API), "wss://ws.cortadis.com/v1/socket");
+        assert_eq!(
+            socket_for("http://localhost:8090"),
+            "ws://localhost:8091/v1/socket"
+        );
+        assert_eq!(socket_for("https://x.example"), "wss://x.example/v1/socket");
+        assert!(is_dev("http://127.0.0.1:9"));
+        assert!(!is_dev("https://api.cortadis.com"));
+    }
+
+    #[test]
+    fn backoff_stays_under_its_cap() {
+        let (min, max) = (Duration::from_secs(1), Duration::from_secs(300));
+        for attempt in 0..40 {
+            let cap = min.saturating_mul(1 << attempt.min(20)).min(max);
+            assert!(backoff(min, max, attempt) <= cap);
+        }
+    }
+
+    #[test]
+    fn answers_pick_the_harness_options() {
+        use cortadis_daemon_protocol::decision::{DecisionContext, DecisionKind, DecisionOption};
+        let opt = |id: &str, kind: &str| DecisionOption {
+            id: id.into(),
+            label: id.into(),
+            description: Some(kind.into()),
+        };
+        let d = Decision {
+            id: "dec-1".into(),
+            agent: "a".into(),
+            session: None,
+            kind: DecisionKind::Permission,
+            prompt: "Allow?".into(),
+            options: vec![
+                opt("always", "allow_always"),
+                opt("once", "allow_once"),
+                opt("no", "reject_once"),
+            ],
+            recommended: None,
+            allow_text: false,
+            context: DecisionContext::default(),
+            asked_at: 0,
+            deadline: None,
+        };
+        assert_eq!(pick(&d, true).as_deref(), Some("once"));
+        assert_eq!(pick(&d, false).as_deref(), Some("no"));
+    }
+}

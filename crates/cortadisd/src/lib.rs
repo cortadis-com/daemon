@@ -8,6 +8,7 @@ pub mod daemon;
 pub mod decisions;
 pub mod exec;
 pub mod harness;
+pub mod link;
 pub mod lock;
 pub mod logging;
 pub mod modes;

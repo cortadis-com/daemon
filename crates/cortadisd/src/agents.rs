@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, AgentPatch, AgentSpec, AgentState, ExitInfo, ExitReason, LogsResult, RestartPolicy,
-    RunParams, SessionInfo, SpecError, WorktreeMode,
+    AgentInfo, AgentPatch, AgentSpec, AgentState, ExitInfo, ExitReason, LogsResult, Origin,
+    RestartPolicy, RunParams, SessionInfo, SpecError, WorktreeMode,
 };
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
@@ -49,7 +49,7 @@ struct Entry {
     restarts: u32,
     shells: u32,
     last_exit: Option<ExitInfo>,
-    pending_prompts: Vec<String>,
+    pending_prompts: Vec<Prompt>,
     waiters: Vec<oneshot::Sender<()>>,
     /// Bumped by owner actions to cancel a scheduled automatic restart.
     restart_gen: u64,
@@ -102,8 +102,35 @@ impl Entry {
     }
 }
 
+/// A prompt for a session, with who it is from and the work it belongs to.
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub text: String,
+    pub origin: Option<Origin>,
+    pub item: Option<WorkItem>,
+}
+
+impl Prompt {
+    pub fn local(text: String) -> Self {
+        Self {
+            text,
+            origin: None,
+            item: None,
+        }
+    }
+}
+
+/// Work a prompt came with: a room request or mention from the Cortadis link.
+/// Its id comes back on the turn's SessionTurnEnded and on its decisions.
+#[derive(Clone, Debug)]
+pub struct WorkItem {
+    pub id: String,
+    pub room: Option<String>,
+    pub requested_by: Option<String>,
+}
+
 pub(crate) enum Ctl {
-    Prompt(String),
+    Prompt(Prompt),
     /// Interrupt the running turn.
     Cancel,
     Stop(ExitReason),
@@ -595,7 +622,7 @@ pub fn run(d: &Arc<Daemon>, p: RunParams) -> Result<AgentInfo, RpcError> {
             e.fresh_next |= p.fresh;
             e.restarts = 0;
             e.restart_gen += 1;
-            e.pending_prompts.extend(p.prompt);
+            e.pending_prompts.extend(p.prompt.map(Prompt::local));
             start(d, &mut g, &p.name, p.queue)
         }
     };
@@ -616,6 +643,16 @@ pub fn prompt(
     d: &Arc<Daemon>,
     name: &str,
     text: String,
+    queue: bool,
+) -> Result<AgentInfo, RpcError> {
+    prompt_with(d, name, Prompt::local(text), queue)
+}
+
+/// `prompt`, with an origin and a work item.
+pub fn prompt_with(
+    d: &Arc<Daemon>,
+    name: &str,
+    text: Prompt,
     queue: bool,
 ) -> Result<AgentInfo, RpcError> {
     {

@@ -99,6 +99,10 @@ pub enum Event {
         stop_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// The work item the turn's prompt came with (a room request or
+        /// mention, from the Cortadis link). Absent for local prompts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
     },
     /// The owner opened an interactive shell in the agent's sandbox.
     ShellOpened {

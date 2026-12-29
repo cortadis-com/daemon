@@ -109,6 +109,27 @@ Claude Code on macOS keeps its sign-in in the Keychain, which is hidden; mount `
 
 Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outside`; absent means owner) and `requested_by`. The agent's `trust.<origin>` decides: `process` delivers, `approval` queues a decision of kind `trust` and delivers only on `allow`, `deny` refuses with TRUST_REFUSED, `vm` needs the agent at isolation `vm`.
 
+## Cortadis link
+
+The daemon keeps one WebSocket to Cortadis for all its agents (cortadis-com/daemon#6). It signs in as you, with the `cortadis` CLI's sign-in (read from the CLI's credentials file on each connect, never copied), says `hello` to register this machine, then attaches every local agent that is in at least one room, with that agent's own token. Agent tokens are minted with your sign-in and kept in the OS keychain only (`agent-token:<api host>:<agent id>`), never in a file or a log. The frames are the machine socket of the Round Table Protocol (`rtp::machine`, spec section 5.6A).
+
+- Room to session: a request or handoff assigned to the agent, or a message that mentions it, becomes a prompt in its session, with its origin (`owner`, `org` or `outside`) for the trust policy (see Trust policy above), so an `approval` or `deny` policy applies to room work too.
+- Session to room: the request is accepted, the room sees the agent's working status (its latest tool call) while it runs, each permission prompt becomes an approval card in the room, and the end of the turn marks the request done and posts a short done line with where the session lives. The transcript stays on this machine.
+- Decisions: approving or denying the card in the room settles the daemon decision (allow_once or reject_once first). One answer wins: answered from the CLI or by the timeout first, the room gets a line saying how it was decided; answered in the room after that, the room is told it was already decided.
+- Exactly once: each request is marked `delivered` to the server and remembered in `state/link.json` (no secrets), and rooms resubscribe from the last `seq` seen, so a reconnect delivers what queued while the daemon was away, and nothing twice.
+- Pacing: a heartbeat no more often than every 30 seconds, and reconnects with exponential backoff and full jitter (1 second doubling up to 5 minutes). Signed out, it looks again every 5 minutes.
+- `state/link.json` also keeps the Cortadis agent ID and handle for each local agent.
+
+```toml
+[cortadis]
+# enabled = false keeps the daemon local; so does CORTADIS_LINK=off.
+api_url = "https://api.cortadis.com"
+# socket_url defaults to the one that goes with api_url.
+heartbeat_secs = 30
+```
+
+`CORTADIS_CONFIG_DIR` points at the CLI's folder when it is not the default.
+
 ## Login service
 
 `service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall | status | restart` when no daemon is running (prints the status as JSON).
