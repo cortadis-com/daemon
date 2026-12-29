@@ -16,6 +16,7 @@ pub mod decision;
 pub mod events;
 pub mod exec;
 pub mod handshake;
+pub mod harness;
 pub mod methods;
 #[cfg(feature = "paths")]
 pub mod paths;

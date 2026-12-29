@@ -17,15 +17,14 @@ use cortadis_daemon_protocol::agent::{
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
 use crate::daemon::Daemon;
 use crate::harness;
 use crate::logging::{RotatingFile, numbered};
 use crate::sandbox;
+use crate::session;
 
 pub struct Agents {
     inner: Mutex<Inner>,
@@ -55,6 +54,12 @@ struct Entry {
     waiters: Vec<oneshot::Sender<()>>,
     /// Bumped by owner actions to cancel a scheduled automatic restart.
     restart_gen: u64,
+    /// Why the agent is paused (harness version drift).
+    paused: Option<String>,
+    /// The harness session the next run resumes.
+    harness_session: Option<String>,
+    /// The next run starts a new harness session.
+    fresh_next: bool,
 }
 
 impl Entry {
@@ -73,6 +78,9 @@ impl Entry {
             pending_prompts: Vec::new(),
             waiters: Vec::new(),
             restart_gen: 0,
+            paused: None,
+            harness_session: None,
+            fresh_next: false,
         }
     }
 
@@ -85,6 +93,8 @@ impl Entry {
             last_exit: self.last_exit.clone(),
             restarts: self.restarts,
             shells: self.shells,
+            paused: self.paused.clone(),
+            harness_session: self.harness_session.clone(),
         }
     }
 
@@ -93,8 +103,10 @@ impl Entry {
     }
 }
 
-enum Ctl {
+pub(crate) enum Ctl {
     Prompt(String),
+    /// Interrupt the running turn.
+    Cancel,
     Stop(ExitReason),
 }
 
@@ -103,6 +115,8 @@ struct Persisted {
     machine: String,
     #[serde(default)]
     was_running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness_session: Option<String>,
 }
 
 // Errors.
@@ -124,7 +138,7 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
     err(codes::INTERNAL_ERROR, e.to_string())
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -152,6 +166,7 @@ impl Agents {
                         if let Some(p) = state.get(&spec.name) {
                             e.machine = p.machine.clone();
                             e.was_running = p.was_running;
+                            e.harness_session = p.harness_session.clone();
                         }
                         inner.map.insert(spec.name.clone(), e);
                     }
@@ -280,6 +295,7 @@ fn persist(d: &Daemon, g: &Inner) {
                 Persisted {
                     machine: e.machine.clone(),
                     was_running: e.was_running,
+                    harness_session: e.harness_session.clone(),
                 },
             )
         })
@@ -313,6 +329,24 @@ pub fn session_log(d: &Daemon, name: &str, session: Option<u64>, stream: OutputS
         session,
         stream,
         line: line.to_string(),
+        partial: false,
+    });
+}
+
+/// Streamed text that does not end a line yet: an event, not a log line.
+pub fn session_partial(
+    d: &Daemon,
+    name: &str,
+    session: Option<u64>,
+    stream: OutputStream,
+    text: &str,
+) {
+    d.emit(Event::SessionOutput {
+        name: name.to_string(),
+        session,
+        stream,
+        line: text.to_string(),
+        partial: true,
     });
 }
 
@@ -323,7 +357,7 @@ fn daemon_line(d: &Daemon, name: &str, session: Option<u64>, msg: &str) {
 // Checks that need the machine.
 
 fn check_local(d: &Daemon, spec: &AgentSpec) -> Result<(), RpcError> {
-    if harness::command(&d.config, &spec.harness).is_none() {
+    if !harness::is_known(&d.config, &spec.harness) {
         return Err(spec_err(SpecError::new(
             "harness",
             format!(
@@ -559,6 +593,7 @@ pub fn run(d: &Arc<Daemon>, p: RunParams) -> Result<AgentInfo, RpcError> {
             ))
         } else {
             e.rm_on_exit = p.rm;
+            e.fresh_next |= p.fresh;
             e.restarts = 0;
             e.restart_gen += 1;
             e.pending_prompts.extend(p.prompt);
@@ -719,6 +754,7 @@ fn state_word(s: AgentState) -> &'static str {
         AgentState::Running => "running",
         AgentState::Stopped => "stopped",
         AgentState::Exited => "exited",
+        AgentState::Paused => "paused",
     }
 }
 
@@ -795,12 +831,8 @@ fn spawn_session(
     workdir: String,
 ) -> Result<(), RpcError> {
     let e = g.map.get_mut(name).expect("caller checked");
-    let argv = harness::command(&d.config, &e.spec.harness).ok_or_else(|| {
-        spec_err(SpecError::new(
-            "harness",
-            format!("unknown harness {:?}", e.spec.harness),
-        ))
-    })?;
+    let launch = harness::launch(&d.config, &e.spec.harness)?;
+    let argv = &launch.command;
     let session = d.next_id();
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
@@ -817,8 +849,8 @@ fn spawn_session(
             RpcError::new(
                 codes::HARNESS_NOT_INSTALLED,
                 format!(
-                    "harness {} is not installed: command {:?} not found",
-                    e.spec.harness, argv[0]
+                    "harness {} is not installed: command {:?} not found; {}",
+                    e.spec.harness, argv[0], launch.install_hint
                 ),
             )
         } else {
@@ -830,17 +862,40 @@ fn spawn_session(
     for p in e.pending_prompts.drain(..) {
         let _ = tx.send(Ctl::Prompt(p));
     }
+    let resume = if std::mem::take(&mut e.fresh_next) {
+        None
+    } else {
+        e.harness_session.clone()
+    };
     e.state = AgentState::Running;
     e.was_running = true;
+    e.paused = None;
     e.ctl = Some(tx);
     e.session = Some(SessionInfo {
         id: session,
         pid,
         started_at: now_unix(),
         workdir: workdir.clone(),
+        harness_session: None,
+        resumed: false,
+        harness_version: None,
+        capabilities: None,
+        busy: false,
+        queued_prompts: 0,
+        usage: None,
     });
     let info = e.info();
-    let limits = (e.spec.idle_timeout_secs, e.spec.limits.wall_time_secs);
+    let start = session::Start {
+        name: name.to_string(),
+        session,
+        workdir: workdir.clone(),
+        resume,
+        supported: launch.supported.clone(),
+        harness: e.spec.harness.clone(),
+        decisions: e.spec.decisions.clone(),
+        idle_secs: e.spec.idle_timeout_secs,
+        wall_secs: e.spec.limits.wall_time_secs,
+    };
     g.queue.retain(|n| n != name);
     persist(d, g);
     log::info!("agent {name}: session {session} started, pid {pid}");
@@ -856,166 +911,62 @@ fn spawn_session(
         pid,
     });
     d.emit(Event::AgentUpdated { agent: info });
-    tokio::spawn(supervise(
-        d.clone(),
-        name.to_string(),
-        session,
-        child,
-        rx,
-        limits,
-    ));
+    tokio::spawn(session::supervise(d.clone(), start, child, rx));
     Ok(())
 }
 
-async fn sleep_opt(t: Option<Instant>) {
-    match t {
-        Some(t) => tokio::time::sleep_until(t).await,
-        None => std::future::pending().await,
-    }
+/// Change the running session's runtime fields and publish the agent.
+pub(crate) fn with_session(d: &Daemon, name: &str, session: u64, f: impl FnOnce(&mut SessionInfo)) {
+    let info = {
+        let mut g = d.agents.lock();
+        let Some(e) = g.map.get_mut(name) else { return };
+        let Some(s) = e.session.as_mut().filter(|s| s.id == session) else {
+            return;
+        };
+        f(s);
+        e.info()
+    };
+    d.emit(Event::AgentUpdated { agent: info });
 }
 
-async fn supervise(
-    d: Arc<Daemon>,
-    name: String,
-    session: u64,
-    mut child: Child,
-    mut ctl: mpsc::UnboundedReceiver<Ctl>,
-    (idle_secs, wall_secs): (u64, u64),
-) {
-    let (line_tx, mut lines) = mpsc::channel::<(OutputStream, String)>(64);
-    if let Some(out) = child.stdout.take() {
-        tokio::spawn(read_lines(out, OutputStream::Stdout, line_tx.clone()));
-    }
-    if let Some(err) = child.stderr.take() {
-        tokio::spawn(read_lines(err, OutputStream::Stderr, line_tx.clone()));
-    }
-    drop(line_tx);
-    let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<String>();
-    if let Some(mut stdin) = child.stdin.take() {
-        tokio::spawn(async move {
-            while let Some(s) = stdin_rx.recv().await {
-                if stdin.write_all(s.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
-    }
-
-    let idle = (idle_secs > 0).then(|| Duration::from_secs(idle_secs));
-    let mut idle_at = idle.map(|i| Instant::now() + i);
-    let wall_at = (wall_secs > 0).then(|| Instant::now() + Duration::from_secs(wall_secs));
-    let grace = Duration::from_millis(d.config.stop_grace_ms);
-    let mut kill_at: Option<Instant> = None;
-    let mut reason: Option<ExitReason> = None;
-
-    let status = loop {
-        tokio::select! {
-            st = child.wait() => break st,
-            Some((stream, line)) = lines.recv() => {
-                session_log(&d, &name, Some(session), stream, &line);
-                idle_at = idle.map(|i| Instant::now() + i);
-            }
-            Some(c) = ctl.recv() => match c {
-                Ctl::Prompt(text) => {
-                    session_log(&d, &name, Some(session), OutputStream::Daemon, &format!("> {text}"));
-                    let _ = stdin_tx.send(harness::prompt_line(&text));
-                    idle_at = idle.map(|i| Instant::now() + i);
-                }
-                Ctl::Stop(r) => {
-                    if reason.is_none() {
-                        reason = Some(r);
-                        terminate(&mut child, false);
-                        kill_at = Some(Instant::now() + grace);
-                    }
-                }
-            },
-            _ = sleep_opt(idle_at), if reason.is_none() => {
-                reason = Some(ExitReason::IdleTimeout);
-                terminate(&mut child, false);
-                kill_at = Some(Instant::now() + grace);
-            }
-            _ = sleep_opt(wall_at), if reason.is_none() => {
-                reason = Some(ExitReason::WallTime);
-                terminate(&mut child, false);
-                kill_at = Some(Instant::now() + grace);
-            }
-            _ = sleep_opt(kill_at) => {
-                terminate(&mut child, true);
-                kill_at = None;
-            }
+/// The harness session is open; remember it so the next run resumes it.
+pub(crate) fn set_harness_session(d: &Daemon, name: &str, session: u64, sid: &str, resumed: bool) {
+    {
+        let mut g = d.agents.lock();
+        if let Some(e) = g.map.get_mut(name)
+            && e.session.as_ref().is_some_and(|s| s.id == session)
+        {
+            e.harness_session = Some(sid.to_string());
+            persist(d, &g);
         }
-    };
-    drop(stdin_tx);
-    // Output still in the pipes.
-    let _ = tokio::time::timeout(Duration::from_secs(1), async {
-        while let Some((stream, line)) = lines.recv().await {
-            session_log(&d, &name, Some(session), stream, &line);
-        }
-    })
-    .await;
-
-    let (code, signal) = match &status {
-        Ok(st) => (st.code(), exit_signal(st)),
-        Err(_) => (None, None),
-    };
-    let reason = reason.unwrap_or(if code == Some(0) {
-        ExitReason::Exited
-    } else {
-        ExitReason::Crashed
+    }
+    with_session(d, name, session, |s| {
+        s.harness_session = Some(sid.to_string());
+        s.resumed = resumed;
     });
-    finish(
-        &d,
-        &name,
-        ExitInfo {
-            session,
-            reason,
-            code,
-            signal,
-            at: now_unix(),
-        },
-    );
 }
 
-#[cfg(unix)]
-fn exit_signal(st: &std::process::ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt;
-    st.signal()
-}
-
-#[cfg(not(unix))]
-fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
-    None
-}
-
-/// SIGTERM (or SIGKILL with `force`) to the harness's process group.
-#[cfg(unix)]
-fn terminate(child: &mut Child, force: bool) {
-    if let Some(pid) = child.id() {
-        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: kill(2) on the group we created for this child.
-        unsafe { libc::kill(-(pid as i32), sig) };
-    }
-}
-
-#[cfg(not(unix))]
-fn terminate(child: &mut Child, _force: bool) {
-    let _ = child.start_kill();
-}
-
-async fn read_lines<R: AsyncRead + Unpin>(
-    r: R,
-    stream: OutputStream,
-    tx: mpsc::Sender<(OutputStream, String)>,
-) {
-    let mut lines = BufReader::new(r).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if tx.send((stream, line)).await.is_err() {
-            break;
+/// `agent.cancel`: interrupt the running turn.
+pub fn cancel(d: &Arc<Daemon>, name: &str) -> Result<AgentInfo, RpcError> {
+    {
+        let g = d.agents.lock();
+        let e = g.map.get(name).ok_or_else(|| not_found(name))?;
+        match (&e.ctl, e.state) {
+            (Some(ctl), AgentState::Running) => {
+                let _ = ctl.send(Ctl::Cancel);
+            }
+            _ => {
+                return Err(err(
+                    codes::NOT_RUNNING,
+                    format!("{name} is {}", state_word(e.state)),
+                ));
+            }
         }
     }
+    d.agents.info(name)
 }
 
-fn finish(d: &Arc<Daemon>, name: &str, exit: ExitInfo) {
+pub(crate) fn finish(d: &Arc<Daemon>, name: &str, exit: ExitInfo, paused: Option<String>) {
     let remove;
     let mut restart_in: Option<(Duration, u64)> = None;
     let info = {
@@ -1029,8 +980,12 @@ fn finish(d: &Arc<Daemon>, name: &str, exit: ExitInfo) {
         e.ctl = None;
         e.state = match exit.reason {
             ExitReason::Exited | ExitReason::Crashed => AgentState::Exited,
+            ExitReason::Paused => AgentState::Paused,
             _ => AgentState::Stopped,
         };
+        if exit.reason == ExitReason::Paused {
+            e.paused = paused.clone();
+        }
         let should_restart = !shutting_down
             && !e.rm_on_exit
             && matches!(
@@ -1072,6 +1027,7 @@ fn finish(d: &Arc<Daemon>, name: &str, exit: ExitInfo) {
         ExitReason::IdleTimeout => "idle timeout".into(),
         ExitReason::WallTime => "wall time limit".into(),
         ExitReason::DaemonShutdown => "daemon shutting down".into(),
+        ExitReason::Paused => format!("paused: {}", paused.as_deref().unwrap_or("version drift")),
     };
     log::info!("agent {name}: session {} {what}", exit.session);
     daemon_line(

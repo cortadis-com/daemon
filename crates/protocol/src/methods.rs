@@ -10,6 +10,7 @@ use crate::decision;
 use crate::events;
 use crate::exec;
 use crate::handshake;
+use crate::harness;
 use crate::service;
 
 pub trait Method {
@@ -118,6 +119,21 @@ method!(
     agent::LogsParams,
     agent::LogsResult
 );
+method!(
+    /// Interrupt the running prompt turn (ACP `session/cancel`). Waiting
+    /// decisions of the session resolve as cancelled.
+    AgentCancel,
+    "agent.cancel",
+    agent::NameParams,
+    AgentInfo
+);
+method!(
+    /// Every known harness, installed or not, with detection and an install link.
+    HarnessList,
+    "harness.list",
+    harness::HarnessListParams,
+    Vec<harness::HarnessInfo>
+);
 method!(AgentJoin, "agent.join", agent::RoomParams, AgentInfo);
 method!(AgentLeave, "agent.leave", agent::RoomParams, AgentInfo);
 method!(
@@ -131,14 +147,15 @@ method!(ExecInput, "exec.input", exec::ExecInputParams, ());
 method!(ExecResize, "exec.resize", exec::ExecResizeParams, ());
 method!(ExecKill, "exec.kill", exec::ExecKillParams, ());
 method!(
-    /// Decisions waiting, optionally for one agent. Empty until #15.
+    /// Decisions waiting, optionally for one agent.
     DecisionList,
     "decision.list",
     decision::DecisionListParams,
     Vec<decision::Decision>
 );
 method!(
-    /// Answer a decision. The first answer wins; later ones get CONFLICT.
+    /// Answer a decision. The first answer wins; later ones get CONFLICT
+    /// ("already decided by X via Y", the winning answer as `data`).
     DecisionAnswer,
     "decision.answer",
     decision::DecisionAnswerParams,
@@ -178,6 +195,8 @@ pub const ALL: &[&str] = &[
     AgentExec::NAME,
     AgentPrompt::NAME,
     AgentLogs::NAME,
+    AgentCancel::NAME,
+    HarnessList::NAME,
     AgentJoin::NAME,
     AgentLeave::NAME,
     AgentMove::NAME,

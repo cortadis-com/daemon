@@ -1,8 +1,14 @@
 //! Decisions (cortadis-com/daemon#15): an agent stops and asks its owner to
 //! approve a permission, answer a question, approve a plan, or pass a trust
-//! gate. The types and method names are fixed here; the daemon's queue
-//! arrives with #15. Until then `decision.list` returns nothing and
-//! `decision.answer` returns NOT_FOUND.
+//! gate. The daemon keeps one queue: a session waits on each decision until
+//! it is answered (`decision.answer`), cancelled, or times out per the
+//! agent's `decisions` policy. The first answer wins; later ones get
+//! CONFLICT "already decided by X via Y" with the winning
+//! [`DecisionAnswer`] as `data`.
+//!
+//! ACP permission requests become [`DecisionKind::Permission`] decisions
+//! whose options are the harness's permission options (`allow_once`,
+//! `reject_once`, ...; the kind is in each option's `description`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

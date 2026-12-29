@@ -55,12 +55,32 @@ pub fn command(home: &Path) -> Command {
     c
 }
 
-/// daemon.toml for agent tests: the fake harness and fast restarts.
+/// The fake ACP agent (crates/fake-acp-agent), built once per test run.
+pub fn fake_agent() -> &'static str {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let out = Command::new(env!("CARGO"))
+            .args(["build", "-p", "fake-acp-agent", "--message-format=json"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .stderr(Stdio::inherit())
+            .output()
+            .expect("cargo build fake-acp-agent");
+        assert!(out.status.success(), "building fake-acp-agent failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find_map(|v| {
+                (v["target"]["name"] == "fake-acp-agent")
+                    .then(|| v["executable"].as_str().map(str::to_string))
+                    .flatten()
+            })
+            .expect("fake-acp-agent executable")
+    })
+}
+
+/// daemon.toml for agent tests: the fake ACP agent as harness "fake", fast restarts.
 pub fn fake_config(extra: &str) -> String {
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/fake-harness.sh"
-    );
+    let agent = fake_agent();
     // CI runners have few cores; tests that need the cap set it themselves.
     let cap = if extra.contains("max_running") {
         ""
@@ -69,7 +89,7 @@ pub fn fake_config(extra: &str) -> String {
     };
     let extra = format!("{cap}{extra}");
     format!(
-        "restart_backoff_ms = 50\nrestart_backoff_max_ms = 200\nstop_grace_ms = 1000\n{extra}\n[harnesses.fake]\ncommand = [\"/bin/sh\", \"{script}\"]\n"
+        "restart_backoff_ms = 50\nrestart_backoff_max_ms = 200\nstop_grace_ms = 1000\n{extra}\n[harnesses.fake]\ncommand = [\"{agent}\"]\nsupported_versions = \">=1.0.0, <2.0.0\"\n"
     )
 }
 

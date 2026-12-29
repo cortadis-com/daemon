@@ -208,17 +208,21 @@ pub async fn dispatch(
             let p: et::ExecKillParams = params(p)?;
             exec_ctl(conn, p.exec_id, ExecCtl::Kill(p.signal.unwrap_or(15)))
         }
-        // The decision queue lands with daemon#15.
         methods::DecisionList::NAME => {
-            let _: cortadis_daemon_protocol::decision::DecisionListParams = params(p)?;
-            ok(Vec::<cortadis_daemon_protocol::decision::Decision>::new())
+            let p: cortadis_daemon_protocol::decision::DecisionListParams = params(p)?;
+            ok(d.decisions.list(p.agent.as_deref()))
         }
         methods::DecisionAnswer::NAME => {
             let p: cortadis_daemon_protocol::decision::DecisionAnswerParams = params(p)?;
-            Err(RpcError::new(
-                codes::NOT_FOUND,
-                format!("no decision {:?} is waiting", p.id),
-            ))
+            ok(crate::decisions::answer(d, p)?)
+        }
+        methods::AgentCancel::NAME => {
+            let p: at::NameParams = params(p)?;
+            ok(agents::cancel(d, &p.name)?)
+        }
+        methods::HarnessList::NAME => {
+            let p: cortadis_daemon_protocol::harness::HarnessListParams = params(p)?;
+            ok(crate::harness::list(&d.config, p.probe, &d.paths.root).await)
         }
         methods::ServiceInstall::NAME => {
             let p: cortadis_daemon_protocol::service::InstallParams = params(p)?;

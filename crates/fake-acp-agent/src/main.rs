@@ -1,0 +1,334 @@
+//! A scripted ACP agent for the daemon's tests. Speaks ACP v1 over stdio
+//! (one JSON-RPC message per line) and never calls a model.
+//!
+//! Incoming requests are parsed with the `agent-client-protocol-schema`
+//! types, so a test fails if the daemon sends something off spec; replies
+//! are plain JSON, which the daemon parses with the same types.
+//!
+//! What a prompt does depends on its first word:
+//!
+//! - `permission`: a tool call plus `session/request_permission`
+//!   (allow / reject), then says which option it got.
+//! - `slow`: runs until `session/cancel`, then stops with `cancelled`.
+//! - `tool`, `plan`: a tool call, or a plan.
+//! - `env`: says `FOO=$FOO`.
+//! - `history`: says how many earlier prompts the session has seen.
+//! - `crash` / `exit`: exits with 3 / 0.
+//! - anything else: a thought, `echo: <text>` in two chunks, and a usage update.
+//!
+//! Environment: `FAKE_ACP_VERSION` (agentInfo.version, default 1.0.0),
+//! `FAKE_ACP_PROTOCOL` (protocolVersion, default 1), `FAKE_ACP_NO_LOAD`
+//! (no session/load), `FAKE_ACP_RESUME` (advertise session/resume),
+//! `FAKE_ACP_STATE` (folder for session histories, default the temp dir).
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agent_client_protocol_schema::v1 as acp;
+use serde_json::{Value, json};
+
+type Pending = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
+
+struct Agent {
+    out: Mutex<std::io::Stdout>,
+    pending: Pending,
+    next_id: AtomicU64,
+    cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    state: PathBuf,
+}
+
+impl Agent {
+    fn send(&self, v: Value) {
+        let mut o = self.out.lock().unwrap();
+        let _ = writeln!(o, "{v}");
+        let _ = o.flush();
+    }
+
+    fn reply(&self, id: &Value, result: Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+    }
+
+    fn error(&self, id: &Value, code: i64, msg: &str) {
+        self.send(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}));
+    }
+
+    fn update(&self, session: &str, update: Value) {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": session, "update": update},
+        }));
+    }
+
+    fn say(&self, session: &str, text: &str) {
+        self.update(
+            session,
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+        );
+    }
+
+    /// Send a request to the client and wait for its answer (or cancel).
+    fn request(&self, method: &str, params: Value, cancel: &AtomicBool) -> Option<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = channel();
+        self.pending.lock().unwrap().insert(id, tx);
+        self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        // Per spec the client answers even a cancelled request (outcome
+        // cancelled), so just wait for it.
+        let _ = cancel;
+        rx.recv().ok()
+    }
+
+    fn history_path(&self, session: &str) -> PathBuf {
+        self.state.join(format!("{session}.json"))
+    }
+
+    fn history(&self, session: &str) -> Option<Vec<(String, String)>> {
+        let s = std::fs::read_to_string(self.history_path(session)).ok()?;
+        serde_json::from_str(&s).ok()
+    }
+
+    fn save(&self, session: &str, h: &[(String, String)]) {
+        let _ = std::fs::write(
+            self.history_path(session),
+            serde_json::to_string(h).unwrap(),
+        );
+    }
+
+    fn cancel_flag(&self, session: &str) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        self.cancels
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), flag.clone());
+        flag
+    }
+
+    fn turn(&self, session: &str, text: &str, cancel: &AtomicBool) -> &'static str {
+        let mut history = self.history(session).unwrap_or_default();
+        let word = text.split_whitespace().next().unwrap_or("");
+        let reply: String = match word {
+            "crash" => {
+                eprintln!("crashing");
+                std::process::exit(3);
+            }
+            "exit" => {
+                eprintln!("bye");
+                std::process::exit(0);
+            }
+            "env" => format!("FOO={}", std::env::var("FOO").unwrap_or_default()),
+            "history" => format!("history: {} prompts", history.len()),
+            "slow" => {
+                self.say(session, "working");
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                return "cancelled";
+            }
+            "tool" => {
+                self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read README.md", "kind": "read", "status": "in_progress"}));
+                self.update(session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed"}));
+                "read it".into()
+            }
+            "plan" => {
+                self.update(
+                    session,
+                    json!({"sessionUpdate": "plan", "entries": [
+                        {"content": "look around", "priority": "high", "status": "completed"},
+                        {"content": "fix it", "priority": "medium", "status": "pending"},
+                    ]}),
+                );
+                "planned".into()
+            }
+            "permission" => {
+                self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "t2", "title": "rm -rf build", "kind": "execute", "status": "pending", "rawInput": {"command": "rm -rf build"}}));
+                let answer = self.request(
+                    "session/request_permission",
+                    json!({
+                        "sessionId": session,
+                        "toolCall": {"toolCallId": "t2", "title": "rm -rf build", "kind": "execute", "rawInput": {"command": "rm -rf build"}},
+                        "options": [
+                            {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                            {"optionId": "allow-always", "name": "Always allow", "kind": "allow_always"},
+                            {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                        ],
+                    }),
+                    cancel,
+                );
+                let parsed = answer.as_ref().and_then(|v| v.get("result")).and_then(|r| {
+                    serde_json::from_value::<acp::RequestPermissionResponse>(r.clone()).ok()
+                });
+                match parsed.map(|p| p.outcome) {
+                    Some(acp::RequestPermissionOutcome::Selected(s)) => {
+                        let id = s.option_id.0.to_string();
+                        let status = if id.starts_with("allow") {
+                            "completed"
+                        } else {
+                            "failed"
+                        };
+                        self.update(session, json!({"sessionUpdate": "tool_call_update", "toolCallId": "t2", "status": status}));
+                        format!("permission: {id}")
+                    }
+                    Some(acp::RequestPermissionOutcome::Cancelled) | None
+                        if cancel.load(Ordering::Relaxed) =>
+                    {
+                        return "cancelled";
+                    }
+                    other => format!("permission: {other:?}"),
+                }
+            }
+            _ => {
+                self.update(session, json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": format!("thinking about {text}")}}));
+                self.say(session, "ec");
+                self.say(session, &format!("ho: {text}"));
+                let n = history.len() as u64 + 1;
+                self.update(session, json!({"sessionUpdate": "usage_update", "used": 1000 * n, "size": 200000, "cost": {"amount": 0.01 * n as f64, "currency": "USD"}}));
+                history.push((text.to_string(), format!("echo: {text}")));
+                self.save(session, &history);
+                return "end_turn";
+            }
+        };
+        self.say(session, &reply);
+        history.push((text.to_string(), reply));
+        self.save(session, &history);
+        "end_turn"
+    }
+}
+
+fn main() {
+    let state = std::env::var_os("FAKE_ACP_STATE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("fake-acp-agent"));
+    let _ = std::fs::create_dir_all(&state);
+    let agent = Arc::new(Agent {
+        out: Mutex::new(std::io::stdout()),
+        pending: Arc::new(Mutex::new(HashMap::new())),
+        next_id: AtomicU64::new(1000),
+        cancels: Mutex::new(HashMap::new()),
+        state,
+    });
+    eprintln!(
+        "fake agent ready in {} agent={} session={}",
+        std::env::current_dir().unwrap().display(),
+        std::env::var("CORTADIS_AGENT").unwrap_or_default(),
+        std::env::var("CORTADIS_SESSION").unwrap_or_default(),
+    );
+    let sessions = AtomicU64::new(1);
+
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            eprintln!("bad line: {line}");
+            continue;
+        };
+        let id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let Some(method) = msg.get("method").and_then(Value::as_str) else {
+            // A response to one of our requests.
+            if let Some(n) = id.as_ref().and_then(Value::as_u64)
+                && let Some(tx) = agent.pending.lock().unwrap().remove(&n)
+            {
+                let _ = tx.send(msg);
+            }
+            continue;
+        };
+        let id = id.unwrap_or(Value::Null);
+        match method {
+            "initialize" => {
+                let req: acp::InitializeRequest =
+                    serde_json::from_value(params).expect("initialize params");
+                eprintln!("client {:?}", req.client_info.map(|i| i.name));
+                let protocol: u64 = env_or("FAKE_ACP_PROTOCOL", "1").parse().unwrap_or(1);
+                let mut caps = json!({
+                    "loadSession": std::env::var_os("FAKE_ACP_NO_LOAD").is_none(),
+                    "promptCapabilities": {"image": false},
+                    "auth": {"status": {}},
+                });
+                if std::env::var_os("FAKE_ACP_RESUME").is_some() {
+                    caps["sessionCapabilities"] = json!({"resume": {}});
+                }
+                agent.reply(&id, json!({
+                    "protocolVersion": protocol,
+                    "agentCapabilities": caps,
+                    "authMethods": [],
+                    "agentInfo": {"name": "cortadis-fake-agent", "version": env_or("FAKE_ACP_VERSION", "1.0.0")},
+                }));
+            }
+            "auth/status" => agent.reply(&id, json!({"state": "authenticated"})),
+            "session/new" => {
+                let req: acp::NewSessionRequest =
+                    serde_json::from_value(params).expect("session/new params");
+                assert!(req.cwd.is_absolute(), "cwd must be absolute");
+                let sid = format!(
+                    "fake-{}-{}",
+                    std::process::id(),
+                    sessions.fetch_add(1, Ordering::Relaxed)
+                );
+                agent.save(&sid, &[]);
+                eprintln!("new session {sid} in {}", req.cwd.display());
+                agent.reply(&id, json!({"sessionId": sid}));
+            }
+            "session/load" | "session/resume" => {
+                let sid = if method == "session/load" {
+                    let req: acp::LoadSessionRequest =
+                        serde_json::from_value(params).expect("session/load params");
+                    req.session_id.0.to_string()
+                } else {
+                    let req: acp::ResumeSessionRequest =
+                        serde_json::from_value(params).expect("session/resume params");
+                    req.session_id.0.to_string()
+                };
+                match agent.history(&sid) {
+                    Some(h) => {
+                        if method == "session/load" {
+                            for (p, r) in &h {
+                                agent.update(&sid, json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": p}}));
+                                agent.say(&sid, r);
+                            }
+                        }
+                        eprintln!("{method} {sid}");
+                        agent.reply(&id, json!({}));
+                    }
+                    None => agent.error(&id, -32002, "session not found"),
+                }
+            }
+            "session/prompt" => {
+                let req: acp::PromptRequest =
+                    serde_json::from_value(params).expect("session/prompt params");
+                let sid = req.session_id.0.to_string();
+                let text: String = req
+                    .prompt
+                    .iter()
+                    .filter_map(|b| match b {
+                        acp::ContentBlock::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let cancel = agent.cancel_flag(&sid);
+                let agent = agent.clone();
+                std::thread::spawn(move || {
+                    let stop = agent.turn(&sid, &text, &cancel);
+                    agent.reply(&id, json!({"stopReason": stop}));
+                });
+            }
+            "session/cancel" => {
+                let req: acp::CancelNotification =
+                    serde_json::from_value(params).expect("session/cancel params");
+                if let Some(f) = agent.cancels.lock().unwrap().get(req.session_id.0.as_ref()) {
+                    f.store(true, Ordering::Relaxed);
+                }
+            }
+            _ if id.is_null() => {}
+            other => agent.error(&id, -32601, &format!("method not found: {other}")),
+        }
+    }
+}
+
+fn env_or(k: &str, d: &str) -> String {
+    std::env::var(k).unwrap_or_else(|_| d.to_string())
+}

@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::{AgentInfo, ExitInfo};
 use crate::decision::{Decision, DecisionAnswer};
+use crate::harness::Usage;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +84,21 @@ pub enum Event {
         session: Option<u64>,
         stream: OutputStream,
         line: String,
+        /// Streamed text that does not end a line yet (agent and thought
+        /// streams). Not written to the log; the complete line follows as a
+        /// non-partial event and replaces the pieces.
+        #[serde(default, skip_serializing_if = "is_false")]
+        partial: bool,
+    },
+    /// A prompt turn ended (ACP `session/prompt` returned).
+    SessionTurnEnded {
+        name: String,
+        session: u64,
+        /// ACP stop reason: end_turn, max_tokens, max_turn_requests, refusal,
+        /// cancelled; or "error" when the harness failed the turn.
+        stop_reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     /// The owner opened an interactive shell in the agent's sandbox.
     ShellOpened {
@@ -103,6 +119,10 @@ pub enum Event {
     },
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputStream {
@@ -110,6 +130,16 @@ pub enum OutputStream {
     Stderr,
     /// Lines the daemon writes (session started, shell opened, prompts).
     Daemon,
+    /// The agent's reply text (ACP agent message chunks, joined into lines).
+    Agent,
+    /// The agent's reasoning (ACP thought chunks).
+    Thought,
+    /// Tool calls and their status.
+    Tool,
+    /// The agent's plan entries.
+    Plan,
+    /// Usage reports (context window, cost).
+    Usage,
 }
 
 impl Event {
@@ -122,6 +152,7 @@ impl Event {
             Event::SessionStarted { .. }
             | Event::SessionExited { .. }
             | Event::SessionOutput { .. }
+            | Event::SessionTurnEnded { .. }
             | Event::ShellOpened { .. }
             | Event::ShellClosed { .. } => Topic::Session,
             Event::DecisionRequested { .. } | Event::DecisionResolved { .. } => Topic::Decision,
@@ -137,6 +168,7 @@ impl Event {
             | Event::SessionStarted { name, .. }
             | Event::SessionExited { name, .. }
             | Event::SessionOutput { name, .. }
+            | Event::SessionTurnEnded { name, .. }
             | Event::ShellOpened { name, .. }
             | Event::ShellClosed { name, .. } => Some(name),
             Event::DecisionRequested { decision } => Some(&decision.agent),

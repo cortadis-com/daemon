@@ -178,4 +178,8 @@ pub mod codes {
     pub const HARNESS_NOT_INSTALLED: i32 = -32018;
     /// The login service manager (launchctl, systemctl) refused.
     pub const SERVICE_FAILED: i32 = -32019;
+    /// The harness version is outside the supported matrix; the agent is paused.
+    pub const HARNESS_UNSUPPORTED_VERSION: i32 = -32020;
+    /// The harness broke the ACP contract (handshake failed, bad reply).
+    pub const HARNESS_ERROR: i32 = -32021;
 }

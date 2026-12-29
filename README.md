@@ -35,18 +35,41 @@ Tokens only ever go to the OS keychain.
 
 ## Agents
 
-Agents work like containers: `agent.create` makes one (nothing runs), `agent.run` starts its one session, `agent.stop`, `agent.restart`, `agent.rm`, `agent.list` (ps), `agent.logs` (with follow), `agent.prompt`, `agent.exec` (a command or a PTY shell in the agent's sandbox), `agent.join` / `agent.leave` (rooms), `agent.move` (machine binding).
+Agents work like containers: `agent.create` makes one (nothing runs), `agent.run` starts its one session, `agent.stop`, `agent.restart`, `agent.rm`, `agent.list` (ps), `agent.logs` (with follow), `agent.prompt`, `agent.exec` (a command or a PTY shell in the agent's sandbox), `agent.join` / `agent.leave` (rooms), `agent.move` (machine binding), `agent.cancel` (interrupt the turn).
 
 The spec is one type, `AgentSpec`, in the protocol crate. `FIELDS` lists every field with its CLI flag and description so the CLI and the terminal dashboard can expose all of them; `AgentPatch` changes any subset; `AgentSpec::validate` is the one place for validation.
 
-Until the ACP adapters land, a harness is a command started in the agent's workdir that reads prompts from stdin as JSON lines (`{"type":"prompt","text":"..."}`). Override or add harness commands in `daemon.toml`:
+## Harnesses over ACP
+
+The daemon is an ACP (Agent Client Protocol, agentclientprotocol.com) client. Each session starts the harness's ACP command in the agent's workdir and runs `initialize`, then `session/resume` or `session/load` to continue the agent's last harness session when the harness supports it (`agent.run` with `fresh: true` starts over), else `session/new`. Prompts go one turn at a time with `session/prompt`; prompts sent during a turn queue behind it. `agent.cancel` sends `session/cancel`.
+
+- `session/update` becomes session log lines and `session_output` events on the `agent`, `thought`, `tool`, `plan` and `usage` streams. Streamed text also arrives as `partial` events before its line is complete.
+- `session_turn_ended` carries the stop reason and the usage the harness reported (context window, cost, turns).
+- The daemon offers no file system or terminal capabilities; the harness does its own work inside the sandbox.
+
+| Harness | ACP command | Install |
+| --- | --- | --- |
+| Claude Code | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` |
+| Codex | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
+
+These shims moved from Zed's `@zed-industries/claude-code-acp` / `codex-acp` to the agentclientprotocol org. The other 18 harnesses are listed by `harness.list` and get adapters in #12; until then any ACP command can be set in `daemon.toml`:
 
 ```toml
 max_running = 4
 
-[harnesses.codex]
-command = ["codex"]
+[harnesses.gemini]
+command = ["gemini", "--experimental-acp"]
+# Replace the built-in version matrix for this harness.
+supported_versions = ">=0.20.0, <1.0.0"
 ```
+
+`harness.list` reports every known harness, installed or not: CLI path and version, whether the ACP command is installed and its version, where that version sits in the matrix, and an install link. With `probe: true` it also starts each ready harness briefly to read its capabilities and sign-in state (`auth/status`).
+
+Version matrix: each built-in shim has a supported range (Claude Code `>=0.100.0, <1.0.0`, Codex `>=2.0.0, <3.0.0`), checked against the version the harness reports in `initialize`, along with ACP protocol version 1. Outside it, the session stops before any prompt is sent and the agent goes to state `paused` with the reason in `paused`; restart policies leave it paused, and `agent.run` checks again.
+
+## Decisions
+
+When a harness asks for permission (`session/request_permission`), the session waits on a decision: `decision.list` shows what is waiting and `decision.answer` settles it with one of the harness's options (`allow`, `reject`, ...; each option's `description` is its ACP kind). The first answer wins; later ones get CONFLICT "already decided by X via Y". Unanswered decisions time out per the agent's `decisions.timeout_secs` and `decisions.on_timeout` (default: deny after an hour; permissions have no recommended option, so `recommended` also denies). `agent.cancel` and session exit resolve waiting decisions as cancelled. Every decision and answer is in the session log and goes out as `decision_requested` / `decision_resolved` events.
 
 ## Login service
 
@@ -64,5 +87,7 @@ The unit runs `cortadisd --service`, which waits for the instance lock instead o
 cargo test --workspace
 cargo build --release -p cortadisd && scripts/budget.sh
 ```
+
+Tests drive sessions against `crates/fake-acp-agent`, a scripted ACP agent built on demand by the test helpers (no model calls): prompts, streaming, permission requests answered, timed out and cancelled, cancel, resume, version drift.
 
 `scripts/budget.sh` checks the budgets CI enforces: binary under 20 MB, idle RSS under 15 MB, no wakeups while idle (Linux).
