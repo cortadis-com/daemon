@@ -15,9 +15,17 @@
 use serde::{Deserialize, Serialize};
 
 /// Highest protocol version this crate speaks.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: new enum variants (agent state and exit reason `paused`, output
+/// streams `agent` / `thought` / `tool` / `plan` / `usage`, turn and
+/// decision events), the `permissions` spec field, `harness.set`.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Lowest protocol version this crate still speaks.
-pub const MIN_PROTOCOL_VERSION: u32 = 1;
+///
+/// 2 as well: the daemon sends the version 2 shapes on every connection,
+/// and a version 1 client fails to decode the new enum variants, so it is
+/// told to upgrade at the handshake instead of breaking mid-stream.
+pub const MIN_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct HelloParams {
@@ -124,6 +132,22 @@ mod tests {
     #[test]
     fn older_client_still_served() {
         assert_eq!(negotiate(1, 2, 1, 5), Ok(2));
+    }
+
+    #[test]
+    fn current_range() {
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 2));
+        // A version 1 client (before paused states and ACP streams) is told to upgrade.
+        let e = negotiate(1, 1, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION).unwrap_err();
+        assert!(!e.daemon_too_old());
+        assert!(e.message().contains("upgrade the client"));
+        // And a client of this crate refuses a version 1 daemon.
+        let e = negotiate(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, 1, 1).unwrap_err();
+        assert!(e.daemon_too_old());
+        assert_eq!(
+            negotiate(1, 2, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION),
+            Ok(2)
+        );
     }
 
     #[test]

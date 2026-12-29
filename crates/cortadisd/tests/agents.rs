@@ -214,6 +214,7 @@ fn update_changes_every_field() {
         network: Network::Full,
         restart: RestartPolicy::UnlessStopped,
         idle_timeout_secs: 5,
+        permissions: Permissions::AutoEdits,
         env: BTreeMap::from([("X".into(), "1".into())]),
         mounts: vec![Mount {
             path: d.project("m"),

@@ -782,6 +782,15 @@ fn start(d: &Arc<Daemon>, g: &mut Inner, name: &str, queue: bool) -> Result<(), 
             ),
         ));
     }
+    if !d.harness_enabled(&e.spec.harness) {
+        return Err(RpcError::new(
+            codes::HARNESS_DISABLED,
+            format!(
+                "harness {} is disabled on this machine; turn it on with harness.set (cortadis harness enable {})",
+                e.spec.harness, e.spec.harness
+            ),
+        ));
+    }
     check_local(d, &e.spec)?;
     let workdir = resolve_workdir(d, &e.spec)?;
     if let Some((other, _)) = g.map.iter().find(|(n, o)| {
@@ -883,6 +892,7 @@ fn spawn_session(
         busy: false,
         queued_prompts: 0,
         usage: None,
+        mode: None,
     });
     let info = e.info();
     let start = session::Start {
@@ -893,6 +903,7 @@ fn spawn_session(
         supported: launch.supported.clone(),
         harness: e.spec.harness.clone(),
         decisions: e.spec.decisions.clone(),
+        permissions: e.spec.permissions,
         idle_secs: e.spec.idle_timeout_secs,
         wall_secs: e.spec.limits.wall_time_secs,
     };
@@ -927,6 +938,18 @@ pub(crate) fn with_session(d: &Daemon, name: &str, session: u64, f: impl FnOnce(
         e.info()
     };
     d.emit(Event::AgentUpdated { agent: info });
+}
+
+/// The permission mode recorded for the running session.
+pub(crate) fn get_session_mode(d: &Daemon, name: &str, session: u64) -> Option<String> {
+    let g = d.agents.lock();
+    g.map
+        .get(name)?
+        .session
+        .as_ref()
+        .filter(|s| s.id == session)?
+        .mode
+        .clone()
 }
 
 /// The harness session is open; remember it so the next run resumes it.

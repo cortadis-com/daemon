@@ -182,4 +182,6 @@ pub mod codes {
     pub const HARNESS_UNSUPPORTED_VERSION: i32 = -32020;
     /// The harness broke the ACP contract (handshake failed, bad reply).
     pub const HARNESS_ERROR: i32 = -32021;
+    /// The harness is turned off (`harness.set` with `enabled: false`).
+    pub const HARNESS_DISABLED: i32 = -32022;
 }

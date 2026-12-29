@@ -63,9 +63,25 @@ command = ["gemini", "--experimental-acp"]
 supported_versions = ">=0.20.0, <1.0.0"
 ```
 
-`harness.list` reports every known harness, installed or not: CLI path and version, whether the ACP command is installed and its version, where that version sits in the matrix, and an install link. With `probe: true` it also starts each ready harness briefly to read its capabilities and sign-in state (`auth/status`).
+`harness.set` turns a harness off or on (`enabled`), written to `daemon.toml` as `[harnesses.<name>] enabled = false` with the rest of the file kept; `agent.run` on a disabled harness answers `HARNESS_DISABLED`.
+
+`harness.list` reports every known harness, installed or not, and whether it is enabled: CLI path and version, whether the ACP command is installed and its version, where that version sits in the matrix, and an install link. With `probe: true` it also starts each ready harness briefly to read its capabilities and sign-in state (`auth/status`).
+
+Local API protocol: version 2 (minimum 2). Version 1 clients predate the `paused` state and the ACP output streams and cannot decode them, so the handshake tells them to upgrade.
 
 Version matrix: each built-in shim has a supported range (Claude Code `>=0.100.0, <1.0.0`, Codex `>=2.0.0, <3.0.0`), checked against the version the harness reports in `initialize`, along with ACP protocol version 1. Outside it, the session stops before any prompt is sent and the agent goes to state `paused` with the reason in `paused`; restart policies leave it paused, and `agent.run` checks again.
+
+## Permission modes
+
+The spec's `permissions` (`ask`, `auto-edits`, `auto`; default `ask`) decides which tool calls become decisions. When a session opens (new or resumed), the daemon sets the harness's own permission mode to match, through the harness's `mode` session config option (`session/set_config_option`) or else its session modes (`session/set_mode`). Without this the shims follow the machine's local settings: Claude Code's shim starts in the user's `defaultMode` (often `auto`, where Claude's own reviewer decides) and Codex's in `agent` (auto review), so `session/request_permission` never reaches the daemon.
+
+| `permissions` | Claude Code (`claude-agent-acp`) | Codex (`codex-acp`) |
+| --- | --- | --- |
+| `ask` | `default` | `read-only` |
+| `auto-edits` | `acceptEdits` | `workspace-write` |
+| `auto` | `bypassPermissions` (else `auto`) | `agent-full-access` (else `agent`) |
+
+The mode in effect is `session.mode` in `agent.get`, and mode changes are in the session log. If the harness refuses the mode, the session stops before any prompt (fail closed). A harness with no modes, or none of these ids, keeps its own and the log says so. Allow rules in the harness's local settings (e.g. Claude Code `permissions.allow`) still apply in `ask`.
 
 ## Decisions
 

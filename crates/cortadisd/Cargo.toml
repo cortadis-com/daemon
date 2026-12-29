@@ -15,6 +15,7 @@ serde_json.workspace = true
 agent-client-protocol-schema.workspace = true
 log = { version = "0.4", features = ["std"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "serde", "display"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tokio = { version = "1.55", default-features = false, features = ["rt", "net", "io-util", "sync", "macros", "signal", "time", "process"] }
 
 [target.'cfg(unix)'.dependencies]
