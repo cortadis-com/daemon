@@ -4,7 +4,8 @@
 //! becomes an approval card in the room, approving it there settles the
 //! decision, and the done line goes back. Then the socket drops, a request
 //! queues while the daemon is away, and the reconnect delivers it once and
-//! nothing twice.
+//! nothing twice. Then listening: plain room messages are heard, framed as
+//! not addressed, batched and debounced; the agent replies or passes.
 
 #![cfg(unix)]
 
@@ -13,8 +14,10 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use cortadis_daemon_protocol::agent::{AgentSpec, CreateParams, PromptParams, TrustAction};
-use cortadis_daemon_protocol::methods::{AgentCreate, AgentPrompt};
+use cortadis_daemon_protocol::agent::{
+    AgentSpec, CreateParams, Listen, NameParams, PromptParams, TrustAction,
+};
+use cortadis_daemon_protocol::methods::{AgentCancel, AgentCreate, AgentGet, AgentPrompt};
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineServerFrame};
 use rtp::{AgentId, MachineId, MessageId, PersonId, RequestId, RoomId};
@@ -156,6 +159,11 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
             (200, json!({"rooms": [{"id": f.room, "name": "eng"}]}))
         }
         ("POST", ["requests", _]) if agent => (200, json!({"ok": true})),
+        // Cortadis's `pass` in a leads room: there is no thread to give up.
+        ("POST", ["", "mcp"]) if agent && body["params"]["name"] == "pass" => (
+            200,
+            json!({"jsonrpc": "2.0", "id": body["id"], "error": {"code": -32602, "message": "this room takes turns by leads"}}),
+        ),
         // Cortadis's MCP endpoint: says who called.
         ("POST", ["", "mcp"]) if agent => (
             200,
@@ -602,4 +610,320 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// A text message in #eng, pushed to the agent's socket. `from` None is a
+/// new person; `origin` is how the server sees the sender.
+fn say(
+    shared: &Shared,
+    agent: &str,
+    from: Option<&str>,
+    handle: &str,
+    words: &str,
+    mentions: &[&str],
+    origin: &str,
+) -> String {
+    let (room, seq, person) = {
+        let mut f = shared.lock().unwrap();
+        f.seq += 1;
+        (f.room.clone(), f.seq, f.person_id.clone())
+    };
+    let id = MessageId::new().to_string();
+    let agent_id: AgentId = agent.parse().unwrap();
+    let mut frame = wire::scope(
+        json!({"op": "event", "message": {
+            "v": 1, "id": id, "room": room,
+            "from": from.map(str::to_string).unwrap_or(person), "from_handle": handle,
+            "type": "text", "trust": "connected", "mentions": mentions,
+            "seq": seq, "at": "2026-12-28T09:01:00Z", "summary": words,
+            "body": {"text": words},
+        }}),
+        &agent_id,
+    );
+    frame[wire::ORIGIN_KEY] = json!(origin);
+    push(shared, frame);
+    id
+}
+
+fn agent_log(d: &TestDaemon) -> String {
+    std::fs::read_to_string(d.home.0.join("logs/agents/rev.log")).unwrap_or_default()
+}
+
+fn posts(shared: &Shared) -> Vec<String> {
+    let room = shared.lock().unwrap().room.clone();
+    calls(shared, "POST", &format!("/v1/rooms/{room}/messages"))
+        .iter()
+        .map(|b| b["body"]["text"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+/// Wait until the session has ended `n` turns.
+fn turns_ended(d: &TestDaemon, n: usize) -> String {
+    wait_for(30, || {
+        let log = agent_log(d);
+        (log.matches("-- turn ended").count() >= n).then_some(log)
+    })
+}
+
+/// Longer than the debounce, to show nothing more happens.
+fn settle() {
+    std::thread::sleep(cortadisd::link::DEBOUNCE + std::time::Duration::from_millis(1500));
+}
+
+#[test]
+fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
+    let (shared, d, agent) = linked(|_| {});
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "first, some context",
+        &[],
+        "owner",
+    );
+    say(
+        &shared,
+        &agent,
+        None,
+        "@bob",
+        "anyone know why CI is red",
+        &[],
+        "org",
+    );
+    let reply = wait_for(30, || {
+        posts(&shared).into_iter().find(|t| t.starts_with("echo: "))
+    });
+    // One prompt for both (debounced), framed as not addressed, least
+    // trusted origin first, with the pass instructions.
+    let log = agent_log(&d);
+    assert_eq!(log.matches("> [@ada, @bob]").count(), 1, "{log}");
+    assert!(
+        log.contains("New messages in #eng, not addressed to you:"),
+        "{log}"
+    );
+    assert!(log.contains("@bob: anyone know why CI is red"), "{log}");
+    assert!(log.contains("call the cortadis `pass` tool"), "{log}");
+    assert!(log.contains("reply with exactly PASS"), "{log}");
+    assert!(reply.contains("anyone know why CI is red"), "{reply}");
+    // No working status for a heard message.
+    assert!(frames(&shared, "typing").is_empty());
+
+    // The next one alone, with the earlier ones as context.
+    say(&shared, &agent, None, "@ada", "thanks all", &[], "owner");
+    turns_ended(&d, 2);
+    let log = agent_log(&d);
+    assert!(
+        log.contains("thanks all\n\n(@ada said this in #eng, not addressed to you.)"),
+        "{log}"
+    );
+    assert!(
+        log.contains("Earlier in #eng, oldest first:\n@ada: first, some context\n@bob: anyone know why CI is red"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_pass_posts_nothing() {
+    let (shared, d, agent) = linked(|_| {});
+    // Through the `pass` tool: the proxy forwards it, answers it as passed
+    // although the leads room had no thread to give up, and the turn posts
+    // nothing.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "pass on this one",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 1);
+    assert!(log.contains("-- pass: rev passed in eng"), "{log}");
+    assert!(
+        log.contains("mcp: http 200") || log.contains("mcp: stdio"),
+        "{log}"
+    );
+    assert!(log.contains("Passed. Nothing is posted"), "{log}");
+    assert!(log.contains("-- passed in #eng: nothing posted"), "{log}");
+    let mcp = calls(&shared, "POST", "/mcp");
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(mcp[0]["params"]["name"], "pass");
+
+    // Through the sentinel, for harnesses without tools.
+    say(&shared, &agent, None, "@ada", "reply PASS", &[], "owner");
+    let log = turns_ended(&d, 2);
+    assert_eq!(
+        log.matches("-- passed in #eng: nothing posted").count(),
+        2,
+        "{log}"
+    );
+    settle();
+    assert!(posts(&shared).is_empty(), "{:?}", posts(&shared));
+}
+
+#[test]
+fn messages_during_a_turn_become_one_prompt_when_it_ends() {
+    let (shared, d, agent) = linked(|_| {});
+    d.client()
+        .call::<AgentPrompt>(&PromptParams {
+            name: "rev".into(),
+            text: "slow".into(),
+            queue: true,
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for(30, || {
+        d.client()
+            .call::<AgentGet>(&NameParams { name: "rev".into() })
+            .ok()
+            .and_then(|i| i.session)
+            .is_some_and(|s| s.busy)
+            .then_some(())
+    });
+    for w in ["one", "two", "three"] {
+        say(&shared, &agent, None, "@ada", w, &[], "owner");
+    }
+    settle();
+    // Still mid-turn: nothing heard yet.
+    assert!(
+        !agent_log(&d).contains("not addressed"),
+        "{}",
+        agent_log(&d)
+    );
+    d.client()
+        .call::<AgentCancel>(&NameParams { name: "rev".into() })
+        .unwrap();
+    let log = turns_ended(&d, 2);
+    assert_eq!(log.matches("> [@ada] New messages").count(), 1, "{log}");
+    assert!(log.contains("@ada: one\n@ada: two\n@ada: three"), "{log}");
+    wait_for(10, || {
+        posts(&shared).into_iter().find(|t| t.starts_with("echo: "))
+    });
+}
+
+#[test]
+fn own_messages_are_ignored_and_agent_loops_are_capped() {
+    let (shared, d, agent) = linked(|_| {});
+    let other = AgentId::new().to_string();
+    // The agent's own message: context, never a prompt.
+    say(
+        &shared,
+        &agent,
+        Some(&agent),
+        "@ada/rev",
+        "my own words",
+        &[],
+        "owner",
+    );
+    // Four agent messages in a row (its own counts): only two more are heard.
+    for w in ["bot one", "bot two", "bot three"] {
+        say(&shared, &agent, Some(&other), "@zed/bot", w, &[], "owner");
+    }
+    let log = turns_ended(&d, 1);
+    assert_eq!(log.matches("> [@zed/bot] New messages").count(), 1, "{log}");
+    assert!(
+        log.contains("@zed/bot: bot one\n@zed/bot: bot two"),
+        "{log}"
+    );
+    assert!(!log.contains("@zed/bot: bot three"), "{log}");
+    assert!(!log.contains("] my own words"), "{log}");
+    assert!(log.contains("@ada/rev (you): my own words"), "{log}");
+
+    // A mention from an agent still arrives.
+    say(
+        &shared,
+        &agent,
+        Some(&other),
+        "@zed/bot",
+        "over to you",
+        &[&agent],
+        "owner",
+    );
+    let log = turns_ended(&d, 2);
+    assert!(
+        log.contains("over to you\n\n(@zed/bot mentioned you in #eng."),
+        "{log}"
+    );
+
+    // A person speaks: agents are heard again.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "people are back",
+        &[],
+        "owner",
+    );
+    say(
+        &shared,
+        &agent,
+        Some(&other),
+        "@zed/bot",
+        "bot four",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 3);
+    assert!(
+        log.contains("@ada: people are back\n@zed/bot: bot four"),
+        "{log}"
+    );
+}
+
+#[test]
+fn listen_mentions_keeps_the_old_behavior() {
+    let (shared, d, agent) = linked(|s| s.listen = Listen::Mentions);
+    say(&shared, &agent, None, "@ada", "chatter", &[], "owner");
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "rev, a question",
+        &[&agent],
+        "owner",
+    );
+    let log = turns_ended(&d, 1);
+    assert!(log.contains("> [@ada] rev, a question"), "{log}");
+    settle();
+    let log = agent_log(&d);
+    assert!(!log.contains("not addressed"), "{log}");
+    assert_eq!(log.matches("-- turn ended").count(), 1, "{log}");
+    assert_eq!(posts(&shared).len(), 1);
+}
+
+#[test]
+fn heard_messages_from_outside_go_through_the_trust_policy() {
+    let (shared, d, agent) = linked(|s| s.trust.outside = TrustAction::Deny);
+    say(
+        &shared,
+        &agent,
+        None,
+        "@eve",
+        "hello from outside",
+        &[],
+        "outside",
+    );
+    wait_for(30, || {
+        agent_log(&d)
+            .contains("-- trust: refused a prompt from @eve (outside)")
+            .then_some(())
+    });
+    // An owner message in the same batch would not launder it: alone or
+    // together, the least trusted sender decides. Nothing is posted.
+    say(&shared, &agent, None, "@eve", "again", &[], "outside");
+    say(&shared, &agent, None, "@ada", "me too", &[], "owner");
+    wait_for(30, || {
+        (agent_log(&d)
+            .matches("-- trust: refused a prompt from @eve, @ada (outside)")
+            .count()
+            == 1)
+            .then_some(())
+    });
+    settle();
+    let log = agent_log(&d);
+    assert!(!log.contains("> [@eve]"), "{log}");
+    assert!(posts(&shared).is_empty(), "{:?}", posts(&shared));
 }
