@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, AgentPatch, AgentSpec, AgentState, ExitInfo, ExitReason, LogsResult, RestartPolicy,
-    RunParams, SessionInfo, SpecError, WorktreeMode,
+    AgentInfo, AgentPatch, AgentSpec, AgentState, ExitInfo, ExitReason, Isolation, LogsResult,
+    RestartPolicy, RunParams, SessionInfo, SpecError, WorktreeMode,
 };
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
@@ -59,6 +59,9 @@ struct Entry {
     harness_session: Option<String>,
     /// The next run starts a new harness session.
     fresh_next: bool,
+    /// The next session runs at isolation vm whatever the spec says: a
+    /// request whose trust policy needs tier 2 started it.
+    vm_next: bool,
 }
 
 impl Entry {
@@ -80,6 +83,7 @@ impl Entry {
             paused: None,
             harness_session: None,
             fresh_next: false,
+            vm_next: false,
         }
     }
 
@@ -212,14 +216,25 @@ impl Agents {
     }
 
     /// Spec and workdir for `agent.exec`, plus the running session's workdir if any.
+    /// A shell joins the running session's sandbox: a session raised to
+    /// isolation vm by the trust policy takes its shells along.
     pub fn exec_target(&self, d: &Daemon, name: &str) -> Result<(AgentSpec, String), RpcError> {
         let g = self.lock();
         let e = g.map.get(name).ok_or_else(|| not_found(name))?;
+        let mut spec = e.spec.clone();
         let workdir = match &e.session {
-            Some(s) => s.workdir.clone(),
+            Some(s) => {
+                if s.sandbox
+                    .as_ref()
+                    .is_some_and(|b| b.isolation == Isolation::Vm)
+                {
+                    spec.isolation = Isolation::Vm;
+                }
+                s.workdir.clone()
+            }
             None => resolve_workdir(d, &e.spec)?,
         };
-        Ok((e.spec.clone(), workdir))
+        Ok((spec, workdir))
     }
 
     pub fn shell_delta(&self, d: &Daemon, name: &str, delta: i32) {
@@ -643,6 +658,64 @@ pub fn prompt(
     d.agents.info(name)
 }
 
+/// A prompt that must run at isolation vm (trust action `vm`). Delivered
+/// to a running tier 2 session; starts the next session at tier 2 when none
+/// is running; refused while a lower tier session runs.
+pub fn prompt_tier2(
+    d: &Arc<Daemon>,
+    name: &str,
+    text: String,
+    queue: bool,
+    why: &str,
+) -> Result<AgentInfo, RpcError> {
+    {
+        let mut g = d.agents.lock();
+        let e = g.map.get_mut(name).ok_or_else(|| not_found(name))?;
+        if e.spec.isolation == Isolation::Vm {
+            drop(g);
+            return prompt(d, name, text, queue);
+        }
+        match e.state {
+            AgentState::Running => {
+                let tier = e
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.sandbox.as_ref())
+                    .map(|b| b.isolation)
+                    .unwrap_or(e.spec.isolation);
+                if tier != Isolation::Vm {
+                    return Err(err(
+                        codes::CONFLICT,
+                        format!(
+                            "{why}, and {name}'s current session runs at isolation {tier}; resend once it ends (or stop it), or set isolation vm"
+                        ),
+                    ));
+                }
+                if let Some(ctl) = &e.ctl {
+                    let _ = ctl.send(Ctl::Prompt(text));
+                }
+            }
+            AgentState::Queued => {
+                e.vm_next = true;
+                e.pending_prompts.push(text);
+            }
+            _ => {
+                e.vm_next = true;
+                e.pending_prompts.push(text);
+                e.restart_gen += 1;
+                if let Err(er) = start(d, &mut g, name, queue) {
+                    if let Some(e) = g.map.get_mut(name) {
+                        e.pending_prompts.clear();
+                        e.vm_next = false;
+                    }
+                    return Err(er);
+                }
+            }
+        }
+    }
+    d.agents.info(name)
+}
+
 pub async fn stop(d: &Arc<Daemon>, name: &str) -> Result<AgentInfo, RpcError> {
     let wait = {
         let mut g = d.agents.lock();
@@ -857,7 +930,17 @@ fn spawn_session(
     let e = g.map.get_mut(name).expect("caller checked");
     let launch = harness::launch(&d.config, &e.spec.harness)?;
     let mut argv = launch.command.clone();
-    match sandbox::resolve(&argv[0], &e.spec) {
+    let mut spec = e.spec.clone();
+    if e.vm_next {
+        spec.isolation = Isolation::Vm;
+    }
+    // In a container the harness comes from the runner image, not the host.
+    let resolved = if spec.isolation == Isolation::Vm {
+        Some(argv[0].clone())
+    } else {
+        sandbox::resolve(&argv[0], &spec)
+    };
+    match resolved {
         Some(p) => argv[0] = p,
         None => {
             return Err(RpcError::new(
@@ -875,7 +958,7 @@ fn spawn_session(
         mut cmd,
         guard,
         info: sandbox_info,
-    } = sandbox::command(d, &e.spec, &workdir, argv)?;
+    } = sandbox::command(d, &spec, &workdir, argv, &sandbox::Opts::default())?;
     cmd.env("CORTADIS_SESSION", session.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -937,6 +1020,12 @@ fn spawn_session(
         permissions: e.spec.permissions,
         idle_secs: e.spec.idle_timeout_secs,
         wall_secs: e.spec.limits.wall_time_secs,
+        // A first tier 2 start may build the runner image.
+        setup_secs: if spec.isolation == Isolation::Vm {
+            900
+        } else {
+            120
+        },
         sandbox: guard,
     };
     g.queue.retain(|n| n != name);
@@ -1034,6 +1123,7 @@ pub(crate) fn finish(d: &Arc<Daemon>, name: &str, exit: ExitInfo, paused: Option
         }
         e.session = None;
         e.ctl = None;
+        e.vm_next = false;
         e.state = match exit.reason {
             ExitReason::Exited | ExitReason::Crashed => AgentState::Exited,
             ExitReason::Paused => AgentState::Paused,

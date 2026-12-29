@@ -34,6 +34,28 @@ pub enum Isolation {
     Vm,
 }
 
+/// What runs an `isolation = vm` agent (tier 2). `auto` picks the first
+/// available backend for the machine and the spec's network mode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum VmBackend {
+    #[default]
+    Auto,
+    /// Apple's `container` CLI (macOS 26): one lightweight VM per container.
+    Apple,
+    /// Docker Desktop's microVM sandboxes (`docker sandbox`).
+    DockerSandbox,
+    /// A hardened Docker (or OrbStack) container.
+    Docker,
+    /// Docker with the gVisor runtime (`runsc`), Linux.
+    Gvisor,
+    /// Docker with a Kata Containers runtime, Linux.
+    Kata,
+    /// Firecracker microVM, Linux. Refused for now: it cannot share the
+    /// agent's folder with the host.
+    Firecracker,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Network {
@@ -94,6 +116,15 @@ macro_rules! kebab_enum {
 
 kebab_enum!(WorktreeMode { Off = "off", Auto = "auto" });
 kebab_enum!(Isolation { None = "none", Process = "process", Vm = "vm" });
+kebab_enum!(VmBackend {
+    Auto = "auto",
+    Apple = "apple",
+    DockerSandbox = "docker-sandbox",
+    Docker = "docker",
+    Gvisor = "gvisor",
+    Kata = "kata",
+    Firecracker = "firecracker",
+});
 kebab_enum!(Network { None = "none", Allowlist = "allowlist", Full = "full" });
 kebab_enum!(RestartPolicy { No = "no", OnFailure = "on-failure", UnlessStopped = "unless-stopped" });
 /// What happens when a decision is not answered by its deadline.
@@ -259,6 +290,9 @@ pub struct AgentSpec {
     pub worktree: WorktreeMode,
     #[serde(default)]
     pub isolation: Isolation,
+    /// Which tier 2 backend runs the agent with `isolation = vm`.
+    #[serde(default)]
+    pub vm_backend: VmBackend,
     #[serde(default)]
     pub network: Network,
     /// Hosts reachable with `network = allowlist`, on top of the harness's
@@ -298,6 +332,7 @@ impl AgentSpec {
             rooms: Vec::new(),
             worktree: WorktreeMode::default(),
             isolation: Isolation::default(),
+            vm_backend: VmBackend::default(),
             network: Network::default(),
             network_allow: Vec::new(),
             restart: RestartPolicy::default(),
@@ -394,6 +429,7 @@ impl AgentSpec {
         set!(rooms);
         set!(worktree);
         set!(isolation);
+        set!(vm_backend);
         set!(network);
         set!(network_allow);
         set!(restart);
@@ -479,6 +515,8 @@ pub struct AgentPatch {
     pub worktree: Option<WorktreeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<Isolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_backend: Option<VmBackend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -704,6 +742,15 @@ pub const FIELDS: &[FieldInfo] = &[
     ),
     choice(
         f(
+            "vm_backend",
+            "vm-backend",
+            K::Choice,
+            "Backend for isolation vm: auto, apple (macOS container), docker-sandbox, docker, gvisor, kata or firecracker",
+        ),
+        VmBackend::CHOICES,
+    ),
+    choice(
+        f(
             "network",
             "network",
             K::Choice,
@@ -907,8 +954,17 @@ pub struct SessionInfo {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SandboxInfo {
     pub isolation: Isolation,
-    /// How it is enforced: `seatbelt`, `landlock`, `bubblewrap`, or `none`.
+    /// How it is enforced: `seatbelt`, `landlock`, `bubblewrap`, `none`,
+    /// or for `vm`: `apple-container`, `docker-sandbox`, `docker`,
+    /// `docker+runsc` (gVisor), `docker+kata`.
     pub backend: String,
+    /// The container or VM the process runs in (`isolation = vm`). A
+    /// session and its `exec` shells share it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The runner image (`isolation = vm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub network: Network,
     /// The daemon's allowlist proxy port (`network = allowlist`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1089,6 +1145,7 @@ mod tests {
             s.rooms = vec!["#b".into(), "#c".into()];
             s.worktree = WorktreeMode::Auto;
             s.isolation = Isolation::Vm;
+            s.vm_backend = VmBackend::Docker;
             s.network = Network::Full;
             s.network_allow = vec!["example.com".into()];
             s.restart = RestartPolicy::UnlessStopped;

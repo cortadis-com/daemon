@@ -4,9 +4,10 @@
 //! prompts (and prompts with no origin) follow `trust.owner`, org members
 //! `trust.org`, everyone else `trust.outside`. `process` delivers the prompt,
 //! `approval` first puts a trust decision in the decision queue and
-//! delivers only on "allow", `deny` refuses, and `vm` needs the agent to run
-//! at tier 2 (cortadis-com/daemon#19). Room delivery (#6) calls [`prompt`]
-//! with the sender's origin.
+//! delivers only on "allow", `deny` refuses, and `vm` runs the prompt at
+//! tier 2: in the agent's running tier 2 session, or in a new session at
+//! isolation vm when none runs (refused while a tier 1 session runs).
+//! Room delivery (#6) calls [`prompt`] with the sender's origin.
 
 use std::sync::Arc;
 
@@ -49,17 +50,26 @@ pub fn prompt(
         .unwrap_or_else(|| origin.as_str().to_string());
     match action(&info.spec.trust, origin) {
         TrustAction::Process => agents::prompt(d, name, text, queue),
-        TrustAction::Vm if info.spec.isolation == Isolation::Vm => {
-            agents::prompt(d, name, text, queue)
+        TrustAction::Vm => {
+            if info.spec.isolation != Isolation::Vm {
+                session_log(
+                    d,
+                    name,
+                    None,
+                    OutputStream::Daemon,
+                    &format!("-- trust: a prompt from {who} ({origin}) runs at isolation vm"),
+                );
+            }
+            agents::prompt_tier2(
+                d,
+                name,
+                text,
+                queue,
+                &format!(
+                    "{name}'s trust policy runs requests from {origin} at isolation vm (tier 2)"
+                ),
+            )
         }
-        TrustAction::Vm => Err(RpcError::new(
-            codes::UNSUPPORTED,
-            format!(
-                "{name}'s trust policy runs requests from {origin} at isolation vm (tier 2), and {name} uses isolation {}; tier 2 is {}",
-                info.spec.isolation,
-                crate::sandbox::TIER2_ISSUE
-            ),
-        )),
         TrustAction::Deny => {
             session_log(
                 d,

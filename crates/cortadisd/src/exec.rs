@@ -63,14 +63,23 @@ mod unix {
         p: ExecParams,
     ) -> Result<(ExecStarted, ExecHandle), RpcError> {
         let (spec, workdir) = d.agents.exec_target(d, &p.name)?;
-        let argv = if p.command.is_empty() {
-            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
-        } else {
+        let vm = spec.isolation == cortadis_daemon_protocol::agent::Isolation::Vm;
+        let argv = if !p.command.is_empty() {
             p.command.clone()
+        } else if vm {
+            // The runner image's shell, not the host's.
+            vec!["/bin/bash".into()]
+        } else {
+            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
         };
         let shown = argv.join(" ");
         let mut argv = argv;
-        match sandbox::resolve(&argv[0], &spec) {
+        let resolved = if vm {
+            Some(argv[0].clone())
+        } else {
+            sandbox::resolve(&argv[0], &spec)
+        };
+        match resolved {
             Some(p) => argv[0] = p,
             None => {
                 return Err(RpcError::new(
@@ -84,7 +93,17 @@ mod unix {
             mut cmd,
             guard,
             info: sandbox_info,
-        } = sandbox::command(d, &spec, &workdir, &argv)?;
+        } = {
+            let mut env_keys: Vec<String> = p.env.keys().cloned().collect();
+            if p.tty {
+                env_keys.push("TERM".into());
+            }
+            let opts = sandbox::Opts {
+                tty: p.tty,
+                env_keys,
+            };
+            sandbox::command(d, &spec, &workdir, &argv, &opts)?
+        };
         cmd.env("CORTADIS_EXEC", exec_id.to_string())
             .envs(&p.env)
             .kill_on_drop(true);

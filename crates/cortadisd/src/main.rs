@@ -38,6 +38,10 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some(sandbox::linux::HELPER_ARG) {
         sandbox::linux::helper_main(&args[1..]);
     }
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some(sandbox::vm::HELPER_ARG) {
+        sandbox::vm::helper_main(&args[1..]);
+    }
     let mut in_service = false;
     match args.first().map(String::as_str) {
         None => {}
