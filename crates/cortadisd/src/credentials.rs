@@ -23,6 +23,8 @@ fn builtin_env(harness: &str) -> Option<&'static str> {
         // An OpenAI API key; codex-acp offers it as an auth method and
         // `codex` reads it for non-interactive runs.
         "codex" => Some("CODEX_API_KEY"),
+        // pi reads each provider's own key; Anthropic's is the one stored.
+        "pi" => Some("ANTHROPIC_API_KEY"),
         _ => None,
     }
 }
@@ -34,7 +36,26 @@ fn alternatives(harness: &str) -> &'static [&'static str] {
     match harness {
         "claude-code" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
         "codex" => &["OPENAI_API_KEY"],
+        "pi" => &[
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "MISTRAL_API_KEY",
+            "GROQ_API_KEY",
+            "XAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+        ],
         _ => &[],
+    }
+}
+
+/// A sign-in file the harness keeps in its own (sandbox-writable) state,
+/// relative to HOME: when it exists, no stored token is needed.
+fn state_sign_in(harness: &str) -> Option<&'static str> {
+    match harness {
+        // `pi /login` and saved API keys.
+        "pi" => Some(".pi/agent/auth.json"),
+        _ => None,
     }
 }
 
@@ -51,7 +72,7 @@ pub fn token_env(config: &Config, harness: &str) -> Option<String> {
 /// Every token variable, so sandboxed processes never inherit one from the
 /// daemon's own environment.
 pub fn all_envs(config: &Config) -> Vec<String> {
-    let mut v: Vec<String> = ["claude-code", "codex"]
+    let mut v: Vec<String> = ["claude-code", "codex", "pi"]
         .iter()
         .flat_map(|h| {
             builtin_env(h)
@@ -76,6 +97,7 @@ pub fn hint(harness: &str) -> String {
     match harness {
         "claude-code" => "run `claude setup-token`, then `cortadis harness login claude-code` and paste the token".into(),
         "codex" => "create an API key at https://platform.openai.com/api-keys, then run `cortadis harness login codex` and paste it".into(),
+        "pi" => "sign in with `pi` (`/login`, kept in ~/.pi/agent/auth.json), or run `cortadis harness login pi` and paste an Anthropic API key".into(),
         other => format!("run `cortadis harness login {other}` and paste the token"),
     }
 }
@@ -152,7 +174,14 @@ pub fn for_session(d: &Daemon, spec: &AgentSpec) -> Result<Option<(String, Strin
     {
         return Ok(None);
     }
-    match d.secrets.get(&key(&spec.harness)).map_err(keychain_err)? {
+    let token = d.secrets.get(&key(&spec.harness)).map_err(keychain_err)?;
+    if token.is_none()
+        && let Some(rel) = state_sign_in(&spec.harness)
+        && std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&h).join(rel).is_file())
+    {
+        return Ok(None);
+    }
+    match token {
         Some(token) => {
             d.redact.add(&token);
             Ok(Some((var, token)))

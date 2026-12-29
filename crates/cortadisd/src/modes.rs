@@ -15,6 +15,12 @@
 //!   `workspace-write` (edits in the workspace run), `agent` (Codex's auto
 //!   reviewer, its default), `agent-full-access` (approval `never`).
 
+//!
+//! pi's adapters offer thinking levels as modes, not permission modes, so
+//! none of these match. `pi-acpinator` takes its approval level from
+//! `PI_ACPINATOR_APPROVAL` instead (see [`harness_env`]); `pi-acp` has no
+//! approvals at all (pi runs its tools without asking).
+
 use agent_client_protocol_schema::v1 as acp;
 use cortadis_daemon_protocol::agent::Permissions;
 use serde_json::Value;
@@ -27,6 +33,23 @@ pub fn candidates(p: Permissions) -> &'static [&'static str] {
         // Bypass first; a harness whose policy turns bypass off still has
         // its own reviewer, which asks no one either.
         Permissions::Auto => &["bypassPermissions", "agent-full-access", "auto", "agent"],
+    }
+}
+
+/// Environment that sets a harness's permission level when it takes it
+/// from the environment rather than as an ACP mode. The spec's own `env`
+/// wins.
+pub fn harness_env(harness: &str, p: Permissions) -> Vec<(&'static str, &'static str)> {
+    match harness {
+        "pi" => vec![(
+            "PI_ACPINATOR_APPROVAL",
+            match p {
+                Permissions::Ask => "all",
+                Permissions::AutoEdits => "mutating",
+                Permissions::Auto => "off",
+            },
+        )],
+        _ => Vec::new(),
     }
 }
 

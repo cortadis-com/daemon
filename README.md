@@ -52,8 +52,9 @@ The daemon is an ACP (Agent Client Protocol, agentclientprotocol.com) client. Ea
 | --- | --- | --- |
 | Claude Code | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp` |
 | Codex | `codex-acp` | `npm install -g @agentclientprotocol/codex-acp` |
+| pi | `pi-acp`, else `pi-acpinator` | `npm install -g pi-acp` (or `pi-acpinator`); needs `pi` on PATH |
 
-These shims moved from Zed's `@zed-industries/claude-code-acp` / `codex-acp` to the agentclientprotocol org. The other 18 harnesses are listed by `harness.list` and get adapters in #12; until then any ACP command can be set in `daemon.toml`:
+These shims moved from Zed's `@zed-industries/claude-code-acp` / `codex-acp` to the agentclientprotocol org. pi is supported when either of its community adapters is installed (`pi-acp` first). In the tier 1 sandbox pi may write `~/.pi` (its agent folder and the adapters' state; `~/.pi/agent/extensions` stays read only) and reach its built-in providers (Anthropic, OpenAI, Gemini, OpenRouter) and pi.dev. It signs in with its own `~/.pi/agent/auth.json` when that exists, else with a key stored by `cortadis harness login pi` (passed as `ANTHROPIC_API_KEY`) or a provider key in the spec's `env`. pi's adapters offer thinking levels, not permission modes: the spec's `permissions` reaches `pi-acpinator` as `PI_ACPINATOR_APPROVAL` (`ask` = `all`, `auto-edits` = `mutating`, `auto` = `off`), and `pi-acp` never asks. The other 17 harnesses are listed by `harness.list` and get adapters in #12; until then any ACP command can be set in `daemon.toml`:
 
 ```toml
 max_running = 4
