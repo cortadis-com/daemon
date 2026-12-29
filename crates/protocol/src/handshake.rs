@@ -33,13 +33,15 @@ use serde::{Deserialize, Serialize};
 /// name the topic, so older clients never see them), `turn` on
 /// `session_turn_ended`, `acp_tool_call` in permission decisions' `extra`,
 /// and the error code `NOT_DRIVER`. Additive.
-pub const PROTOCOL_VERSION: u32 = 5;
+///
+/// 6: `notes` in `AgentInfo`. Additive.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Lowest protocol version this crate still speaks.
 ///
 /// 2: the daemon sends the version 2 shapes on every connection, and a
 /// version 1 client fails to decode the new enum variants, so it is told
 /// to upgrade at the handshake instead of breaking mid-stream. Versions 3
-/// to 5 only add fields and methods, which version 2 clients skip.
+/// to 6 only add fields and methods, which version 2 clients skip.
 pub const MIN_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -151,7 +153,7 @@ mod tests {
 
     #[test]
     fn current_range() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 5));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 6));
         // A version 1 client (before paused states and ACP streams) is told to upgrade.
         let e = negotiate(1, 1, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION).unwrap_err();
         assert!(!e.daemon_too_old());

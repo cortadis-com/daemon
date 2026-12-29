@@ -686,3 +686,51 @@ fn sandboxed_harness_signs_in_with_the_stored_token() {
         .unwrap_err();
     assert!(e.to_string().contains("token_env"), "{e}");
 }
+
+/// With `worktree = auto` the workdir sits inside the daemon's hidden
+/// folder. Tools that lstat every component of a path (Claude Code vets
+/// its settings paths that way) must be able to stat the folders on the
+/// way, while the daemon's files and listings stay hidden.
+#[test]
+fn worktree_in_the_hidden_daemon_folder_can_stat_its_ancestors() {
+    let env = daemon();
+    let mut c = env.d.client();
+    let repo = PathBuf::from(env.d.project("wt"));
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let mut s = AgentSpec::new("wt", "fake", repo.to_str().unwrap());
+    s.network = Network::None;
+    s.worktree = WorktreeMode::Auto;
+    create(&mut c, s);
+    let root = env.d.home.0.clone();
+    std::fs::write(root.join("planted.txt"), SECRET).unwrap();
+    let wt = root.join("worktrees/wt");
+    let script = format!(
+        "stat {root} >/dev/null 2>&1 && echo STATS-ROOT || echo NO-STAT-ROOT; \
+         stat {root}/worktrees >/dev/null 2>&1 && echo STATS-WORKTREES || echo NO-STAT-WORKTREES; \
+         stat {wt} >/dev/null 2>&1 && echo STATS-WT || echo NO-STAT-WT; \
+         stat {wt}/.claude/settings.json 2>&1 | grep -q 'No such file' && echo MISSING-IS-ENOENT; \
+         cat {root}/planted.txt 2>/dev/null || echo NO-PLANTED; \
+         ls {root} 2>/dev/null || echo NO-LS-ROOT; \
+         ls {root}/worktrees 2>/dev/null || echo NO-LS-WORKTREES; \
+         echo in > inside.txt && echo WROTE-INSIDE",
+        root = root.display(),
+        wt = wt.display(),
+    );
+    let o = exec(&mut c, "wt", &script, false);
+    assert_eq!(o.started.workdir, wt.display().to_string());
+    for want in [
+        "STATS-ROOT",
+        "STATS-WORKTREES",
+        "STATS-WT",
+        "MISSING-IS-ENOENT",
+        "NO-PLANTED",
+        "NO-LS-ROOT",
+        "NO-LS-WORKTREES",
+        "WROTE-INSIDE",
+    ] {
+        assert!(o.text.contains(want), "missing {want} in {:?}", o.text);
+    }
+    assert!(!o.text.contains(SECRET), "{:?}", o.text);
+    assert!(!o.text.contains("planted"), "{:?}", o.text);
+}

@@ -5,7 +5,7 @@
 //! workdir and mounts are hidden, secret locations are hidden last.
 
 use std::fmt::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cortadis_daemon_protocol::agent::Network;
 
@@ -81,6 +81,18 @@ pub fn profile(p: &Policy) -> String {
             let _ = writeln!(s, "(deny file-read* file-write* (subpath {}))", q(d));
         }
     }
+    // The folders between a hidden folder and the workdir (or a mount)
+    // inside it: their metadata only, so tools that lstat every component
+    // of a path (Claude Code vets settings paths that way) can reach the
+    // workdir. Listings and contents stay hidden.
+    let shown = shown_ancestors(p);
+    if !shown.is_empty() {
+        s.push_str("(allow file-read-metadata");
+        for a in &shown {
+            let _ = write!(s, " (literal {})", q(a));
+        }
+        s.push_str(")\n");
+    }
     // Network.
     match p.network {
         Network::Full => {}
@@ -113,6 +125,28 @@ pub fn profile(p: &Policy) -> String {
     s
 }
 
+/// Folders from a hidden folder down to (not including) the workdir, a
+/// writable folder or a read-only mount below it.
+fn shown_ancestors(p: &Policy) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let roots = std::iter::once(&p.workdir)
+        .chain(&p.write)
+        .chain(&p.read_only);
+    for r in roots {
+        for d in p.deny.iter().filter(|d| r.starts_with(d) && r != *d) {
+            for a in r.ancestors().skip(1) {
+                if !a.starts_with(d) {
+                    break;
+                }
+                if !out.iter().any(|o| o == a) {
+                    out.push(a.to_path_buf());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The command line that runs `argv` under the profile.
 pub fn wrap(p: &Policy, argv: &[String]) -> Vec<String> {
     let mut v = vec![SANDBOX_EXEC.to_string(), "-p".into(), profile(p)];
@@ -141,5 +175,33 @@ mod tests {
         assert!(s.contains("(deny network*)") && s.contains(allow), "{s}");
         let s = profile_for(Network::None);
         assert!(s.contains("(deny network*)") && !s.contains(allow), "{s}");
+    }
+
+    #[test]
+    fn ancestors_of_a_workdir_in_a_hidden_folder_show_metadata_only() {
+        let p = Policy {
+            workdir: "/h/.cfg/cortadis/worktrees/a".into(),
+            write: vec!["/h/.cfg/cortadis/worktrees/a".into(), "/tmp".into()],
+            deny: vec!["/h/.cfg/cortadis".into(), "/h/.ssh".into()],
+            ..Policy::default()
+        };
+        let s = profile(&p);
+        let allow = "(allow file-read-metadata (literal \"/h/.cfg/cortadis/worktrees\") (literal \"/h/.cfg/cortadis\"))";
+        assert!(s.contains(allow), "{s}");
+        // After the deny rules, so it wins over them; contents stay hidden.
+        let deny = "(deny file-read* file-write* (require-all (subpath \"/h/.cfg/cortadis\") (require-not (subpath \"/h/.cfg/cortadis/worktrees/a\"))))";
+        assert!(s.find(deny).unwrap() < s.find(allow).unwrap(), "{s}");
+        assert!(
+            !s.contains("(allow file-read-data") && !s.contains("(allow file-read*"),
+            "{s}"
+        );
+        // Nothing to show when the workdir is outside every hidden folder.
+        let p = Policy {
+            workdir: "/w".into(),
+            write: vec!["/w".into()],
+            deny: vec!["/h/.cfg/cortadis".into()],
+            ..Policy::default()
+        };
+        assert!(!profile(&p).contains("file-read-metadata"));
     }
 }

@@ -102,7 +102,7 @@ fn protocol_1_clients_are_told_to_upgrade() {
     let d = TestDaemon::start();
     // Version 1 clients cannot decode paused states or the ACP streams.
     let m = mismatch(hello(&d, 1, 1).unwrap_err());
-    assert_eq!((m.daemon_min, m.daemon_max), (2, 5));
+    assert_eq!((m.daemon_min, m.daemon_max), (2, 6));
     assert!(m.message().contains("upgrade the client"));
     // A client that speaks 1 and 2 gets 2.
     assert_eq!(hello(&d, 1, 2).unwrap(), 2);

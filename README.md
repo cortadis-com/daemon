@@ -29,7 +29,7 @@ Files, all under `~/.config/cortadis/` (`CORTADIS_HOME` overrides):
 - `agents/<name>.toml`: one file per agent spec (mode 0600).
 - `state/agents.json`: machine binding and whether each agent was running (for restart policies).
 - `logs/agents/<name>.log`: each agent's session log, size-capped.
-- `worktrees/<name>`: the agent's git worktree with `worktree = "auto"`.
+- `worktrees/<name>`: the agent's git worktree with `worktree = "auto"`. The worktree is of the whole repository that holds `dir`; when `dir` is not its top, `agent.get` has a note saying so and the session log a warning.
 
 Tokens only ever go to the OS keychain.
 
@@ -159,7 +159,7 @@ Every process the daemon starts for an agent, harness sessions and `agent.exec` 
 What `process` allows:
 
 - Writes: the workdir (dir or worktree, plus the main repository's git dir for a worktree), `mounts` (`PATH:ro` is read-only), temp folders, package caches (`~/.npm`, `~/.cache`, `~/.cargo/registry`, ...), and the harness's own state (`~/.claude`, `~/.claude.json`, `~/.codex`). Git hooks and harness files that run code later (`~/.claude/settings.json`, `~/.codex/config.toml`) stay read-only on macOS.
-- Hidden (no read, no write): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, the Keychains, `~/.kube`, `~/.config/gcloud`, `~/.azure`, `~/.git-credentials`, cargo and PyPI credentials, `.env*` files outside the workdir and mounts (on Linux only those directly in HOME), and the daemon's own folder and socket. Mounting a hidden location (for example `~/Library/Keychains:ro`) opts in to it.
+- Hidden (no read, no write): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, the Keychains, `~/.kube`, `~/.config/gcloud`, `~/.azure`, `~/.git-credentials`, cargo and PyPI credentials, `.env*` files outside the workdir and mounts (on Linux only those directly in HOME), and the daemon's own folder and socket (a worktree inside it stays reachable, and the folders on the way to it show their metadata only, so tools can stat each path component; listings and other files stay hidden). Mounting a hidden location (for example `~/Library/Keychains:ro`) opts in to it.
 - Network: `none`; `allowlist`, only through a proxy the daemon runs on 127.0.0.1 for that process (`HTTPS_PROXY` and `HTTP_PROXY` point at it), letting through the harness's model API hosts, github.com, registry.npmjs.org, crates.io, pypi.org and the spec's `network_allow` (`example.com` or `*.example.com`); or `full`.
 - Limits: `limits.memory_mb` as RLIMIT_DATA (advisory on macOS); `limits.cpus` with `limits.wall_time_secs` as an RLIMIT_CPU budget. cgroups are not used yet.
 

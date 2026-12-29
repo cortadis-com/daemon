@@ -3,6 +3,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::Command;
 
 use common::*;
@@ -514,6 +515,33 @@ fn folder_held_and_worktree_auto() {
         "{list}"
     );
     wait_log(&mut c, "w1", &format!("ready in {w1}"));
+    assert!(
+        c.call::<AgentGet>(&NameParams { name: "w1".into() })
+            .unwrap()
+            .notes
+            .is_empty()
+    );
+
+    // dir below the top of its repository: the worktree is of the whole
+    // repository, which agent.get and the session log say.
+    let sub = PathBuf::from(&repo).join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut s = AgentSpec::new("ws", "fake", sub.to_str().unwrap());
+    s.worktree = WorktreeMode::Auto;
+    let info = create(&mut c, s);
+    assert!(
+        info.notes
+            .iter()
+            .any(|n| n.contains("not the top of its git repository") && n.contains(&repo)),
+        "{:?}",
+        info.notes
+    );
+    let got = c
+        .call::<AgentGet>(&NameParams { name: "ws".into() })
+        .unwrap();
+    assert_eq!(got.notes, info.notes);
+    run(&mut c, "ws").unwrap();
+    wait_log(&mut c, "ws", "warning: dir");
 
     // Not a repo: worktree auto is refused with a clear error.
     let mut s = AgentSpec::new("nr", "fake", d.project("plain"));

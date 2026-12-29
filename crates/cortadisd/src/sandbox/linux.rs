@@ -130,14 +130,23 @@ fn bwrap_argv(bwrap: &Path, p: &Policy, argv: &[String]) -> Vec<String> {
     {
         v.extend(["--ro-bind".into(), s(r), s(r)]);
     }
-    for d in p
-        .deny
-        .iter()
-        .filter(|d| d.exists() && !p.workdir.starts_with(d))
-    {
+    for d in p.deny.iter().filter(|d| d.exists() && **d != p.workdir) {
         if d.is_dir() {
             v.extend(["--tmpfs".into(), s(d)]);
-        } else {
+            // A folder inside the hidden one (the daemon's folder holds
+            // agent worktrees) is bound back over the empty tmpfs; bwrap
+            // makes the folders on the way, so every ancestor still stats.
+            for w in p.write.iter().filter(|w| w.starts_with(d) && w.exists()) {
+                v.extend(["--bind".into(), s(w), s(w)]);
+            }
+            for r in p
+                .read_only
+                .iter()
+                .filter(|r| r.starts_with(d) && r.exists())
+            {
+                v.extend(["--ro-bind".into(), s(r), s(r)]);
+            }
+        } else if !p.workdir.starts_with(d) {
             v.extend(["--ro-bind".into(), "/dev/null".into(), s(d)]);
         }
     }
@@ -413,6 +422,28 @@ mod tests {
         expand(&root, &[root.join("a/.ssh")], &mut out);
         out.sort();
         assert_eq!(out, vec![root.join("a/proj"), root.join("b")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bwrap_hides_a_folder_around_the_workdir_but_binds_the_workdir_back() {
+        let root = std::env::temp_dir().join(format!("cdb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hidden = root.join("cortadis");
+        let work = hidden.join("worktrees/a");
+        std::fs::create_dir_all(&work).unwrap();
+        let p = Policy {
+            workdir: work.clone(),
+            write: vec![work.clone()],
+            deny: vec![hidden.clone()],
+            ..Policy::default()
+        };
+        let v = bwrap_argv(Path::new("/usr/bin/bwrap"), &p, &["true".into()]);
+        let s = |p: &Path| p.display().to_string();
+        let at = |a: &[String]| v.windows(a.len()).rposition(|w| w == a).unwrap();
+        let tmpfs = at(&["--tmpfs".into(), s(&hidden)]);
+        let bind = at(&["--bind".into(), s(&work), s(&work)]);
+        assert!(tmpfs < bind, "{v:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
