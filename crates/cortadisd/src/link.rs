@@ -1379,12 +1379,25 @@ impl Link {
         // sender is not from outside (dropped quietly: no prompt, no trust
         // decision) and the agent is running (chatter never starts it; what
         // it missed is context for its next prompt).
-        let origin = origin.unwrap_or(Origin::Outside);
-        if info.spec.listen == Listen::Mentions
-            || self.backfill.contains(&key)
-            || origin == Origin::Outside
-            || !running(&info)
-        {
+        if info.spec.listen == Listen::Mentions {
+            return;
+        }
+        // The server places every sender; one it couldn't place counts as outside.
+        let Some(origin) = origin.filter(|o| *o != Origin::Outside) else {
+            log::debug!(
+                "cortadis link: {local}: not hearing {by} in #{room_name} (outside, or no origin: {origin:?})"
+            );
+            return;
+        };
+        if self.backfill.contains(&key) {
+            log::debug!("cortadis link: {local}: not hearing {by} in #{room_name} (history)");
+            return;
+        }
+        if !running(&info) {
+            log::debug!(
+                "cortadis link: {local}: not hearing {by} in #{room_name} (agent is {:?})",
+                info.state
+            );
             return;
         }
         if from_agent && streak > MAX_AGENT_STREAK {
@@ -1393,6 +1406,7 @@ impl Link {
             );
             return;
         }
+        log::debug!("cortadis link: {local}: heard {by} in #{room_name}");
         let ear = self.ears.get_mut(&key).expect("inserted above");
         ear.batch.push(Heard {
             id: msg_id,
@@ -1463,6 +1477,7 @@ impl Link {
     /// One prompt for everything the agent heard in a room since it last did.
     async fn hear(&mut self, key: &(String, String)) {
         let (local, room) = key;
+        log::debug!("cortadis link: {local}: prompting what it heard in {room}");
         let Some(agent) = self.state.agents.get(local).map(|l| l.id.clone()) else {
             return;
         };

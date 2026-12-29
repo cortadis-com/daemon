@@ -1060,6 +1060,8 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 /// A text message in #eng, pushed to the agent's socket. `from` None is a
 /// new person; `origin` is how the server sees the sender.
+/// A message in the room, as the server's machine socket sends it: every message
+/// from someone else carries the sender's `origin`, mentions or not.
 fn say(
     shared: &Shared,
     agent: &str,
