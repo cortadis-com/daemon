@@ -193,4 +193,8 @@ pub mod codes {
     pub const GIT_CONFIG_CHANGED: i32 = -32025;
     /// Another attached client drives the agent; this one watches read only.
     pub const NOT_DRIVER: i32 = -32026;
+    /// The owner is not signed in to Cortadis on this machine (`cortadis login`).
+    pub const NOT_SIGNED_IN: i32 = -32027;
+    /// Cortadis refused or could not be reached; nothing changed locally.
+    pub const REMOTE_FAILED: i32 = -32028;
 }

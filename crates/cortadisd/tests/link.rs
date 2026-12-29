@@ -15,12 +15,15 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use cortadis_daemon_protocol::agent::{
-    AgentSpec, AgentState, CreateParams, Listen, NameParams, PromptParams, RunParams, TrustAction,
+    AgentInfo, AgentPatch, AgentSpec, AgentState, CreateParams, ListParams, Listen, NameParams,
+    PromptParams, RmParams, RoomParams, RunParams, TrustAction, UpdateParams,
 };
 use cortadis_daemon_protocol::decision::DecisionListParams;
 use cortadis_daemon_protocol::methods::{
-    AgentCancel, AgentCreate, AgentGet, AgentPrompt, AgentRun, DecisionList,
+    AgentCancel, AgentCreate, AgentDirectory, AgentGet, AgentJoin, AgentLeave, AgentList,
+    AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionList,
 };
+use cortadis_daemon_protocol::rpc::codes;
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineServerFrame};
 use rtp::{AgentId, MachineId, MessageId, PersonId, RequestId, RoomId};
@@ -51,6 +54,43 @@ struct Fake {
     /// The approval card's message id, as the fake handed it out.
     card: Option<String>,
     to_daemon: Option<mpsc::UnboundedSender<Message>>,
+    /// Another room of the owner's (`#ops`).
+    ops: String,
+    /// Rooms the agent is a member of.
+    members: Vec<String>,
+    /// The machine the agent is bound to.
+    bound: Option<String>,
+    /// The agent was retired (deleted).
+    retired: bool,
+    /// Creating an agent fails with a server error.
+    fail_create: bool,
+}
+
+impl Fake {
+    fn room_name(&self, id: &str) -> &'static str {
+        if id == self.ops { "ops" } else { "eng" }
+    }
+
+    /// The agent's rooms as the socket's `inbox` frame lists them.
+    fn inbox(&self) -> Option<Value> {
+        let (agent, _) = self.agent.clone()?;
+        let rooms: Vec<Value> = self
+            .members
+            .iter()
+            .map(|r| json!({"id": r, "name": self.room_name(r), "unread": 0}))
+            .collect();
+        let id: AgentId = agent.parse().unwrap();
+        Some(wire::scope(
+            json!({"op": "inbox", "needs_you": 0, "rooms": rooms}),
+            &id,
+        ))
+    }
+
+    fn tell(&self, frame: Value) {
+        if let Some(tx) = &self.to_daemon {
+            let _ = tx.send(Message::Text(frame.to_string().into()));
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -145,10 +185,18 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
             let list: Vec<Value> = f
                 .agent
                 .iter()
-                .map(|(id, h)| json!({"id": id, "handle": h}))
+                .map(|(id, h)| match &f.bound {
+                    Some(m) => json!({"id": id, "handle": h,
+                        "machine": {"machine": {"name": m}, "attached": true}}),
+                    None => json!({"id": id, "handle": h}),
+                })
                 .collect();
             (200, json!({"agents": list}))
         }
+        ("POST", ["agents"]) if person && f.fail_create => (
+            500,
+            json!({"error": {"code": "internal", "message": "boom"}}),
+        ),
         ("POST", ["agents"]) if person => {
             let id = AgentId::new().to_string();
             let handle = format!("@ada/{}", body["name"].as_str().unwrap());
@@ -158,8 +206,65 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
         ("POST", ["agents", _, "tokens"]) if person => {
             (201, json!({"id": "tok_1", "token": AGENT_TOKEN}))
         }
-        ("GET", ["rooms"]) if agent || person => {
-            (200, json!({"rooms": [{"id": f.room, "name": "eng"}]}))
+        ("PUT", ["agents", _, "machine"]) if person => {
+            f.bound = body["to"].as_str().map(str::to_string);
+            (200, json!({"binding": {"machine": {"name": body["to"]}}}))
+        }
+        ("DELETE", ["agents", _, "machine"]) if person => {
+            f.bound = None;
+            (200, json!({}))
+        }
+        ("DELETE", ["agents", _]) if person => {
+            f.agent = None;
+            f.bound = None;
+            f.members.clear();
+            f.retired = true;
+            (200, json!({}))
+        }
+        ("PATCH", ["agents", "me"]) if agent => {
+            let (id, _) = f.agent.clone().unwrap();
+            let handle = format!("@ada/{}", body["name"].as_str().unwrap());
+            f.agent = Some((id.clone(), handle.clone()));
+            (200, json!({"id": id, "handle": handle}))
+        }
+        ("GET", ["rooms"]) if person => (
+            200,
+            json!({"rooms": [{"id": f.room, "name": "eng"}, {"id": f.ops, "name": "ops"}]}),
+        ),
+        ("GET", ["rooms"]) if agent => {
+            let rooms: Vec<Value> = f
+                .members
+                .iter()
+                .map(|r| json!({"id": r, "name": f.room_name(r)}))
+                .collect();
+            (200, json!({"rooms": rooms}))
+        }
+        ("POST", ["rooms", room, "members"]) if person => {
+            let room = room.to_string();
+            if f.members.contains(&room) {
+                return (
+                    409,
+                    json!({"error": {"code": "conflict", "message": "member"}}),
+                );
+            }
+            f.members.push(room);
+            if let Some(inbox) = f.inbox() {
+                f.tell(inbox);
+            }
+            (201, json!({"ok": true}))
+        }
+        ("DELETE", ["rooms", room, "members", who]) if person => {
+            let room = room.to_string();
+            f.members.retain(|r| *r != room);
+            let id: AgentId = who.parse().unwrap();
+            f.tell(wire::scope(
+                json!({"op": "unsubscribed", "room": room, "reason": "removed"}),
+                &id,
+            ));
+            if let Some(inbox) = f.inbox() {
+                f.tell(inbox);
+            }
+            (200, json!({}))
         }
         ("POST", ["requests", _]) if agent => (200, json!({"ok": true})),
         // Cortadis's `pass` in a leads room: there is no thread to give up.
@@ -269,6 +374,7 @@ fn answer(shared: &Shared, machine: &MachineId, v: Value) -> Vec<Value> {
                 .unwrap(),
             ];
             out.extend(f.queued.iter().map(|r| request_frame(id.as_str(), r)));
+            out.extend(f.inbox());
             out
         }
         "subscribe" => {
@@ -286,6 +392,7 @@ fn answer(shared: &Shared, machine: &MachineId, v: Value) -> Vec<Value> {
 fn start_fake() -> (Shared, u16, u16) {
     let shared: Shared = Arc::new(Mutex::new(Fake {
         room: RoomId::new().to_string(),
+        ops: RoomId::new().to_string(),
         person_id: PersonId::new().to_string(),
         ..Fake::default()
     }));
@@ -377,7 +484,10 @@ fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
     let mut spec = AgentSpec::new("rev", "fake", dir);
     spec.rooms = vec!["#eng".into()];
     d.client()
-        .call::<AgentCreate>(&CreateParams { spec })
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
         .unwrap();
 
     // Hello, the agent created on Cortadis, attached and subscribed.
@@ -494,39 +604,348 @@ fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
     }
 }
 
-/// A daemon linked to a fake Cortadis, with agent `rev` in #eng, attached.
-fn linked(tweak: impl FnOnce(&mut AgentSpec)) -> (Shared, TestDaemon, String) {
-    let (shared, http_port, ws_port) = start_fake();
+/// A home whose daemon talks to the fake, and the CLI's folder (with the
+/// owner's sign-in when `signed_in`).
+fn fake_home(http_port: u16, ws_port: u16, signed_in: bool) -> (Home, String) {
     let home = Home::new();
     let creds = home.0.join("cli");
     std::fs::create_dir_all(&creds).unwrap();
-    std::fs::write(
-        creds.join("credentials.toml"),
-        format!("token = \"{PERSON}\"\nhandle = \"ada\"\n"),
-    )
-    .unwrap();
+    if signed_in {
+        std::fs::write(
+            creds.join("credentials.toml"),
+            format!("token = \"{PERSON}\"\nhandle = \"ada\"\n"),
+        )
+        .unwrap();
+    }
     home.write(
         "daemon.toml",
         &fake_config(&format!(
             "machine = \"ada-mbp\"\n[cortadis]\napi_url = \"http://127.0.0.1:{http_port}\"\nsocket_url = \"ws://127.0.0.1:{ws_port}/v1/socket\"\n"
         )),
     );
-    let creds_s = creds.display().to_string();
-    let d = TestDaemon::start_with(
+    let creds = creds.display().to_string();
+    (home, creds)
+}
+
+fn start_linked(home: Home, creds: &str) -> TestDaemon {
+    TestDaemon::start_with(
         home,
-        &[("CORTADIS_LINK", "on"), ("CORTADIS_CONFIG_DIR", &creds_s)],
-    );
+        &[("CORTADIS_LINK", "on"), ("CORTADIS_CONFIG_DIR", creds)],
+    )
+}
+
+/// A daemon linked to a fake Cortadis, with agent `rev` in #eng, attached.
+fn linked(tweak: impl FnOnce(&mut AgentSpec)) -> (Shared, TestDaemon, String) {
+    let (shared, http_port, ws_port) = start_fake();
+    let (home, creds) = fake_home(http_port, ws_port, true);
+    let d = start_linked(home, &creds);
     let mut spec = AgentSpec::new("rev", "fake", d.project("rev"));
     spec.rooms = vec!["#eng".into()];
     tweak(&mut spec);
     d.client()
-        .call::<AgentCreate>(&CreateParams { spec })
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
         .unwrap();
     wait_for(20, || {
         (!frames(&shared, "subscribe").is_empty()).then_some(())
     });
     let (agent, _) = shared.lock().unwrap().agent.clone().unwrap();
     (shared, d, agent)
+}
+
+fn info(d: &TestDaemon, name: &str) -> AgentInfo {
+    d.client()
+        .call::<AgentGet>(&NameParams { name: name.into() })
+        .unwrap()
+}
+
+fn has_room(i: &AgentInfo, room: &str) -> bool {
+    i.spec
+        .rooms
+        .iter()
+        .any(|r| r.trim_start_matches('#') == room)
+}
+
+#[test]
+fn create_links_the_agent_at_once_rooms_or_not() {
+    let (shared, http_port, ws_port) = start_fake();
+    let (home, creds) = fake_home(http_port, ws_port, true);
+    let d = start_linked(home, &creds);
+    let spec = AgentSpec::new("solo", "fake", d.project("solo"));
+    let made = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
+        .unwrap();
+    // On Cortadis before the call returns: created, token minted, bound here.
+    let (id, handle) = shared.lock().unwrap().agent.clone().unwrap();
+    let c = made.cortadis.expect("linked");
+    assert_eq!(
+        (c.id.as_str(), c.handle.as_str()),
+        (id.as_str(), "@ada/solo")
+    );
+    assert_eq!(handle, "@ada/solo");
+    assert_eq!(shared.lock().unwrap().bound.as_deref(), Some("ada-mbp"));
+    assert_eq!(
+        calls(&shared, "POST", &format!("/v1/agents/{id}/tokens")).len(),
+        1
+    );
+    // Attached on the machine socket with no rooms at all.
+    let attach = wait_for(20, || frames(&shared, "attach").into_iter().next());
+    assert_eq!(attach["agent"], id.as_str());
+    assert!(frames(&shared, "subscribe").is_empty());
+    // The directory lists it as here.
+    let dir = d.client().call::<AgentDirectory>(&()).unwrap();
+    assert!(dir.signed_in, "{dir:?}");
+    let e = dir.agents.iter().find(|e| e.name == "solo").unwrap();
+    assert_eq!(e.place(), "here");
+    assert_eq!(e.machine.as_deref(), Some("ada-mbp"));
+}
+
+#[test]
+fn create_fails_cleanly_when_signed_out_or_cortadis_fails() {
+    let (shared, http_port, ws_port) = start_fake();
+    let (home, creds) = fake_home(http_port, ws_port, false);
+    let d = start_linked(home, &creds);
+    let spec = AgentSpec::new("solo", "fake", d.project("solo"));
+    let e = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec: spec.clone(),
+            move_here: false,
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::NOT_SIGNED_IN), "{e}");
+    assert!(e.to_string().contains("login"), "{e}");
+    assert!(
+        d.client()
+            .call::<AgentList>(&ListParams { all: true })
+            .unwrap()
+            .is_empty()
+    );
+
+    // Signed in, but Cortadis refuses: nothing on this machine either.
+    let (home, _) = d.stop();
+    std::fs::write(
+        home.0.join("cli/credentials.toml"),
+        format!("token = \"{PERSON}\"\n"),
+    )
+    .unwrap();
+    shared.lock().unwrap().fail_create = true;
+    let d = start_linked(home, &creds);
+    let e = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::REMOTE_FAILED), "{e}");
+    assert!(
+        d.client()
+            .call::<AgentList>(&ListParams { all: true })
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!d.home.0.join("agents/solo.toml").exists());
+}
+
+#[test]
+fn rooms_follow_cortadis_both_ways() {
+    let (shared, d, agent) = linked(|_| {});
+    let (ops, eng) = {
+        let f = shared.lock().unwrap();
+        (f.ops.clone(), f.room.clone())
+    };
+    assert_eq!(shared.lock().unwrap().members, std::slice::from_ref(&eng));
+
+    // Added to #ops on the web: the spec follows and the link subscribes.
+    let add = format!("/v1/rooms/{ops}/members");
+    {
+        let mut f = shared.lock().unwrap();
+        f.members.push(ops.clone());
+        let inbox = f.inbox().unwrap();
+        f.tell(inbox);
+    }
+    wait_for(20, || has_room(&info(&d, "rev"), "ops").then_some(()));
+    wait_for(20, || {
+        frames(&shared, "subscribe")
+            .iter()
+            .any(|f| f["room"] == ops.as_str())
+            .then_some(())
+    });
+
+    // Removed on the web: gone from the spec.
+    {
+        let mut f = shared.lock().unwrap();
+        f.members.retain(|r| *r != ops);
+        let id: AgentId = agent.parse().unwrap();
+        f.tell(wire::scope(
+            json!({"op": "unsubscribed", "room": ops, "reason": "removed"}),
+            &id,
+        ));
+    }
+    wait_for(20, || (!has_room(&info(&d, "rev"), "ops")).then_some(()));
+    assert!(has_room(&info(&d, "rev"), "eng"));
+
+    // Joined here: Cortadis first, then the spec.
+    let i = d
+        .client()
+        .call::<AgentJoin>(&RoomParams {
+            name: "rev".into(),
+            room: "#ops".into(),
+        })
+        .unwrap();
+    assert!(has_room(&i, "ops"));
+    assert_eq!(calls(&shared, "POST", &add).len(), 1);
+    assert!(shared.lock().unwrap().members.contains(&ops));
+
+    // Left here: off Cortadis too.
+    let i = d
+        .client()
+        .call::<AgentLeave>(&RoomParams {
+            name: "rev".into(),
+            room: "ops".into(),
+        })
+        .unwrap();
+    assert!(!has_room(&i, "ops"));
+    assert_eq!(
+        calls(
+            &shared,
+            "DELETE",
+            &format!("/v1/rooms/{ops}/members/{agent}")
+        )
+        .len(),
+        1
+    );
+    assert!(!shared.lock().unwrap().members.contains(&ops));
+
+    // A room Cortadis does not have is refused, and nothing changes.
+    let e = d
+        .client()
+        .call::<AgentJoin>(&RoomParams {
+            name: "rev".into(),
+            room: "#nope".into(),
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::NOT_FOUND), "{e}");
+    assert!(!has_room(&info(&d, "rev"), "nope"));
+}
+
+#[test]
+fn rename_follows_to_cortadis() {
+    let (shared, d, agent) = linked(|_| {});
+    let i = d
+        .client()
+        .call::<AgentUpdate>(&UpdateParams {
+            name: "rev".into(),
+            patch: AgentPatch {
+                name: Some("reviewer".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(i.spec.name, "reviewer");
+    let c = i.cortadis.unwrap();
+    assert_eq!(
+        (c.id.as_str(), c.handle.as_str()),
+        (agent.as_str(), "@ada/reviewer")
+    );
+    let renames = calls(&shared, "PATCH", "/v1/agents/me");
+    assert_eq!(renames.len(), 1);
+    assert_eq!(renames[0]["name"], "reviewer");
+}
+
+#[test]
+fn rm_unbinds_and_keeps_the_cortadis_agent_unless_retired() {
+    let (shared, d, agent) = linked(|_| {});
+    d.client()
+        .call::<AgentRm>(&RmParams {
+            name: "rev".into(),
+            retire: false,
+        })
+        .unwrap();
+    assert!(
+        d.client()
+            .call::<AgentGet>(&NameParams { name: "rev".into() })
+            .is_err()
+    );
+    assert_eq!(
+        calls(&shared, "DELETE", &format!("/v1/agents/{agent}/machine")).len(),
+        1
+    );
+    {
+        let f = shared.lock().unwrap();
+        assert!(f.agent.is_some() && !f.retired && f.bound.is_none());
+    }
+    wait_for(20, || (!frames(&shared, "detach").is_empty()).then_some(()));
+
+    // Made again: the same Cortadis agent, bound here again.
+    let spec = AgentSpec::new("rev", "fake", d.project("rev"));
+    let i = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
+        .unwrap();
+    assert_eq!(i.cortadis.unwrap().id, agent);
+    assert_eq!(shared.lock().unwrap().bound.as_deref(), Some("ada-mbp"));
+
+    // --retire: gone on Cortadis too.
+    d.client()
+        .call::<AgentRm>(&RmParams {
+            name: "rev".into(),
+            retire: true,
+        })
+        .unwrap();
+    assert_eq!(
+        calls(&shared, "DELETE", &format!("/v1/agents/{agent}")).len(),
+        1
+    );
+    assert!(shared.lock().unwrap().retired);
+}
+
+#[test]
+fn agents_from_before_are_linked_on_start() {
+    let (shared, http_port, ws_port) = start_fake();
+    let (home, creds) = fake_home(http_port, ws_port, true);
+    // Made while the link was off: only on this machine.
+    let d = TestDaemon::start_in(home);
+    let mut spec = AgentSpec::new("old", "fake", d.project("old"));
+    spec.rooms = vec!["#eng".into()];
+    let made = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
+        .unwrap();
+    assert!(made.cortadis.is_none());
+    let (home, _) = d.stop();
+
+    // The link finds or creates it by name, puts it in its rooms, attaches.
+    let d = start_linked(home, &creds);
+    let c = wait_for(20, || info(&d, "old").cortadis);
+    let (id, handle) = shared.lock().unwrap().agent.clone().unwrap();
+    assert_eq!(
+        (c.id.as_str(), c.handle.as_str()),
+        (id.as_str(), handle.as_str())
+    );
+    assert_eq!(handle, "@ada/old");
+    let eng = shared.lock().unwrap().room.clone();
+    assert_eq!(shared.lock().unwrap().members, std::slice::from_ref(&eng));
+    wait_for(20, || {
+        frames(&shared, "subscribe")
+            .iter()
+            .any(|f| f["room"] == eng.as_str())
+            .then_some(())
+    });
+    assert!(has_room(&info(&d, "old"), "eng"));
 }
 
 #[test]

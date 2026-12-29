@@ -97,6 +97,7 @@ fn transcripts_end_to_end() {
     let mut c = d.client();
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
 
@@ -207,7 +208,11 @@ fn transcripts_end_to_end() {
     assert_eq!(err.code(), Some(codes::NOT_FOUND));
 
     // Removing the agent removes its transcripts and their key.
-    c.call::<AgentRm>(&NameParams { name: "a".into() }).unwrap();
+    c.call::<AgentRm>(&RmParams {
+        name: "a".into(),
+        retire: false,
+    })
+    .unwrap();
     assert!(!tdir.exists());
 }
 
@@ -230,6 +235,7 @@ fn uninstall_wipe_deletes_all_daemon_data() {
     let mut c = d.client();
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     session(&d, &mut c, "a", &["hello"]);

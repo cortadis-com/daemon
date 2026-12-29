@@ -169,7 +169,7 @@ Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outsid
 
 ## Cortadis link
 
-The daemon keeps one WebSocket to Cortadis for all its agents (cortadis-com/daemon#6). It signs in as you, with the `cortadis` CLI's sign-in (read from the CLI's credentials file on each connect, never copied), says `hello` to register this machine, then attaches every local agent that is in at least one room, with that agent's own token. Agent tokens are minted with your sign-in and kept in the OS keychain only (`agent-token:<api host>:<agent id>`), never in a file or a log. The frames are the machine socket of the Round Table Protocol (`rtp::machine`, spec section 5.6A).
+The daemon keeps one WebSocket to Cortadis for all its agents (cortadis-com/daemon#6). It signs in as you, with the `cortadis` CLI's sign-in (read from the CLI's credentials file on each connect, never copied), says `hello` to register this machine, then attaches every agent bound to this machine, rooms or not, with that agent's own token. Agent tokens are minted with your sign-in and kept in the OS keychain only (`agent-token:<api host>:<agent id>`), never in a file or a log. The frames are the machine socket of the Round Table Protocol (`rtp::machine`, spec section 5.6A).
 
 - Room to session: a request or handoff assigned to the agent, or a message that mentions it, becomes a prompt in its session, with its origin (`owner`, `org` or `outside`) for the trust policy (see Trust policy above), so an `approval` or `deny` policy applies to room work too. With `listen = all` (the default) every other message in its rooms reaches it as well (see How agents listen and pass below).
 - Session to room: the request is accepted, the room sees the agent's working status (its latest tool call) while it runs, each permission prompt becomes an approval card in the room, and the end of the turn marks the request done and posts a short done line with where the session lives. The transcript stays on this machine.
@@ -177,6 +177,17 @@ The daemon keeps one WebSocket to Cortadis for all its agents (cortadis-com/daem
 - Exactly once: each request is marked `delivered` to the server and remembered in `state/link.json` (no secrets), and rooms resubscribe from the last `seq` seen, so a reconnect delivers what queued while the daemon was away, and nothing twice.
 - Pacing: a heartbeat no more often than every 30 seconds, and reconnects with exponential backoff and full jitter (1 second doubling up to 5 minutes). Signed out, it looks again every 5 minutes.
 - `state/link.json` also keeps the Cortadis agent ID and handle for each local agent.
+
+### One agent concept
+
+Every agent is a Cortadis agent (`@owner/name`); the daemon only adds that it runs on this machine, with this harness and spec. There are no local-only agents while the link is on.
+
+- `agent.create` needs the owner signed in (`cortadis login`; error `NOT_SIGNED_IN` otherwise). It finds or creates `@owner/<name>` first, mints the agent's token into the keychain, binds it to this machine (`PUT /v1/agents/{id}/machine`) and adds it to the spec's rooms; if Cortadis refuses (`REMOTE_FAILED`), nothing is made locally. An agent of that name bound to another machine is refused unless `move_here` is set (`agent move` semantics). The link attaches it right away, rooms or not.
+- Agents made before this (or while the link was off) are linked when the daemon starts: found or created by name, added to their spec's rooms once.
+- Rooms: the server's membership is the source of truth. The socket's `inbox` frame (sent on attach and whenever membership changes anywhere) and `unsubscribed` set the spec's rooms; `agent.join` / `agent.leave` and room changes in `agent.update` change the membership on Cortadis first.
+- A rename renames the Cortadis agent too (`PATCH /v1/agents/me`, with the agent's token).
+- `agent.rm` stops the agent, removes it from this machine and unbinds it on Cortadis (`DELETE /v1/agents/{id}/machine`), keeping its identity and history; with `retire: true` it retires the Cortadis agent instead. Its token leaves the keychain either way.
+- `agent.directory` lists every Cortadis agent of the owner, each marked `here` (with its local info), `elsewhere` (bound to another machine) or `cloud` (bound to none).
 
 ```toml
 [cortadis]

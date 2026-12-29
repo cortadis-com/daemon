@@ -40,6 +40,8 @@ pub const ENV_SECRET: &str = "CORTADIS_MCP_SECRET";
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const MAX_UPSTREAM: u64 = 16 * 1024 * 1024;
+/// How long a request waits for the agent's Cortadis link.
+const LINK_WAIT: Duration = Duration::from_secs(10);
 
 /// The proxy's state on the daemon: its port once started, and the live
 /// session secrets.
@@ -341,11 +343,24 @@ fn check(mcp: &Mcp, peer: SocketAddr, req: &Req) -> Result<String, Resp> {
 
 /// Forward to Cortadis's `/mcp` as the agent.
 async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> Resp {
-    let Some((api, token)) = crate::link::credentials(d, agent) else {
-        return Resp::error(
-            503,
-            &format!("{agent} is not linked to Cortadis yet (put it in a room and sign in)"),
-        );
+    // Every agent is linked when it is made; a link that is down for a
+    // moment (a token being minted, a reconnect) is waited out briefly
+    // instead of failing the session's MCP handshake.
+    let deadline = tokio::time::Instant::now() + LINK_WAIT;
+    let (api, token) = loop {
+        if let Some(c) = crate::link::credentials(d, agent) {
+            break c;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Resp::error(
+                503,
+                &format!(
+                    "{agent} has no Cortadis link right now (sign in with `{} login`; the daemon links it)",
+                    cortadis_daemon_protocol::FLAVOR.cli_bin
+                ),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
     };
     let url = format!("{}/mcp", api.trim_end_matches('/'));
     let http = http.clone();

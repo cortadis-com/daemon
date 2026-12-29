@@ -20,7 +20,11 @@ fn spec(d: &TestDaemon, name: &str) -> AgentSpec {
 }
 
 fn create(c: &mut Client, s: AgentSpec) -> AgentInfo {
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap()
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap()
 }
 
 fn get(c: &mut Client, name: &str) -> Result<AgentInfo, ClientError> {
@@ -107,6 +111,7 @@ fn create_get_list_rm() {
     let e = c
         .call::<AgentCreate>(&CreateParams {
             spec: spec(&d, "a"),
+            move_here: false,
         })
         .unwrap_err();
     assert_eq!(e.code(), Some(codes::ALREADY_EXISTS));
@@ -119,7 +124,11 @@ fn create_get_list_rm() {
     let on_disk: AgentSpec = toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(on_disk, info.spec);
 
-    c.call::<AgentRm>(&NameParams { name: "a".into() }).unwrap();
+    c.call::<AgentRm>(&RmParams {
+        name: "a".into(),
+        retire: false,
+    })
+    .unwrap();
     assert_eq!(get(&mut c, "a").unwrap_err().code(), Some(codes::NOT_FOUND));
     assert!(!file.exists());
 }
@@ -174,6 +183,7 @@ fn create_and_update_share_validation() {
     let e = spec_error(
         c.call::<AgentCreate>(&CreateParams {
             spec: AgentSpec::new("Bad Name", "fake", base.dir.clone()),
+            move_here: false,
         })
         .unwrap_err(),
     );
@@ -182,8 +192,11 @@ fn create_and_update_share_validation() {
         let mut bad = base.apply(&patch);
         bad.name = "b".into();
         let from_create = spec_error(
-            c.call::<AgentCreate>(&CreateParams { spec: bad })
-                .unwrap_err(),
+            c.call::<AgentCreate>(&CreateParams {
+                spec: bad,
+                move_here: false,
+            })
+            .unwrap_err(),
         );
         let from_update = spec_error(
             c.call::<AgentUpdate>(&UpdateParams {
@@ -630,7 +643,11 @@ fn rm_stops_running_agent() {
     let mut c = d.client();
     create(&mut c, spec(&d, "a"));
     let pid = run(&mut c, "a").unwrap().session.unwrap().pid;
-    c.call::<AgentRm>(&NameParams { name: "a".into() }).unwrap();
+    c.call::<AgentRm>(&RmParams {
+        name: "a".into(),
+        retire: false,
+    })
+    .unwrap();
     assert_eq!(get(&mut c, "a").unwrap_err().code(), Some(codes::NOT_FOUND));
     // SAFETY: probing a pid with signal 0.
     assert_ne!(

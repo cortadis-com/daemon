@@ -48,7 +48,11 @@ fn daemon_with(extra_config: &str, extra_env: &[(&str, &str)]) -> Env {
 }
 
 fn create(c: &mut Client, s: AgentSpec) -> AgentInfo {
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap()
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap()
 }
 
 struct Out {
