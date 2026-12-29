@@ -210,6 +210,7 @@ fn update_changes_every_field() {
         harness: "codex".into(),
         dir: d.project("other"),
         rooms: vec!["#b".into(), "#c".into()],
+        listen: Listen::Mentions,
         worktree: WorktreeMode::Auto,
         isolation: Isolation::Vm,
         vm_backend: VmBackend::Docker,

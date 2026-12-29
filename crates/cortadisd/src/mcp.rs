@@ -13,6 +13,11 @@
 //!
 //! Refused: requests from off localhost, requests with an `Origin` header (a
 //! browser page), and requests without a live session secret.
+//!
+//! A `pass` tool call is the agent's "not interested" signal for a room
+//! message it heard (`link`): it is forwarded (in an offers room it gives up
+//! the thread), noted in the session so the turn posts nothing, and answered
+//! as passed even where the room has no thread to give up (a leads room).
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -344,6 +349,7 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
     };
     let url = format!("{}/mcp", api.trim_end_matches('/'));
     let http = http.clone();
+    let pass = pass_call(&req.body);
     let out = tokio::task::spawn_blocking(move || {
         let mut b = ureq::http::Request::builder()
             .method(req.method.as_str())
@@ -386,7 +392,7 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
         })
     })
     .await;
-    match out {
+    let resp = match out {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             log::debug!("mcp proxy: {agent}: {e}");
@@ -396,6 +402,65 @@ async fn forward(d: &Arc<Daemon>, http: &ureq::Agent, agent: &str, req: Req) -> 
             log::warn!("mcp proxy: {agent}: {e}");
             Resp::error(502, "proxy error")
         }
+    };
+    match pass {
+        Some((id, room)) => {
+            crate::link::note_pass(d, agent, &room);
+            if succeeded(&resp, &id) {
+                resp
+            } else {
+                passed(&id)
+            }
+        }
+        None => resp,
+    }
+}
+
+/// A JSON-RPC `tools/call` of `pass`: its id and room.
+fn pass_call(body: &[u8]) -> Option<(Value, String)> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    let params = v.get("params")?;
+    if v.get("method")?.as_str()? != "tools/call" || params.get("name")?.as_str()? != "pass" {
+        return None;
+    }
+    let room = params
+        .pointer("/arguments/room")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((v.get("id").cloned().unwrap_or(Value::Null), room))
+}
+
+/// Whether Cortadis answered the call without an error.
+fn succeeded(resp: &Resp, id: &Value) -> bool {
+    if !(200..300).contains(&resp.status) {
+        return false;
+    }
+    let sse = resp
+        .headers
+        .iter()
+        .any(|(k, v)| k == "content-type" && v.starts_with("text/event-stream"));
+    let body = String::from_utf8_lossy(&resp.body);
+    let replies = replies_of(resp.status, sse, &body, Some(id));
+    !replies.is_empty()
+        && replies.iter().all(|r| {
+            serde_json::from_str::<Value>(r).is_ok_and(|v| {
+                v.get("error").is_none()
+                    && v.pointer("/result/isError").and_then(Value::as_bool) != Some(true)
+            })
+        })
+}
+
+/// The daemon's own answer to a pass the room had no thread for.
+fn passed(id: &Value) -> Resp {
+    let body = json!({
+        "jsonrpc": "2.0", "id": id,
+        "result": {"content": [{"type": "text", "text": "Passed. Nothing is posted in the room for this turn."}]},
+    });
+    Resp {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_string().into_bytes(),
     }
 }
 
@@ -606,6 +671,41 @@ mod tests {
         assert!(replies_of(202, false, "", None).is_empty());
         let e = &replies_of(401, false, "{}", Some(&id))[0];
         assert!(e.contains("HTTP 401") && e.contains("\"id\":7"), "{e}");
+    }
+
+    #[test]
+    fn pass_calls_are_recognized_and_answered() {
+        let call = |name: &str| {
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": name, "arguments": {"room": "room_1"}}})
+            .to_string()
+        };
+        assert_eq!(
+            pass_call(call("pass").as_bytes()),
+            Some((json!(7), "room_1".to_string()))
+        );
+        assert_eq!(pass_call(call("send").as_bytes()), None);
+        assert_eq!(pass_call(b"not json"), None);
+        let ok = Resp {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: br#"{"jsonrpc":"2.0","id":7,"result":{"content":[]}}"#.to_vec(),
+        };
+        assert!(succeeded(&ok, &json!(7)));
+        let refused = Resp {
+            body: br#"{"jsonrpc":"2.0","id":7,"result":{"isError":true}}"#.to_vec(),
+            ..ok
+        };
+        assert!(!succeeded(&refused, &json!(7)));
+        assert!(!succeeded(&Resp::error(502, "x"), &json!(7)));
+        let p: Value = serde_json::from_slice(&passed(&json!(7)).body).unwrap();
+        assert_eq!(p["id"], 7);
+        assert!(
+            p["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Passed")
+        );
     }
 
     #[test]

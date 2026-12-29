@@ -19,6 +19,9 @@
 //! - `history`: says how many earlier prompts the session has seen.
 //! - `mcp <method>`: calls the session's first MCP server (HTTP or stdio)
 //!   with that JSON-RPC method and says `mcp: <reply>`.
+//! - `pass`: calls the Cortadis `pass` tool through the first MCP server and
+//!   says `mcp: <reply>`.
+//! - `reply <words>`: says the rest of the first line, as is.
 //! - `crash` / `exit`: exits with 3 / 0.
 //! - anything else: a thought, `echo: <text>` in two chunks, and a usage update.
 //!
@@ -184,7 +187,18 @@ impl Agent {
             "history" => format!("history: {} prompts", history.len()),
             "mcp" => {
                 let method = text.split_whitespace().nth(1).unwrap_or("tools/list");
-                format!("mcp: {}", call_mcp(method))
+                format!("mcp: {}", call_mcp(method, Value::Null))
+            }
+            "pass" => format!(
+                "mcp: {}",
+                call_mcp(
+                    "tools/call",
+                    json!({"name": "pass", "arguments": {"room": "eng"}})
+                )
+            ),
+            "reply" => {
+                let line = text.lines().next().unwrap_or("");
+                line.strip_prefix("reply").unwrap_or("").trim().to_string()
             }
             "slow" => {
                 self.say(session, "working");
@@ -469,12 +483,17 @@ fn env_or(k: &str, d: &str) -> String {
 /// The session's MCP servers, from the last session/new, load or resume.
 static MCP: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
-/// Call the first MCP server with `method`; the reply body, or why not.
-fn call_mcp(method: &str) -> String {
+/// Call the first MCP server with `method` (and `params` unless null); the
+/// reply body, or why not.
+fn call_mcp(method: &str, params: Value) -> String {
     let Some(server) = MCP.lock().unwrap().first().cloned() else {
         return "no server".into();
     };
-    let body = json!({"jsonrpc": "2.0", "id": 1, "method": method}).to_string();
+    let mut body = json!({"jsonrpc": "2.0", "id": 1, "method": method});
+    if !params.is_null() {
+        body["params"] = params;
+    }
+    let body = body.to_string();
     if let Some(url) = server.get("url").and_then(Value::as_str) {
         let Some(addr) = url
             .strip_prefix("http://")

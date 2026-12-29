@@ -172,6 +172,21 @@ pub enum SyncMode {
 
 kebab_enum!(SyncMode { Off = "off", On = "on" });
 
+/// Which room messages reach the agent's session. `all` (the default) makes
+/// a room feel like a chat: every message arrives, framed as not addressed
+/// to the agent, and the agent replies only when it has something to add
+/// (otherwise it passes). `mentions` delivers only mentions of the agent and
+/// requests assigned to it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Listen {
+    #[default]
+    All,
+    Mentions,
+}
+
+kebab_enum!(Listen { All = "all", Mentions = "mentions" });
+
 /// Who a request comes from, for the agent's [`TrustPolicy`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -312,6 +327,9 @@ pub struct AgentSpec {
     pub dir: String,
     #[serde(default)]
     pub rooms: Vec<String>,
+    /// Which room messages reach the session: all (default) or mentions.
+    #[serde(default)]
+    pub listen: Listen,
     #[serde(default)]
     pub worktree: WorktreeMode,
     #[serde(default)]
@@ -386,6 +404,7 @@ impl AgentSpec {
             transcript_keep_days: DEFAULT_TRANSCRIPT_KEEP_DAYS,
             transcript_max_mb: DEFAULT_TRANSCRIPT_MAX_MB,
             sync: SyncMode::default(),
+            listen: Listen::default(),
             secret_env: Vec::new(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
@@ -471,6 +490,7 @@ impl AgentSpec {
         set!(harness);
         set!(dir);
         set!(rooms);
+        set!(listen);
         set!(worktree);
         set!(isolation);
         set!(vm_backend);
@@ -616,6 +636,8 @@ pub struct AgentPatch {
     pub dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<Listen>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -834,6 +856,15 @@ pub const FIELDS: &[FieldInfo] = &[
         "room",
         K::List,
         "Rooms the agent is in (zero or more)",
+    ),
+    choice(
+        f(
+            "listen",
+            "listen",
+            K::Choice,
+            "Room messages the agent hears: all (default; it replies or passes) or mentions (only mentions and requests)",
+        ),
+        Listen::CHOICES,
     ),
     choice(
         f(
@@ -1299,6 +1330,7 @@ mod tests {
             s.transcript_keep_days = 7;
             s.transcript_max_mb = 50;
             s.sync = SyncMode::On;
+            s.listen = Listen::Mentions;
             s.secret_env = vec!["X".into()];
             s.env = BTreeMap::from([("X".into(), "1".into())]);
             s.mounts = vec![];

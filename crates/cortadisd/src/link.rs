@@ -9,7 +9,16 @@
 //!
 //! Room to session: a request or handoff assigned to the agent, or a mention of
 //! it, becomes a prompt in its session, gated by the agent's trust policy
-//! (`trust::prompt`) with the sender's origin.
+//! (`trust::prompt`) with the sender's origin. With `listen = all` (the
+//! default) every other text message in its rooms reaches it too, framed as
+//! not addressed to it, with the last few messages for context: it replies
+//! only if it has something to add, and otherwise passes (the Cortadis `pass`
+//! tool through the MCP proxy, or a reply of exactly [`PASS`]), which posts
+//! nothing. Heard messages wait for [`DEBOUNCE`] of quiet and for the end of
+//! the agent's turn, so a burst becomes one prompt. Messages from other agents
+//! stop being heard after [`MAX_AGENT_STREAK`] agent messages in a row until a
+//! person speaks (mentions still arrive; the server's leads gate and budget
+//! stay the outer limit).
 //! Session to room: the request is accepted, the room sees the agent's working
 //! status while it runs, each permission prompt becomes an approval card, and
 //! the turn's end posts a short done line with where the session lives. The
@@ -23,12 +32,12 @@
 //! often than every 30 s) and the reconnect timer (exponential backoff with
 //! full jitter). REST calls run on the blocking pool.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use cortadis_daemon_protocol::FLAVOR;
-use cortadis_daemon_protocol::agent::{AgentInfo, Origin};
+use cortadis_daemon_protocol::agent::{AgentInfo, Listen, Origin};
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use futures_util::{SinkExt, StreamExt};
@@ -62,6 +71,23 @@ const KEEP_HANDLED: usize = 2000;
 const MAX_STATUS: usize = 120;
 const MAX_SUMMARY: usize = 600;
 const NOT_SIGNED_IN: &str = "not signed in";
+/// Heard messages wait this long after the last one before they are prompted.
+pub const DEBOUNCE: Duration = Duration::from_secs(2);
+/// ... but no longer than this after the first one.
+const MAX_DEBOUNCE: Duration = Duration::from_secs(10);
+/// Agent messages in a row (no person in between) still heard; later ones are
+/// not, unless they mention the agent.
+pub const MAX_AGENT_STREAK: u32 = 3;
+/// Messages kept per room for context, and how many a prompt shows.
+const RECENT: usize = 12;
+const CONTEXT: usize = 5;
+/// Heard messages in one prompt; older ones in a long backlog are skipped.
+const MAX_BATCH: usize = 20;
+const MAX_LINE: usize = 500;
+/// A reply of exactly this (its last line) is a pass, for harnesses without tools.
+pub const PASS: &str = "PASS";
+/// The session line the MCP proxy writes when the agent calls `pass`.
+pub const PASS_LINE: &str = "-- pass";
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -219,6 +245,55 @@ struct Item {
     room: String,
     request: Option<String>,
     title: String,
+    /// Heard, not addressed: no working status in the room, and nothing
+    /// posted if it cannot start.
+    quiet: bool,
+}
+
+/// A room message the agent heard without being addressed.
+struct Heard {
+    id: String,
+    by: String,
+    words: String,
+    origin: Origin,
+}
+
+/// What an agent hears in one room.
+#[derive(Default)]
+struct Ear {
+    /// (message ID, "@who: words"), oldest first, for context.
+    recent: VecDeque<(String, String)>,
+    /// Agent text messages since a person last spoke.
+    agent_streak: u32,
+    /// Heard messages not prompted yet.
+    batch: Vec<Heard>,
+    skipped: usize,
+    first_at: Option<Instant>,
+    /// When the batch is prompted; None while it waits for the turn to end.
+    due: Option<Instant>,
+}
+
+impl Ear {
+    fn remember(&mut self, id: &str, line: String) {
+        self.recent.push_back((id.to_string(), line));
+        while self.recent.len() > RECENT {
+            self.recent.pop_front();
+        }
+    }
+
+    /// The last few messages before `before` (a message ID), oldest first.
+    fn context(&self, before: &str) -> Vec<String> {
+        let end = self
+            .recent
+            .iter()
+            .position(|(id, _)| id == before)
+            .unwrap_or(self.recent.len());
+        let start = end.saturating_sub(CONTEXT);
+        self.recent
+            .range(start..end)
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
 }
 
 /// An approval card posted for a daemon decision.
@@ -248,6 +323,13 @@ struct Link {
     replies: HashMap<String, VecDeque<String>>,
     typed: HashMap<String, Instant>,
     machine_name: String,
+    /// (local agent, room) -> what it heard there.
+    ears: HashMap<(String, String), Ear>,
+    /// (local agent, room) subscribed from scratch: the backfill is history,
+    /// context only.
+    backfill: HashSet<(String, String)>,
+    /// Local agents that called `pass` in the current turn.
+    passed: HashSet<String>,
 }
 
 /// Start the link if it is on. It runs until the daemon exits.
@@ -279,6 +361,9 @@ pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
         card_of: HashMap::new(),
         replies: HashMap::new(),
         typed: HashMap::new(),
+        ears: HashMap::new(),
+        backfill: HashSet::new(),
+        passed: HashSet::new(),
     };
     log::info!("cortadis link: {} ({})", link.s.api_url, link.s.socket_url);
     Some(tokio::spawn(link.run(events)))
@@ -431,6 +516,7 @@ impl Link {
                         }
                     }
                 }
+                _ = sleep_opt(self.next_due()) => self.flush_due().await,
                 _ = sleep_opt(ping_at) => {
                     // TODO: stretch the heartbeat on battery power.
                     ping_at = Some(Instant::now() + self.s.heartbeat);
@@ -783,6 +869,9 @@ impl Link {
         };
         for id in ids {
             let after = l.rooms.get(&id).copied().unwrap_or(0);
+            if after == 0 {
+                self.backfill.insert((local.to_string(), id.clone()));
+            }
             self.send_as(
                 ws,
                 &l.id,
@@ -844,9 +933,10 @@ impl Link {
                 {
                     let room = str_of(&frame, "room").to_string();
                     let seq = frame.get("seq").and_then(Value::as_i64).unwrap_or(0);
-                    let last = l.rooms.entry(room).or_insert(0);
+                    let last = l.rooms.entry(room.clone()).or_insert(0);
                     *last = (*last).max(seq);
                     self.save();
+                    self.backfill.remove(&(local, room));
                 }
             }
             ("request", Some(agent)) => {
@@ -962,6 +1052,7 @@ impl Link {
                 room: room.clone(),
                 request: Some(id.clone()),
                 title: title.clone(),
+                quiet: false,
             },
         );
         if let Some(token) = self.token_of(agent)
@@ -1004,6 +1095,9 @@ impl Link {
             let Some(it) = self.items.remove(&item) else {
                 return;
             };
+            if it.quiet {
+                return;
+            }
             // Refused by the trust policy: decline the request, with the reason.
             if e.code == cortadis_daemon_protocol::rpc::codes::TRUST_REFUSED
                 && let (Some(req), Some(token)) = (&it.request, self.token_of(&it.agent))
@@ -1042,10 +1136,42 @@ impl Link {
             *last = seq;
             self.save();
         }
-        if str_of(&m, "from") == agent {
+        let kind = str_of(&m, "type").to_string();
+        let from = str_of(&m, "from").to_string();
+        let own = from == agent;
+        let from_agent = from.parse::<rtp::AgentId>().is_ok();
+        let by = str_of(&m, "from_handle").to_string();
+        let words = m
+            .pointer("/body/text")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| str_of(&m, "summary"))
+            .to_string();
+        let msg_id = str_of(&m, "id").to_string();
+
+        // Context and the agent streak see every message, the agent's own too.
+        let key = (local.clone(), room.clone());
+        let ear = self.ears.entry(key.clone()).or_default();
+        if from.parse::<rtp::PersonId>().is_ok()
+            && matches!(kind.as_str(), "text" | "block" | "action")
+        {
+            ear.agent_streak = 0;
+        }
+        if kind == "text" {
+            if from_agent {
+                ear.agent_streak = ear.agent_streak.saturating_add(1);
+            }
+            let who = if own {
+                format!("{by} (you)")
+            } else {
+                by.clone()
+            };
+            ear.remember(&msg_id, format!("{who}: {}", truncate(&words, MAX_LINE)));
+        }
+        let streak = ear.agent_streak;
+
+        if own {
             return;
         }
-        let kind = str_of(&m, "type");
         if kind == "action" {
             let target = str_of(&m, "correlation_id").to_string();
             if self.cards.contains_key(&target) {
@@ -1057,37 +1183,204 @@ impl Link {
             .get("mentions")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(agent)));
-        if kind != "text" || !mentioned {
+        if kind != "text" {
             return;
         }
-        let by = str_of(&m, "from_handle").to_string();
-        let words = m
-            .pointer("/body/text")
-            .and_then(Value::as_str)
-            .unwrap_or_else(|| str_of(&m, "summary"))
-            .to_string();
         let room_name = self
             .state
             .agents
             .get(&local)
             .and_then(|l| l.names.get(&room).cloned())
             .unwrap_or_else(|| room.clone());
-        let id = format!("mention:{}", str_of(&m, "id"));
+        let _ = ws;
+
+        if mentioned {
+            // Heard messages still waiting are in the context now.
+            let ear = self.ears.get_mut(&key).expect("inserted above");
+            ear.batch.clear();
+            ear.skipped = 0;
+            ear.first_at = None;
+            ear.due = None;
+            let context = ear.context(&msg_id);
+            let id = format!("mention:{msg_id}");
+            self.items.insert(
+                id.clone(),
+                Item {
+                    local: local.clone(),
+                    agent: agent.to_string(),
+                    room: room.clone(),
+                    request: None,
+                    title: truncate(&words, 80),
+                    quiet: false,
+                },
+            );
+            let mut text = format!(
+                "{words}\n\n({by} mentioned you in #{room_name}. Your reply goes back to the room when this turn ends.)"
+            );
+            if !context.is_empty() {
+                text.push_str(&format!(
+                    "\n\nEarlier in #{room_name}, oldest first:\n{}",
+                    context.join("\n")
+                ));
+            }
+            self.prompt(&local, text, origin, id, &room, &by).await;
+            return;
+        }
+
+        // Not addressed: heard, if the agent listens to everything.
+        let listen = self
+            .d
+            .agents
+            .info(&local)
+            .map(|i| i.spec.listen)
+            .unwrap_or_default();
+        if listen == Listen::Mentions || self.backfill.contains(&key) {
+            return;
+        }
+        if from_agent && streak > MAX_AGENT_STREAK {
+            log::debug!(
+                "cortadis link: {local}: not hearing {by} in #{room_name} ({streak} agent messages in a row)"
+            );
+            return;
+        }
+        let ear = self.ears.get_mut(&key).expect("inserted above");
+        ear.batch.push(Heard {
+            id: msg_id,
+            by,
+            words,
+            origin: origin.unwrap_or(Origin::Outside),
+        });
+        if ear.batch.len() > MAX_BATCH {
+            ear.batch.remove(0);
+            ear.skipped += 1;
+        }
+        let now = Instant::now();
+        let first = *ear.first_at.get_or_insert(now);
+        ear.due = Some((now + DEBOUNCE).min(first + MAX_DEBOUNCE));
+    }
+
+    /// When the next heard batch is due.
+    fn next_due(&self) -> Option<Instant> {
+        self.ears.values().filter_map(|e| e.due).min()
+    }
+
+    /// Prompt the heard batches that are due, unless their agent is mid-turn:
+    /// those wait for the turn to end.
+    async fn flush_due(&mut self) {
+        let now = Instant::now();
+        let due: Vec<(String, String)> = self
+            .ears
+            .iter()
+            .filter(|(_, e)| e.due.is_some_and(|t| t <= now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due {
+            let busy = self
+                .d
+                .agents
+                .info(&key.0)
+                .ok()
+                .and_then(|i| i.session)
+                .is_some_and(|s| s.busy || s.queued_prompts > 0);
+            if busy {
+                if let Some(e) = self.ears.get_mut(&key) {
+                    e.due = None;
+                }
+                continue;
+            }
+            self.hear(&key).await;
+        }
+    }
+
+    /// The agent's turn ended (or its session did): its waiting batches go now.
+    fn release(&mut self, local: &str) {
+        let now = Instant::now();
+        for ((l, _), e) in self.ears.iter_mut() {
+            if l == local && !e.batch.is_empty() && e.due.is_none() {
+                e.due = Some(now);
+            }
+        }
+    }
+
+    /// One prompt for everything the agent heard in a room since it last did.
+    async fn hear(&mut self, key: &(String, String)) {
+        let (local, room) = key;
+        let Some(agent) = self.state.agents.get(local).map(|l| l.id.clone()) else {
+            return;
+        };
+        let room_name = self
+            .state
+            .agents
+            .get(local)
+            .and_then(|l| l.names.get(room).cloned())
+            .unwrap_or_else(|| room.clone());
+        let Some(ear) = self.ears.get_mut(key) else {
+            return;
+        };
+        ear.due = None;
+        ear.first_at = None;
+        let batch = std::mem::take(&mut ear.batch);
+        let skipped = std::mem::take(&mut ear.skipped);
+        let (Some(first), Some(last)) = (batch.first(), batch.last()) else {
+            return;
+        };
+        let context = ear.context(&first.id);
+        // The least trusted sender decides what the trust policy does.
+        let origin = batch
+            .iter()
+            .map(|h| h.origin)
+            .min_by_key(|o| match o {
+                Origin::Outside => 0,
+                Origin::Org => 1,
+                Origin::Owner => 2,
+            })
+            .unwrap_or(Origin::Outside);
+        let mut senders: Vec<&str> = Vec::new();
+        for h in &batch {
+            if !senders.contains(&h.by.as_str()) {
+                senders.push(&h.by);
+            }
+        }
+        let by = senders.join(", ");
+        let mut text = if batch.len() == 1 {
+            format!(
+                "{}\n\n({} said this in #{room_name}, not addressed to you.)",
+                first.words, first.by
+            )
+        } else {
+            let mut t = format!("New messages in #{room_name}, not addressed to you:");
+            if skipped > 0 {
+                t.push_str(&format!("\n({skipped} earlier messages skipped)"));
+            }
+            for h in &batch {
+                t.push_str(&format!("\n{}: {}", h.by, h.words));
+            }
+            t
+        };
+        if !context.is_empty() {
+            text.push_str(&format!(
+                "\n\nEarlier in #{room_name}, oldest first:\n{}",
+                context.join("\n")
+            ));
+        }
+        text.push_str(&format!(
+            "\n\nYou are in #{room_name}, but nobody asked you. Reply only if you have something useful to add; your reply is posted in the room when this turn ends. Otherwise pass: call the cortadis `pass` tool with room \"{room}\" (or reply with exactly {PASS}). A pass posts nothing."
+        ));
+        let item = format!("heard:{}", last.id);
         self.items.insert(
-            id.clone(),
+            item.clone(),
             Item {
                 local: local.clone(),
-                agent: agent.to_string(),
+                agent,
                 room: room.clone(),
                 request: None,
-                title: truncate(&words, 80),
+                title: truncate(&last.words, 80),
+                quiet: true,
             },
         );
-        let text = format!(
-            "{words}\n\n({by} mentioned you in #{room_name}. Your reply goes back to the room when this turn ends.)"
-        );
-        let _ = ws;
-        self.prompt(&local, text, origin, id, &room, &by).await;
+        let (local, room) = (local.clone(), room.clone());
+        self.prompt(&local, text, Some(origin), item, &room, &by)
+            .await;
     }
 
     /// Someone approved or denied a card in the room: settle the decision.
@@ -1186,6 +1479,9 @@ impl Link {
                     }
                 }
                 OutputStream::Tool => self.progress(ws, &name, &line).await,
+                OutputStream::Daemon if line.starts_with(PASS_LINE) => {
+                    self.passed.insert(name);
+                }
                 _ => {}
             },
             Event::SessionTurnEnded {
@@ -1195,9 +1491,18 @@ impl Link {
                 ..
             } => {
                 let reply: Vec<String> = self.replies.remove(&name).unwrap_or_default().into();
+                let passed = self.passed.remove(&name)
+                    || reply
+                        .last()
+                        .is_some_and(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(PASS));
                 if let Some(it) = item.and_then(|i| self.items.remove(&i)) {
-                    self.done(it, &stop_reason, &reply.join("\n")).await;
+                    self.done(it, &stop_reason, &reply.join("\n"), passed).await;
                 }
+                self.release(&name);
+            }
+            Event::SessionExited { name, .. } => {
+                self.passed.remove(&name);
+                self.release(&name);
             }
             Event::DecisionRequested { decision } => self.card(decision).await,
             Event::DecisionResolved { id, answer, .. } => {
@@ -1218,7 +1523,7 @@ impl Link {
 
     /// The agent's working status in the room of the work it is on.
     async fn progress(&mut self, ws: &mut Option<Ws>, local: &str, line: &str) {
-        let Some(it) = self.items.values().find(|i| i.local == local) else {
+        let Some(it) = self.items.values().find(|i| i.local == local && !i.quiet) else {
             return;
         };
         let (agent, room) = (it.agent.clone(), it.room.clone());
@@ -1280,7 +1585,30 @@ impl Link {
     }
 
     /// The turn for a piece of room work ended: report it, without the transcript.
-    async fn done(&mut self, it: Item, stop_reason: &str, reply: &str) {
+    async fn done(&mut self, it: Item, stop_reason: &str, reply: &str, passed: bool) {
+        if passed && it.request.is_none() {
+            // Not interested: nothing in the room, a line in the transcript.
+            let room_name = self
+                .state
+                .agents
+                .get(&it.local)
+                .and_then(|l| l.names.get(&it.room).cloned())
+                .unwrap_or_else(|| it.room.clone());
+            let session = self
+                .d
+                .agents
+                .info(&it.local)
+                .ok()
+                .and_then(|i| i.session.map(|s| s.id));
+            crate::agents::session_log(
+                &self.d,
+                &it.local,
+                session,
+                OutputStream::Daemon,
+                &format!("-- passed in #{room_name}: nothing posted"),
+            );
+            return;
+        }
         let Some(token) = self.token_of(&it.agent) else {
             return;
         };
@@ -1355,6 +1683,24 @@ impl Link {
             .await?;
         Ok(str_of(&v, "id").to_string())
     }
+}
+
+/// The MCP proxy saw the agent call Cortadis `pass`: note it in the session,
+/// where the link (and the transcript) see it. The turn then posts nothing.
+pub fn note_pass(d: &Daemon, local: &str, room: &str) {
+    let session = d
+        .agents
+        .info(local)
+        .ok()
+        .and_then(|i| i.session.map(|s| s.id));
+    let room = if room.is_empty() { "a room" } else { room };
+    crate::agents::session_log(
+        d,
+        local,
+        session,
+        OutputStream::Daemon,
+        &format!("{PASS_LINE}: {local} passed in {room}"),
+    );
 }
 
 /// The harness option for a room answer: allow_once first, then any allow;
