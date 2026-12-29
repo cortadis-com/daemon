@@ -48,6 +48,16 @@ max_running = 4
 command = ["codex"]
 ```
 
+## Login service
+
+`service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall | status | restart` when no daemon is running (prints the status as JSON).
+
+- macOS: a LaunchAgent at `~/Library/LaunchAgents/com.cortadis.daemon.plist` (`RunAtLoad`, `KeepAlive`, `ProcessType Background`, `LowPriorityIO`, so App Nap and Low Power Mode can throttle it), loaded with `launchctl bootstrap gui/<uid>`.
+- Linux: a systemd user unit at `~/.config/systemd/user/cortadis-daemon.service` (`Restart=always`, idle IO class), managed with `systemctl --user`. For it to run without a login session, enable lingering: `loginctl enable-linger`.
+- Windows: not yet (needs the named pipe transport); the methods answer `UNSUPPORTED`.
+
+The unit runs `cortadisd --service`, which waits for the instance lock instead of refusing to start, so installing from a foreground daemon hands over cleanly when that daemon exits. The unit passes `CORTADIS_HOME` (and `CORTADIS_SOCKET` if overridden) so the service uses the same folder. Its own stdout and stderr go to `logs/service.log`; daemon logs stay in `logs/daemon.log`. Uninstalling from inside the service's daemon replies first, then stops it.
+
 ## Development
 
 ```

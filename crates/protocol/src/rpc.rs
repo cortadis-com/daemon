@@ -176,4 +176,6 @@ pub mod codes {
     pub const UNSUPPORTED: i32 = -32017;
     /// The harness command is not installed on this machine.
     pub const HARNESS_NOT_INSTALLED: i32 = -32018;
+    /// The login service manager (launchctl, systemctl) refused.
+    pub const SERVICE_FAILED: i32 = -32019;
 }

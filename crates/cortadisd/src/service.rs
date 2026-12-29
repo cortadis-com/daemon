@@ -1,0 +1,935 @@
+//! The per-user login service (#10).
+//!
+//! - macOS: a launchd LaunchAgent at
+//!   `~/Library/LaunchAgents/com.cortadis.daemon.plist`, `KeepAlive`, with
+//!   `ProcessType Background` and `LowPriorityIO` so App Nap and Low Power
+//!   Mode can throttle it.
+//! - Linux: a systemd user unit at
+//!   `$XDG_CONFIG_HOME/systemd/user/cortadis-daemon.service`, managed with
+//!   `systemctl --user`.
+//! - Windows: a stub until the named pipe transport exists.
+//!
+//! The unit starts `cortadisd --service`, which waits for the instance lock
+//! instead of exiting when another daemon holds it, so installing from a
+//! foreground daemon hands over cleanly when that one exits (no restart loop).
+//!
+//! Every command goes through a [`Runner`], so tests check the generated
+//! files and the exact commands without touching the real system.
+
+use std::path::{Path, PathBuf};
+
+use cortadis_daemon_protocol::paths::Paths;
+use cortadis_daemon_protocol::service::{
+    LAUNCHD_LABEL, SYSTEMD_UNIT, ServiceManager, ServiceStatus,
+};
+
+/// What a command printed and how it exited.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Output {
+    pub fn ok(stdout: impl Into<String>) -> Self {
+        Self {
+            code: 0,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn fail(code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            code,
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    pub fn success(&self) -> bool {
+        self.code == 0
+    }
+}
+
+/// Runs service manager commands.
+pub trait Runner: Send + Sync {
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output>;
+}
+
+/// The real system.
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output> {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        Ok(Output {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// Records each command line to a file and answers success with no output.
+/// `CORTADIS_SERVICE_RUNNER=record:<file>` selects it, for end-to-end tests.
+pub struct RecordRunner(pub PathBuf);
+
+impl Runner for RecordRunner {
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)?;
+        writeln!(f, "{program} {}", args.join(" "))?;
+        Ok(Output::ok(""))
+    }
+}
+
+/// The runner `CORTADIS_SERVICE_RUNNER` asks for, else the real system.
+pub fn runner_from_env() -> Box<dyn Runner> {
+    match std::env::var("CORTADIS_SERVICE_RUNNER") {
+        Ok(v) if v.starts_with("record:") => Box::new(RecordRunner(PathBuf::from(&v[7..]))),
+        _ => Box::new(SystemRunner),
+    }
+}
+
+/// Everything the unit file depends on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceEnv {
+    pub manager: ServiceManager,
+    /// The user's home folder.
+    pub home: PathBuf,
+    /// `$XDG_CONFIG_HOME`, if set (systemd).
+    pub xdg_config_home: Option<PathBuf>,
+    pub uid: u32,
+    /// The daemon binary the unit starts.
+    pub exe: PathBuf,
+    /// The daemon's folder and socket, passed to the unit explicitly.
+    pub paths: Paths,
+}
+
+impl ServiceEnv {
+    /// For this machine and user.
+    pub fn detect(paths: &Paths, exe: Option<PathBuf>) -> Result<Self, String> {
+        let exe = match exe {
+            Some(e) => e,
+            None => std::env::current_exe().map_err(|e| format!("finding cortadisd: {e}"))?,
+        };
+        let exe = std::fs::canonicalize(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .ok_or("cannot find the home folder")?;
+        Ok(Self {
+            manager: current_manager(),
+            home,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|x| !x.is_empty())
+                .map(PathBuf::from),
+            uid: uid(),
+            exe,
+            paths: paths.clone(),
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self.manager {
+            ServiceManager::Launchd => LAUNCHD_LABEL,
+            ServiceManager::Systemd => SYSTEMD_UNIT,
+            ServiceManager::Windows => "CortadisDaemon",
+        }
+    }
+
+    pub fn unit_path(&self) -> PathBuf {
+        match self.manager {
+            ServiceManager::Launchd => self
+                .home
+                .join("Library/LaunchAgents")
+                .join(format!("{LAUNCHD_LABEL}.plist")),
+            ServiceManager::Systemd => self
+                .xdg_config_home
+                .clone()
+                .unwrap_or_else(|| self.home.join(".config"))
+                .join("systemd/user")
+                .join(SYSTEMD_UNIT),
+            ServiceManager::Windows => self.paths.root.join("service.xml"),
+        }
+    }
+
+    /// The service's own stdout and stderr (panics, early errors).
+    pub fn log_path(&self) -> PathBuf {
+        self.paths.logs_dir().join("service.log")
+    }
+
+    /// Environment the unit sets, so the service uses this daemon's folder.
+    fn env_vars(&self) -> Vec<(&'static str, String)> {
+        let mut v = vec![("CORTADIS_HOME", self.paths.root.display().to_string())];
+        if self.paths.socket != Paths::at(&self.paths.root).socket {
+            v.push(("CORTADIS_SOCKET", self.paths.socket.display().to_string()));
+        }
+        v
+    }
+
+    fn domain(&self) -> String {
+        format!("gui/{}", self.uid)
+    }
+
+    fn target(&self) -> String {
+        format!("gui/{}/{LAUNCHD_LABEL}", self.uid)
+    }
+
+    /// The unit file contents.
+    pub fn render(&self) -> String {
+        match self.manager {
+            ServiceManager::Launchd => launchd_plist(self),
+            ServiceManager::Systemd => systemd_unit(self),
+            ServiceManager::Windows => String::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_manager() -> ServiceManager {
+    ServiceManager::Launchd
+}
+
+#[cfg(windows)]
+fn current_manager() -> ServiceManager {
+    ServiceManager::Windows
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn current_manager() -> ServiceManager {
+    ServiceManager::Systemd
+}
+
+#[cfg(unix)]
+fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn uid() -> u32 {
+    0
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn launchd_plist(env: &ServiceEnv) -> String {
+    let mut vars = String::new();
+    for (k, v) in env.env_vars() {
+        vars.push_str(&format!(
+            "        <key>{k}</key>\n        <string>{}</string>\n",
+            xml_escape(&v)
+        ));
+    }
+    let log = xml_escape(&env.log_path().display().to_string());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LAUNCHD_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>--service</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+{vars}    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#,
+        exe = xml_escape(&env.exe.display().to_string()),
+    )
+}
+
+/// Quote one word for systemd's command line and Environment= parsing.
+fn systemd_quote(s: &str) -> String {
+    let s = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{s}\"")
+}
+
+pub fn systemd_unit(env: &ServiceEnv) -> String {
+    let mut vars = String::new();
+    for (k, v) in env.env_vars() {
+        vars.push_str(&format!(
+            "Environment={}\n",
+            systemd_quote(&format!("{k}={v}"))
+        ));
+    }
+    format!(
+        "[Unit]
+Description=Cortadis daemon
+Documentation=https://github.com/cortadis-com/daemon
+
+[Service]
+Type=simple
+ExecStart={exe} --service
+{vars}Restart=always
+RestartSec=5
+Nice=5
+IOSchedulingClass=idle
+StandardOutput=append:{log}
+StandardError=append:{log}
+
+[Install]
+WantedBy=default.target
+",
+        exe = systemd_quote(&env.exe.display().to_string()),
+        log = env.log_path().display(),
+    )
+}
+
+fn args(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+fn run(runner: &dyn Runner, program: &str, a: &[&str]) -> Result<Output, String> {
+    runner
+        .run(program, &args(a))
+        .map_err(|e| format!("running {program}: {e}"))
+}
+
+fn must(runner: &dyn Runner, program: &str, a: &[&str]) -> Result<Output, String> {
+    let out = run(runner, program, a)?;
+    if !out.success() {
+        return Err(format!(
+            "{program} {} failed ({}): {}",
+            a.join(" "),
+            out.code,
+            out.stderr.trim()
+        ));
+    }
+    Ok(out)
+}
+
+fn unsupported() -> String {
+    "the Windows login service is not implemented yet (it needs the named pipe transport)".into()
+}
+
+fn write_unit(env: &ServiceEnv) -> Result<bool, String> {
+    let path = env.unit_path();
+    let contents = env.render();
+    let changed = std::fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::create_dir_all(env.paths.logs_dir())
+        .map_err(|e| format!("{}: {e}", env.paths.logs_dir().display()))?;
+    if changed {
+        std::fs::write(&path, contents).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(changed)
+}
+
+/// Write the unit and start it. `in_service` is true when the caller is the
+/// service's own daemon: reloading would kill it mid-reply, so a changed unit
+/// then takes effect on the next restart.
+pub fn install(
+    env: &ServiceEnv,
+    runner: &dyn Runner,
+    in_service: bool,
+) -> Result<ServiceStatus, String> {
+    let mut note = None;
+    match env.manager {
+        ServiceManager::Launchd => {
+            let changed = write_unit(env)?;
+            let plist = env.unit_path().display().to_string();
+            let loaded = run(runner, "launchctl", &["print", &env.target()])?.success();
+            if loaded && in_service {
+                if changed {
+                    note = Some("unit updated; takes effect on the next restart".into());
+                }
+            } else {
+                if loaded {
+                    run(runner, "launchctl", &["bootout", &env.target()])?;
+                }
+                // A previous `launchctl disable` would block bootstrap.
+                run(runner, "launchctl", &["enable", &env.target()])?;
+                must(runner, "launchctl", &["bootstrap", &env.domain(), &plist])?;
+            }
+        }
+        ServiceManager::Systemd => {
+            let changed = write_unit(env)?;
+            must(runner, "systemctl", &["--user", "daemon-reload"])?;
+            must(runner, "systemctl", &["--user", "enable", SYSTEMD_UNIT])?;
+            if in_service {
+                if changed {
+                    note = Some("unit updated; takes effect on the next restart".into());
+                }
+            } else {
+                must(runner, "systemctl", &["--user", "restart", SYSTEMD_UNIT])?;
+            }
+        }
+        ServiceManager::Windows => return Err(unsupported()),
+    }
+    let mut st = status(env, runner)?;
+    st.note = note;
+    Ok(st)
+}
+
+/// Stop the service and remove the unit. Stopping the service's own daemon
+/// is left to [`stop_command`], run after the reply is out.
+pub fn uninstall(
+    env: &ServiceEnv,
+    runner: &dyn Runner,
+    in_service: bool,
+) -> Result<ServiceStatus, String> {
+    let path = env.unit_path();
+    match env.manager {
+        ServiceManager::Launchd => {
+            if !in_service && run(runner, "launchctl", &["print", &env.target()])?.success() {
+                must(runner, "launchctl", &["bootout", &env.target()])?;
+            }
+            remove(&path)?;
+        }
+        ServiceManager::Systemd => {
+            if in_service {
+                must(runner, "systemctl", &["--user", "disable", SYSTEMD_UNIT])?;
+            } else {
+                // Not installed is fine.
+                run(
+                    runner,
+                    "systemctl",
+                    &["--user", "disable", "--now", SYSTEMD_UNIT],
+                )?;
+            }
+            remove(&path)?;
+            must(runner, "systemctl", &["--user", "daemon-reload"])?;
+        }
+        ServiceManager::Windows => return Err(unsupported()),
+    }
+    let mut st = status(env, runner)?;
+    if in_service {
+        st.note = Some("the service's daemon stops now".into());
+    }
+    Ok(st)
+}
+
+/// The command that stops the service's own daemon (for uninstall from inside it).
+pub fn stop_command(env: &ServiceEnv) -> Option<(String, Vec<String>)> {
+    match env.manager {
+        ServiceManager::Launchd => Some(("launchctl".into(), args(&["bootout", &env.target()]))),
+        ServiceManager::Systemd => {
+            Some(("systemctl".into(), args(&["--user", "stop", SYSTEMD_UNIT])))
+        }
+        ServiceManager::Windows => None,
+    }
+}
+
+pub fn restart(env: &ServiceEnv, runner: &dyn Runner) -> Result<ServiceStatus, String> {
+    match env.manager {
+        ServiceManager::Launchd => {
+            must(runner, "launchctl", &["kickstart", "-k", &env.target()])?;
+        }
+        ServiceManager::Systemd => {
+            must(runner, "systemctl", &["--user", "restart", SYSTEMD_UNIT])?;
+        }
+        ServiceManager::Windows => return Err(unsupported()),
+    }
+    status(env, runner)
+}
+
+fn remove(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn status(env: &ServiceEnv, runner: &dyn Runner) -> Result<ServiceStatus, String> {
+    let path = env.unit_path();
+    let unit = std::fs::read_to_string(&path).ok();
+    let mut st = ServiceStatus {
+        manager: env.manager,
+        name: env.name().into(),
+        unit_path: path.display().to_string(),
+        installed: unit.is_some(),
+        loaded: false,
+        running: false,
+        pid: None,
+        exe: unit.as_deref().and_then(|u| unit_exe(env.manager, u)),
+        log_path: env.log_path().display().to_string(),
+        note: None,
+    };
+    match env.manager {
+        ServiceManager::Launchd => {
+            let out = run(runner, "launchctl", &["print", &env.target()])?;
+            if out.success() {
+                st.loaded = true;
+                st.pid = launchd_field(&out.stdout, "pid").and_then(|p| p.parse().ok());
+                st.running =
+                    launchd_field(&out.stdout, "state") == Some("running") || st.pid.is_some();
+            }
+        }
+        ServiceManager::Systemd => {
+            let out = run(
+                runner,
+                "systemctl",
+                &[
+                    "--user",
+                    "show",
+                    SYSTEMD_UNIT,
+                    "--property=UnitFileState,ActiveState,MainPID",
+                ],
+            )?;
+            if out.success() {
+                let prop = |k: &str| {
+                    out.stdout
+                        .lines()
+                        .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+                        .map(str::trim)
+                };
+                st.loaded = prop("UnitFileState") == Some("enabled");
+                st.running = prop("ActiveState") == Some("active");
+                st.pid = prop("MainPID")
+                    .and_then(|p| p.parse().ok())
+                    .filter(|p| *p != 0);
+            }
+        }
+        ServiceManager::Windows => st.note = Some(unsupported()),
+    }
+    Ok(st)
+}
+
+/// `key = value` from `launchctl print` (top-level, tab indented).
+fn launchd_field<'a>(out: &'a str, key: &str) -> Option<&'a str> {
+    out.lines().find_map(|l| {
+        let (k, v) = l.trim().split_once(" = ")?;
+        (k == key).then_some(v.trim())
+    })
+}
+
+/// The binary a unit file starts.
+fn unit_exe(manager: ServiceManager, unit: &str) -> Option<String> {
+    match manager {
+        ServiceManager::Launchd => {
+            let after = unit.split("<key>ProgramArguments</key>").nth(1)?;
+            let s = after.split("<string>").nth(1)?.split("</string>").next()?;
+            Some(
+                s.replace("&quot;", "\"")
+                    .replace("&gt;", ">")
+                    .replace("&lt;", "<")
+                    .replace("&amp;", "&"),
+            )
+        }
+        ServiceManager::Systemd => {
+            let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+            let rest = line.strip_prefix('"')?;
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => out.push(chars.next()?),
+                    '"' => break,
+                    '%' => {
+                        chars.next();
+                        out.push('%');
+                    }
+                    c => out.push(c),
+                }
+            }
+            Some(out)
+        }
+        ServiceManager::Windows => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// Records every command and answers from a script (default: success, no output).
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: Mutex<Vec<String>>,
+        answers: Mutex<VecDeque<(String, Output)>>,
+    }
+
+    impl FakeRunner {
+        /// The next command starting with `prefix` gets `out`.
+        fn answer(&self, prefix: &str, out: Output) {
+            self.answers
+                .lock()
+                .unwrap()
+                .push_back((prefix.to_string(), out));
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<Output> {
+            let line = format!("{program} {}", args.join(" "));
+            self.calls.lock().unwrap().push(line.clone());
+            let mut answers = self.answers.lock().unwrap();
+            if let Some(i) = answers
+                .iter()
+                .position(|(p, _)| line.starts_with(p.as_str()))
+            {
+                return Ok(answers.remove(i).unwrap().1);
+            }
+            Ok(Output::ok(""))
+        }
+    }
+
+    struct Tmp(PathBuf);
+
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("cds-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn env(manager: ServiceManager, tmp: &Tmp) -> ServiceEnv {
+        ServiceEnv {
+            manager,
+            home: tmp.0.join("home"),
+            xdg_config_home: None,
+            uid: 501,
+            exe: PathBuf::from("/opt/cortadis/bin/cortadisd"),
+            paths: Paths::at(tmp.0.join("home/.config/cortadis")),
+        }
+    }
+
+    #[test]
+    fn launchd_plist_contents() {
+        let tmp = Tmp::new("plist");
+        let mut e = env(ServiceManager::Launchd, &tmp);
+        e.exe = PathBuf::from("/Apps/A&B/cortadisd");
+        let p = launchd_plist(&e);
+        let root = e.paths.root.display().to_string();
+        let expected = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.cortadis.daemon</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Apps/A&amp;B/cortadisd</string>
+        <string>--service</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>CORTADIS_HOME</key>
+        <string>{root}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{root}/logs/service.log</string>
+    <key>StandardErrorPath</key>
+    <string>{root}/logs/service.log</string>
+</dict>
+</plist>
+"#
+        );
+        assert_eq!(p, expected);
+        assert_eq!(
+            unit_exe(ServiceManager::Launchd, &p).as_deref(),
+            Some("/Apps/A&B/cortadisd")
+        );
+        assert_eq!(
+            e.unit_path(),
+            tmp.0
+                .join("home/Library/LaunchAgents/com.cortadis.daemon.plist")
+        );
+    }
+
+    #[test]
+    fn socket_override_is_passed() {
+        let tmp = Tmp::new("sock");
+        let mut e = env(ServiceManager::Launchd, &tmp);
+        e.paths.socket = PathBuf::from("/run/x.sock");
+        assert!(
+            launchd_plist(&e)
+                .contains("<key>CORTADIS_SOCKET</key>\n        <string>/run/x.sock</string>")
+        );
+        e.manager = ServiceManager::Systemd;
+        assert!(systemd_unit(&e).contains("Environment=\"CORTADIS_SOCKET=/run/x.sock\"\n"));
+    }
+
+    #[test]
+    fn systemd_unit_contents() {
+        let tmp = Tmp::new("unit");
+        let mut e = env(ServiceManager::Systemd, &tmp);
+        e.exe = PathBuf::from("/home/me/my bin/100%/cortadisd");
+        let u = systemd_unit(&e);
+        let root = e.paths.root.display().to_string();
+        let expected = format!(
+            "[Unit]
+Description=Cortadis daemon
+Documentation=https://github.com/cortadis-com/daemon
+
+[Service]
+Type=simple
+ExecStart=\"/home/me/my bin/100%%/cortadisd\" --service
+Environment=\"CORTADIS_HOME={root}\"
+Restart=always
+RestartSec=5
+Nice=5
+IOSchedulingClass=idle
+StandardOutput=append:{root}/logs/service.log
+StandardError=append:{root}/logs/service.log
+
+[Install]
+WantedBy=default.target
+"
+        );
+        assert_eq!(u, expected);
+        assert_eq!(
+            unit_exe(ServiceManager::Systemd, &u).as_deref(),
+            Some("/home/me/my bin/100%/cortadisd")
+        );
+        assert_eq!(
+            e.unit_path(),
+            tmp.0
+                .join("home/.config/systemd/user/cortadis-daemon.service")
+        );
+        e.xdg_config_home = Some(tmp.0.join("xdg"));
+        assert_eq!(
+            e.unit_path(),
+            tmp.0.join("xdg/systemd/user/cortadis-daemon.service")
+        );
+    }
+
+    const PRINT_RUNNING: &str = "gui/501/com.cortadis.daemon = {\n\tactive count = 1\n\tpath = /x.plist\n\tstate = running\n\n\tprogram = /opt/cortadis/bin/cortadisd\n\tpid = 4242\n}\n";
+
+    #[test]
+    fn launchd_install_status_restart_uninstall() {
+        let tmp = Tmp::new("ld");
+        let e = env(ServiceManager::Launchd, &tmp);
+        let r = FakeRunner::default();
+        // Not loaded yet, then loaded and running.
+        r.answer(
+            "launchctl print",
+            Output::fail(113, "Could not find service"),
+        );
+        r.answer("launchctl print", Output::ok(PRINT_RUNNING));
+        let st = install(&e, &r, false).unwrap();
+        let plist = e.unit_path().display().to_string();
+        assert_eq!(
+            r.calls(),
+            vec![
+                "launchctl print gui/501/com.cortadis.daemon".to_string(),
+                "launchctl enable gui/501/com.cortadis.daemon".into(),
+                format!("launchctl bootstrap gui/501 {plist}"),
+                "launchctl print gui/501/com.cortadis.daemon".into(),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), launchd_plist(&e));
+        assert!(st.installed && st.loaded && st.running);
+        assert_eq!(st.pid, Some(4242));
+        assert_eq!(st.exe.as_deref(), Some("/opt/cortadis/bin/cortadisd"));
+        assert_eq!(st.manager, ServiceManager::Launchd);
+        assert_eq!(st.name, "com.cortadis.daemon");
+
+        // Reinstall while loaded: bootout first.
+        let r = FakeRunner::default();
+        r.answer("launchctl print", Output::ok(PRINT_RUNNING));
+        install(&e, &r, false).unwrap();
+        assert_eq!(
+            r.calls()[1],
+            "launchctl bootout gui/501/com.cortadis.daemon"
+        );
+
+        // From inside the service: no reload.
+        let r = FakeRunner::default();
+        r.answer("launchctl print", Output::ok(PRINT_RUNNING));
+        r.answer("launchctl print", Output::ok(PRINT_RUNNING));
+        let st = install(&e, &r, true).unwrap();
+        assert_eq!(r.calls().len(), 2);
+        assert_eq!(st.note, None);
+
+        let r = FakeRunner::default();
+        restart(&e, &r).unwrap();
+        assert_eq!(
+            r.calls()[0],
+            "launchctl kickstart -k gui/501/com.cortadis.daemon"
+        );
+
+        let r = FakeRunner::default();
+        r.answer("launchctl print", Output::ok(PRINT_RUNNING));
+        r.answer("launchctl print", Output::fail(113, ""));
+        let st = uninstall(&e, &r, false).unwrap();
+        assert_eq!(
+            r.calls(),
+            vec![
+                "launchctl print gui/501/com.cortadis.daemon",
+                "launchctl bootout gui/501/com.cortadis.daemon",
+                "launchctl print gui/501/com.cortadis.daemon",
+            ]
+        );
+        assert!(!st.installed && !st.loaded && !st.running);
+        assert!(!Path::new(&plist).exists());
+        assert_eq!(
+            stop_command(&e),
+            Some((
+                "launchctl".into(),
+                args(&["bootout", "gui/501/com.cortadis.daemon"])
+            ))
+        );
+    }
+
+    #[test]
+    fn launchd_bootstrap_failure_is_reported() {
+        let tmp = Tmp::new("ldf");
+        let e = env(ServiceManager::Launchd, &tmp);
+        let r = FakeRunner::default();
+        r.answer("launchctl print", Output::fail(113, ""));
+        r.answer(
+            "launchctl bootstrap",
+            Output::fail(5, "Bootstrap failed: 5: Input/output error"),
+        );
+        let err = install(&e, &r, false).unwrap_err();
+        assert!(err.contains("Input/output error"), "{err}");
+    }
+
+    #[test]
+    fn systemd_install_status_restart_uninstall() {
+        let tmp = Tmp::new("sd");
+        let e = env(ServiceManager::Systemd, &tmp);
+        let r = FakeRunner::default();
+        r.answer(
+            "systemctl --user show",
+            Output::ok("UnitFileState=enabled\nActiveState=active\nMainPID=777\n"),
+        );
+        let st = install(&e, &r, false).unwrap();
+        assert_eq!(
+            r.calls(),
+            vec![
+                "systemctl --user daemon-reload",
+                "systemctl --user enable cortadis-daemon.service",
+                "systemctl --user restart cortadis-daemon.service",
+                "systemctl --user show cortadis-daemon.service --property=UnitFileState,ActiveState,MainPID",
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(e.unit_path()).unwrap(),
+            systemd_unit(&e)
+        );
+        assert!(st.installed && st.loaded && st.running);
+        assert_eq!(st.pid, Some(777));
+
+        // From inside the service, with a changed unit: no restart, a note.
+        let mut e2 = e.clone();
+        e2.exe = PathBuf::from("/usr/local/bin/cortadisd");
+        let r = FakeRunner::default();
+        let st = install(&e2, &r, true).unwrap();
+        assert!(!r.calls().iter().any(|c| c.contains("restart")));
+        assert!(st.note.unwrap().contains("next restart"));
+
+        let r = FakeRunner::default();
+        restart(&e, &r).unwrap();
+        assert_eq!(
+            r.calls()[0],
+            "systemctl --user restart cortadis-daemon.service"
+        );
+
+        let r = FakeRunner::default();
+        r.answer(
+            "systemctl --user show",
+            Output::ok("UnitFileState=\nActiveState=inactive\nMainPID=0\n"),
+        );
+        let st = uninstall(&e, &r, false).unwrap();
+        assert_eq!(
+            &r.calls()[..2],
+            &[
+                "systemctl --user disable --now cortadis-daemon.service",
+                "systemctl --user daemon-reload",
+            ]
+        );
+        assert!(!st.installed && !st.loaded && !st.running);
+        assert_eq!(st.pid, None);
+
+        // Inside the service: disable only; the stop comes after the reply.
+        let r = FakeRunner::default();
+        let st = uninstall(&e, &r, true).unwrap();
+        assert_eq!(
+            r.calls()[0],
+            "systemctl --user disable cortadis-daemon.service"
+        );
+        assert!(st.note.is_some());
+        assert_eq!(
+            stop_command(&e),
+            Some((
+                "systemctl".into(),
+                args(&["--user", "stop", "cortadis-daemon.service"])
+            ))
+        );
+    }
+
+    #[test]
+    fn windows_is_a_stub() {
+        let tmp = Tmp::new("win");
+        let e = env(ServiceManager::Windows, &tmp);
+        let r = FakeRunner::default();
+        assert!(
+            install(&e, &r, false)
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(uninstall(&e, &r, false).is_err());
+        let st = status(&e, &r).unwrap();
+        assert!(!st.installed && !st.running);
+        assert!(st.note.is_some());
+        assert!(r.calls().is_empty());
+    }
+}

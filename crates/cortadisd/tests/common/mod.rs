@@ -104,7 +104,14 @@ impl TestDaemon {
     }
 
     pub fn start_in(home: Home) -> Self {
-        let child = command(&home.0).spawn().unwrap();
+        Self::start_with(home, &[])
+    }
+
+    /// Start with extra environment variables.
+    pub fn start_with(home: Home, env: &[(&str, &str)]) -> Self {
+        let mut cmd = command(&home.0);
+        cmd.envs(env.iter().copied());
+        let child = cmd.spawn().unwrap();
         let d = TestDaemon { home, child };
         d.wait_ready();
         d

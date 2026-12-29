@@ -20,6 +20,7 @@ pub mod methods;
 #[cfg(feature = "paths")]
 pub mod paths;
 pub mod rpc;
+pub mod service;
 
 #[cfg(unix)]
 pub mod client;

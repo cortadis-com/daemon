@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 use crate::agents::Agents;
 use crate::config::Config;
 use crate::secrets::SecretStore;
+use crate::service::{Runner, SystemRunner};
 
 pub struct Daemon {
     pub paths: Paths,
@@ -18,6 +19,10 @@ pub struct Daemon {
     pub started_at: SystemTime,
     pub secrets: Box<dyn SecretStore>,
     pub agents: Agents,
+    /// Runs launchctl / systemctl for `service.*`; tests swap it out.
+    pub service_runner: Box<dyn Runner>,
+    /// Started by the login service (`--service`).
+    pub in_service: bool,
     events: broadcast::Sender<Event>,
     next_id: AtomicU64,
 }
@@ -34,6 +39,8 @@ impl Daemon {
             started_at: SystemTime::now(),
             secrets,
             agents,
+            service_runner: Box::new(SystemRunner),
+            in_service: false,
             events,
             next_id: AtomicU64::new(1),
         }

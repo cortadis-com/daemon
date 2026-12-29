@@ -24,14 +24,30 @@ pub fn lock_path(socket: &Path) -> PathBuf {
 
 impl InstanceLock {
     pub fn acquire(socket: &Path) -> Result<Self, LockError> {
-        let path = lock_path(socket);
-        let mut file = OpenOptions::new()
+        let file = Self::open(socket)?;
+        Self::finish(file)
+    }
+
+    /// Wait until no other daemon holds the lock (the login service uses
+    /// this, so a foreground daemon hands over when it exits). Blocks in the
+    /// kernel; no polling.
+    pub fn acquire_wait(socket: &Path) -> Result<Self, LockError> {
+        let file = Self::open(socket)?;
+        file.lock().map_err(LockError::Io)?;
+        Self::write_pid(file)
+    }
+
+    fn open(socket: &Path) -> Result<File, LockError> {
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
-            .map_err(LockError::Io)?;
+            .open(lock_path(socket))
+            .map_err(LockError::Io)
+    }
+
+    fn finish(mut file: File) -> Result<Self, LockError> {
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -41,6 +57,10 @@ impl InstanceLock {
             }
             Err(TryLockError::Error(e)) => return Err(LockError::Io(e)),
         }
+        Self::write_pid(file)
+    }
+
+    fn write_pid(mut file: File) -> Result<Self, LockError> {
         file.set_len(0).map_err(LockError::Io)?;
         file.seek(SeekFrom::Start(0)).map_err(LockError::Io)?;
         write!(file, "{}", std::process::id()).map_err(LockError::Io)?;
