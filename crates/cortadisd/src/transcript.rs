@@ -266,6 +266,8 @@ fn record_aad(id: &str, seq: u64) -> Vec<u8> {
     format!("{id}/{seq}").into_bytes()
 }
 
+const NO_MASTER: &str = "no transcript key in the keychain";
+
 /// The machine key from the keychain, created on first use.
 fn master(st: &mut State, secrets: &dyn SecretStore, create: bool) -> Result<Key, String> {
     if let Some(k) = st.master {
@@ -283,7 +285,7 @@ fn master(st: &mut State, secrets: &dyn SecretStore, create: bool) -> Result<Key
                 .map_err(|e| e.to_string())?;
             k
         }
-        None => return Err("no transcript key in the keychain".into()),
+        None => return Err(NO_MASTER.into()),
     };
     st.master = Some(key);
     Ok(key)
@@ -304,10 +306,32 @@ fn agent_cipher(
     let path = dir.join("key");
     let key = match std::fs::read(&path) {
         Ok(sealed) => {
-            let m = master(st, secrets, false)?;
-            let plain = unseal(&cipher(&m), AGENT_KEY_AAD, &sealed)
-                .ok_or("the transcript key does not match this machine's key")?;
-            Key::try_from(plain.as_slice()).map_err(|_| "bad agent transcript key")?
+            // A keychain that cannot answer is an error; one that has no
+            // machine key (or another one) means this agent's records are
+            // unreadable for good.
+            let m = match master(st, secrets, false) {
+                Ok(m) => Some(m),
+                Err(e) if e == NO_MASTER => None,
+                Err(e) => return Err(e),
+            };
+            match m.and_then(|m| unseal(&cipher(&m), AGENT_KEY_AAD, &sealed)) {
+                Some(plain) => {
+                    Key::try_from(plain.as_slice()).map_err(|_| "bad agent transcript key")?
+                }
+                None if create => {
+                    // Start over so recording goes on; what was sealed
+                    // with the lost key stays unreadable either way.
+                    let m = master(st, secrets, true)?;
+                    let k: Key = random();
+                    write_private(&path, &seal(&cipher(&m), AGENT_KEY_AAD, &k))
+                        .map_err(|e| e.to_string())?;
+                    log::warn!(
+                        "agent {agent}: its transcript key no longer opens with this machine's key (keychain reset?); started a new one, older transcripts and log lines are unreadable"
+                    );
+                    k
+                }
+                None => return Err("the transcript key does not match this machine's key".into()),
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             let m = master(st, secrets, true)?;
