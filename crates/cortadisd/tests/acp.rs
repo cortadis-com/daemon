@@ -18,10 +18,13 @@ use cortadis_daemon_protocol::rpc::codes;
 
 fn spec(d: &TestDaemon, name: &str) -> AgentSpec {
     let mut s = AgentSpec::new(name, "fake", d.project(name));
-    s.env.insert(
-        "FAKE_ACP_STATE".into(),
-        d.home.0.join("fake-state").display().to_string(),
-    );
+    s.env
+        .insert("FAKE_ACP_STATE".into(), d.project("fake-state"));
+    // The fake keeps session histories there, outside the agent's folder.
+    s.mounts.push(Mount {
+        path: d.project("fake-state"),
+        read_only: false,
+    });
     s
 }
 
@@ -98,7 +101,7 @@ fn prompt(c: &mut Client, name: &str, text: &str) {
     c.call::<AgentPrompt>(&PromptParams {
         name: name.into(),
         text: text.into(),
-        queue: false,
+        ..Default::default()
     })
     .unwrap();
 }

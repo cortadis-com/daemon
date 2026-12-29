@@ -87,6 +87,28 @@ The mode in effect is `session.mode` in `agent.get`, and mode changes are in the
 
 When a harness asks for permission (`session/request_permission`), the session waits on a decision: `decision.list` shows what is waiting and `decision.answer` settles it with one of the harness's options (`allow`, `reject`, ...; each option's `description` is its ACP kind). The first answer wins; later ones get CONFLICT "already decided by X via Y". Unanswered decisions time out per the agent's `decisions.timeout_secs` and `decisions.on_timeout` (default: deny after an hour; permissions have no recommended option, so `recommended` also denies). `agent.cancel` and session exit resolve waiting decisions as cancelled. Every decision and answer is in the session log and goes out as `decision_requested` / `decision_resolved` events.
 
+## Isolation
+
+Every process the daemon starts for an agent, harness sessions and `agent.exec` shells alike, runs in the same sandbox, picked by the spec's `isolation`. `inspect` (`agent.get`) shows it under `session.sandbox` (backend, network, proxy port, allowlist, and notes on anything this machine cannot enforce); `agent.exec` returns it too.
+
+- `process` (tier 1, the default): an OS sandbox per process.
+  - macOS: Seatbelt through `/usr/bin/sandbox-exec` with a generated profile.
+  - Linux: Landlock (filesystem, and TCP connect on Linux 6.7+) plus a seccomp filter (UDP and raw sockets, io_uring), applied by `cortadisd __sandbox` before it execs the command. Without Landlock it falls back to bubblewrap; with neither, `process` is refused (set `isolation none` to run unsandboxed).
+  - Windows: not yet; `process` answers UNSUPPORTED.
+- `vm` (tier 2, a container or microVM per agent): #19. UNSUPPORTED until that backend lands.
+- `none`: no sandbox. An explicit choice, shown as backend `none`.
+
+What `process` allows:
+
+- Writes: the workdir (dir or worktree, plus the main repository's git dir for a worktree), `mounts` (`PATH:ro` is read-only), temp folders, package caches (`~/.npm`, `~/.cache`, `~/.cargo/registry`, ...), and the harness's own state (`~/.claude`, `~/.claude.json`, `~/.codex`). Git hooks and harness files that run code later (`~/.claude/settings.json`, `~/.codex/config.toml`) stay read-only on macOS.
+- Hidden (no read, no write): `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, `~/.netrc`, `~/.docker/config.json`, the Keychains, `~/.kube`, `~/.config/gcloud`, `~/.azure`, `~/.git-credentials`, cargo and PyPI credentials, `.env*` files outside the workdir and mounts (on Linux only those directly in HOME), and the daemon's own folder and socket. Mounting a hidden location (for example `~/Library/Keychains:ro`) opts in to it.
+- Network: `none`; `allowlist`, only through a proxy the daemon runs on 127.0.0.1 for that process (`HTTPS_PROXY` and `HTTP_PROXY` point at it), letting through the harness's model API hosts, github.com, registry.npmjs.org, crates.io, pypi.org and the spec's `network_allow` (`example.com` or `*.example.com`); or `full`.
+- Limits: `limits.memory_mb` as RLIMIT_DATA (advisory on macOS); `limits.cpus` with `limits.wall_time_secs` as an RLIMIT_CPU budget. cgroups are not used yet.
+
+Claude Code on macOS keeps its sign-in in the Keychain, which is hidden; mount `~/Library/Keychains:ro` for such an agent (this also exposes other Keychain items readable by `/usr/bin/security`). A model API gateway on localhost needs `network_allow = ["127.0.0.1"]`.
+
+Trust policy: `agent.prompt` takes an optional `origin` (`owner`, `org`, `outside`; absent means owner) and `requested_by`. The agent's `trust.<origin>` decides: `process` delivers, `approval` queues a decision of kind `trust` and delivers only on `allow`, `deny` refuses with TRUST_REFUSED, `vm` needs the agent at isolation `vm`.
+
 ## Login service
 
 `service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall | status | restart` when no daemon is running (prints the status as JSON).

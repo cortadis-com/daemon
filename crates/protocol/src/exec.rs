@@ -36,6 +36,9 @@ pub struct ExecStarted {
     pub pid: u32,
     /// Where the command runs.
     pub workdir: String,
+    /// The sandbox it runs in: the same as the agent's sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::agent::SandboxInfo>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

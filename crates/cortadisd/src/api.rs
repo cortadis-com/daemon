@@ -148,7 +148,14 @@ pub async fn dispatch(
         }
         methods::AgentPrompt::NAME => {
             let p: at::PromptParams = params(p)?;
-            ok(agents::prompt(d, &p.name, p.text, p.queue)?)
+            ok(crate::trust::prompt(
+                d,
+                &p.name,
+                p.text,
+                p.queue,
+                p.origin,
+                p.requested_by,
+            )?)
         }
         methods::AgentLogs::NAME => {
             let p: at::LogsParams = params(p)?;

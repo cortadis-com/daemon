@@ -34,6 +34,10 @@ Environment:
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some(sandbox::linux::HELPER_ARG) {
+        sandbox::linux::helper_main(&args[1..]);
+    }
     let mut in_service = false;
     match args.first().map(String::as_str) {
         None => {}

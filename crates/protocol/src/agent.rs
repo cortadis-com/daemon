@@ -128,6 +128,21 @@ pub enum Permissions {
 kebab_enum!(Permissions { Ask = "ask", AutoEdits = "auto-edits", Auto = "auto" });
 kebab_enum!(TrustAction { Process = "process", Vm = "vm", Approval = "approval", Deny = "deny" });
 
+/// Who a request comes from, for the agent's [`TrustPolicy`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Origin {
+    /// The agent's owner (the CLI, the dashboard). The default.
+    #[default]
+    Owner,
+    /// A member of one of the owner's orgs.
+    Org,
+    /// Anyone outside the owner's orgs.
+    Outside,
+}
+
+kebab_enum!(Origin { Owner = "owner", Org = "org", Outside = "outside" });
+
 /// An extra path the agent may use. CLI form: `PATH` or `PATH:ro`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
@@ -246,6 +261,10 @@ pub struct AgentSpec {
     pub isolation: Isolation,
     #[serde(default)]
     pub network: Network,
+    /// Hosts reachable with `network = allowlist`, on top of the harness's
+    /// defaults. `example.com`, or `*.example.com` for its subdomains.
+    #[serde(default)]
+    pub network_allow: Vec<String>,
     #[serde(default)]
     pub restart: RestartPolicy,
     /// A session exits after this long without activity. 0 means never.
@@ -280,6 +299,7 @@ impl AgentSpec {
             worktree: WorktreeMode::default(),
             isolation: Isolation::default(),
             network: Network::default(),
+            network_allow: Vec::new(),
             restart: RestartPolicy::default(),
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             permissions: Permissions::default(),
@@ -333,6 +353,14 @@ impl AgentSpec {
                 ));
             }
         }
+        for h in &self.network_allow {
+            if !valid_host_pattern(h) {
+                return Err(SpecError::new(
+                    "network_allow",
+                    format!("bad host {h:?}: a host name like example.com or *.example.com"),
+                ));
+            }
+        }
         for m in &self.mounts {
             if !is_absolute(&m.path) {
                 return Err(SpecError::new(
@@ -367,6 +395,7 @@ impl AgentSpec {
         set!(worktree);
         set!(isolation);
         set!(network);
+        set!(network_allow);
         set!(restart);
         set!(idle_timeout_secs);
         set!(permissions);
@@ -420,6 +449,17 @@ fn valid_ident(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `example.com`, `*.example.com`, an IP address, or `localhost`.
+pub fn valid_host_pattern(h: &str) -> bool {
+    let rest = h.strip_prefix("*.").unwrap_or(h);
+    !rest.is_empty()
+        && h.len() <= 253
+        && rest
+            .split('.')
+            .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        || h.parse::<std::net::IpAddr>().is_ok()
+}
+
 fn is_absolute(p: &str) -> bool {
     std::path::Path::new(p).is_absolute()
 }
@@ -441,6 +481,8 @@ pub struct AgentPatch {
     pub isolation: Option<Isolation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_allow: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -669,6 +711,12 @@ pub const FIELDS: &[FieldInfo] = &[
         ),
         Network::CHOICES,
     ),
+    f(
+        "network_allow",
+        "network-allow",
+        K::List,
+        "Extra hosts for network allowlist (example.com or *.example.com)",
+    ),
     choice(
         f(
             "restart",
@@ -850,6 +898,27 @@ pub struct SessionInfo {
     /// set from the spec's `permissions`. None when the harness has no modes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// The sandbox the session runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxInfo>,
+}
+
+/// The sandbox a session or exec runs in, for `inspect` and `ps`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SandboxInfo {
+    pub isolation: Isolation,
+    /// How it is enforced: `seatbelt`, `landlock`, `bubblewrap`, or `none`.
+    pub backend: String,
+    pub network: Network,
+    /// The daemon's allowlist proxy port (`network = allowlist`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
+    /// Hosts the proxy lets through (`network = allowlist`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// What is not enforced on this machine, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// What `agent.get`, `agent.list` (ps) and events return.
@@ -920,13 +989,20 @@ pub struct RunParams {
     pub fresh: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct PromptParams {
     pub name: String,
     pub text: String,
     /// Starts the session if needed; queue it when at the cap.
     #[serde(default)]
     pub queue: bool,
+    /// Who the prompt comes from; the agent's trust policy decides what
+    /// happens. Absent means the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// Who asked, e.g. a member handle, shown in a trust decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1014,6 +1090,7 @@ mod tests {
             s.worktree = WorktreeMode::Auto;
             s.isolation = Isolation::Vm;
             s.network = Network::Full;
+            s.network_allow = vec!["example.com".into()];
             s.restart = RestartPolicy::UnlessStopped;
             s.idle_timeout_secs = 5;
             s.permissions = Permissions::Auto;
@@ -1103,6 +1180,15 @@ mod tests {
         );
         bad(&|s| s.mounts = vec!["rel".parse().unwrap()], "mounts");
         bad(&|s| s.limits.cpus = -1.0, "limits.cpus");
+        bad(&|s| s.network_allow = vec!["a b".into()], "network_allow");
+        bad(&|s| s.network_allow = vec!["*.".into()], "network_allow");
+        let mut ok = full();
+        ok.network_allow = vec![
+            "*.example.com".into(),
+            "127.0.0.1".into(),
+            "localhost".into(),
+        ];
+        assert!(ok.validate().is_ok());
     }
 
     #[test]

@@ -42,7 +42,7 @@ fn prompt(c: &mut Client, name: &str, text: &str) -> AgentInfo {
     c.call::<AgentPrompt>(&PromptParams {
         name: name.into(),
         text: text.into(),
-        queue: false,
+        ..Default::default()
     })
     .unwrap()
 }
@@ -212,6 +212,7 @@ fn update_changes_every_field() {
         worktree: WorktreeMode::Auto,
         isolation: Isolation::Vm,
         network: Network::Full,
+        network_allow: vec!["example.com".into()],
         restart: RestartPolicy::UnlessStopped,
         idle_timeout_secs: 5,
         permissions: Permissions::AutoEdits,

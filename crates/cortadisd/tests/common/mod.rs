@@ -19,11 +19,22 @@ pub struct Home(pub PathBuf);
 impl Home {
     pub fn new() -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let p = std::env::temp_dir().join(format!("cdt-{}-{n}", std::process::id()));
+        // Not the system temp dir: sandboxed agents may write there, and
+        // the sandbox tests need folders an agent must not touch.
+        let p = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("cdt-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         // Canonical path, so dirs compare equal to what the daemon sees.
         Home(p.canonicalize().unwrap())
+    }
+
+    /// Project folders live next to the daemon's folder, not inside it:
+    /// the sandbox hides the daemon's folder from agents.
+    pub fn projects(&self) -> PathBuf {
+        let mut s = self.0.clone().into_os_string();
+        s.push("-projects");
+        PathBuf::from(s)
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -39,6 +50,10 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
+        if self.0.as_os_str().is_empty() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(self.projects());
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -49,6 +64,9 @@ pub fn command(home: &Path) -> Command {
         .env_remove("CORTADIS_SOCKET")
         .env("CORTADIS_KEYCHAIN", "memory")
         .env("CORTADIS_LOG", "debug")
+        // Test homes sit inside this repository's target dir; keep git
+        // from finding the repository above them.
+        .env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -110,9 +128,9 @@ impl TestDaemon {
         Self::start_in(home)
     }
 
-    /// A project folder inside the test home.
+    /// A project folder next to the test home.
     pub fn project(&self, name: &str) -> String {
-        let p = self.home.0.join("projects").join(name);
+        let p = self.home.projects().join(name);
         std::fs::create_dir_all(&p).unwrap();
         p.display().to_string()
     }

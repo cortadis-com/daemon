@@ -45,6 +45,8 @@ pub struct Start {
     pub permissions: Permissions,
     pub idle_secs: u64,
     pub wall_secs: u64,
+    /// Kept until the session ends (the allowlist proxy).
+    pub sandbox: crate::sandbox::Guard,
 }
 
 enum Phase {
