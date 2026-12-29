@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::agent::{self, AgentInfo};
+use crate::attach;
 use crate::daemon;
 use crate::decision;
 use crate::events;
@@ -129,6 +130,29 @@ method!(
     AgentInfo
 );
 method!(
+    /// Follow an agent's live session (protocol 5): driver or watcher,
+    /// recent updates to replay, and its events on this connection.
+    AgentAttach,
+    "agent.attach",
+    attach::AttachParams,
+    attach::AttachResult
+);
+method!(
+    /// Stop following; releases the driver lock if this connection held it.
+    /// The agent keeps running.
+    AgentDetach,
+    "agent.detach",
+    attach::DetachParams,
+    ()
+);
+method!(
+    /// Start a turn as the attached driver. Never starts the agent.
+    AgentSend,
+    "agent.send",
+    attach::SendParams,
+    attach::SendResult
+);
+method!(
     /// Every known harness, installed or not, with detection and an install link.
     HarnessList,
     "harness.list",
@@ -243,6 +267,9 @@ pub const ALL: &[&str] = &[
     AgentPrompt::NAME,
     AgentLogs::NAME,
     AgentCancel::NAME,
+    AgentAttach::NAME,
+    AgentDetach::NAME,
+    AgentSend::NAME,
     HarnessList::NAME,
     HarnessSet::NAME,
     HarnessLogin::NAME,

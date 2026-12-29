@@ -31,6 +31,8 @@ pub struct Daemon {
     pub mcp: crate::mcp::Mcp,
     /// Session transcripts (records follow [`Daemon::emit`]).
     pub transcripts: crate::transcript::Transcripts,
+    /// Driver locks and replay for attached clients (`agent.attach`).
+    pub attach: crate::attach::Attach,
     /// Runs launchctl / systemctl for `service.*`; tests swap it out.
     pub service_runner: Box<dyn Runner>,
     /// Started by the login service (`--service`).
@@ -60,6 +62,7 @@ impl Daemon {
             decisions: Decisions::default(),
             mcp: Default::default(),
             transcripts,
+            attach: Default::default(),
             service_runner: Box::new(SystemRunner),
             in_service: false,
             events,

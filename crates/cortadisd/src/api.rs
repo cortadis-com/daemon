@@ -33,6 +33,10 @@ pub struct Conn {
     pub events: Option<broadcast::Receiver<Event>>,
     pub out: mpsc::Sender<String>,
     pub execs: HashMap<u64, ExecHandle>,
+    /// Attachment id, assigned on the first `agent.attach`.
+    pub attach_id: Option<u64>,
+    /// Agents this connection is attached to: name, subscription, client name.
+    pub attached: HashMap<String, (u64, String)>,
 }
 
 impl Conn {
@@ -43,13 +47,16 @@ impl Conn {
             events: None,
             out,
             execs: HashMap::new(),
+            attach_id: None,
+            attached: HashMap::new(),
         }
     }
 
     /// Forward one daemon event to every matching subscription.
     pub async fn deliver(&self, event: &Event) {
         for (id, sub) in &self.subs {
-            if !sub.topics.is_empty() && !sub.topics.contains(&event.topic()) {
+            let topic = event.topic();
+            if (!sub.topics.is_empty() || topic == Topic::Attach) && !sub.topics.contains(&topic) {
                 continue;
             }
             if let Some(a) = &sub.agent
@@ -146,8 +153,36 @@ pub async fn dispatch(
             let p: at::NameParams = params(p)?;
             ok(agents::restart(d, &p.name).await?)
         }
+        methods::AgentAttach::NAME => ok(attach(d, conn, params(p)?)?),
+        methods::AgentDetach::NAME => {
+            let p: cortadis_daemon_protocol::attach::DetachParams = params(p)?;
+            if conn.attached.remove(&p.name).is_none() {
+                return Err(RpcError::new(
+                    codes::NOT_FOUND,
+                    format!("not attached to {}", p.name),
+                ));
+            }
+            detach(d, conn, &p.name);
+            ok(())
+        }
+        methods::AgentSend::NAME => {
+            let p: cortadis_daemon_protocol::attach::SendParams = params(p)?;
+            let Some((_, client)) = conn.attached.get(&p.name) else {
+                return Err(RpcError::new(
+                    codes::NOT_FOUND,
+                    format!("attach to {} first (agent.attach)", p.name),
+                ));
+            };
+            let id = conn.attach_id.unwrap_or_default();
+            crate::attach::check_driver(d, &p.name, id, client, true)?;
+            let text = prompt_text(&p.prompt);
+            let turn = d.next_id();
+            let ahead = agents::send_turn(d, &p.name, turn, text, p.prompt)?;
+            ok(cortadis_daemon_protocol::attach::SendResult { turn, ahead })
+        }
         methods::AgentPrompt::NAME => {
             let p: at::PromptParams = params(p)?;
+            watcher_check(d, conn, &p.name)?;
             let prompt = agents::Prompt {
                 text: p.text,
                 origin: p.origin,
@@ -229,6 +264,7 @@ pub async fn dispatch(
         }
         methods::AgentCancel::NAME => {
             let p: at::NameParams = params(p)?;
+            watcher_check(d, conn, &p.name)?;
             ok(agents::cancel(d, &p.name)?)
         }
         methods::HarnessList::NAME => {
@@ -288,6 +324,70 @@ pub async fn dispatch(
             format!("unknown method {method:?}"),
         )),
     }
+}
+
+/// An attached connection that watches may not prompt or cancel.
+fn watcher_check(d: &Daemon, conn: &Conn, name: &str) -> Result<(), RpcError> {
+    match (conn.attached.get(name), conn.attach_id) {
+        (Some((_, client)), Some(id)) => crate::attach::check_driver(d, name, id, client, false),
+        _ => Ok(()),
+    }
+}
+
+fn attach(
+    d: &Arc<Daemon>,
+    conn: &mut Conn,
+    p: cortadis_daemon_protocol::attach::AttachParams,
+) -> Result<cortadis_daemon_protocol::attach::AttachResult, RpcError> {
+    let agent = d.agents.info(&p.name)?;
+    let id = *conn.attach_id.get_or_insert_with(|| d.next_id());
+    // Subscribe before taking the replay so no update falls in between.
+    let subscription = match conn.attached.get(&p.name) {
+        Some((sub, _)) => *sub,
+        None => subscribe(
+            d,
+            conn,
+            SubscribeParams {
+                topics: vec![Topic::Attach, Topic::Session, Topic::Decision, Topic::Agent],
+                agent: Some(p.name.clone()),
+            },
+        ),
+    };
+    conn.attached
+        .insert(p.name.clone(), (subscription, p.client.clone()));
+    let (role, driver, history) =
+        crate::attach::attach(d, &p.name, id, &p.client, p.take_over, p.history);
+    Ok(cortadis_daemon_protocol::attach::AttachResult {
+        agent,
+        role,
+        attachment: id,
+        driver,
+        history,
+        subscription,
+    })
+}
+
+fn detach(d: &Daemon, conn: &mut Conn, name: &str) {
+    if let Some(id) = conn.attach_id {
+        crate::attach::detach(d, name, id);
+    }
+}
+
+/// The text of ACP content blocks, for the session log.
+fn prompt_text(blocks: &[Value]) -> String {
+    let parts: Vec<String> = blocks
+        .iter()
+        .filter_map(|b| match b.get("type").and_then(Value::as_str) {
+            Some("text") => b.get("text").and_then(Value::as_str).map(str::to_string),
+            Some("resource_link") => b
+                .get("uri")
+                .and_then(Value::as_str)
+                .map(|u| format!("[{u}]")),
+            Some(other) => Some(format!("[{other}]")),
+            None => None,
+        })
+        .collect();
+    parts.join(" ")
 }
 
 fn known_harness(d: &Daemon, name: &str) -> Result<(), RpcError> {
@@ -524,7 +624,11 @@ fn status(d: &Daemon, protocol: u32) -> dtypes::DaemonStatus {
 }
 
 /// Release whatever the connection held.
-pub async fn close(_d: &Arc<Daemon>, conn: &mut Conn) {
+pub async fn close(d: &Arc<Daemon>, conn: &mut Conn) {
+    // Detaching leaves the agents running.
+    for name in std::mem::take(&mut conn.attached).into_keys() {
+        detach(d, conn, &name);
+    }
     conn.subs.clear();
     conn.events = None;
     // Dropping the handles kills any exec this connection started.

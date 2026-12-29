@@ -1443,6 +1443,7 @@ mod tests {
                 stop_reason: "end_turn".into(),
                 usage: None,
                 item: None,
+                turn: None,
             },
         );
         observe(d, &exit(name, session));
