@@ -1,5 +1,7 @@
 //! The binary of each flavor: its name, version line and default folder.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::process::Command;
