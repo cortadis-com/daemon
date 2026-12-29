@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, AgentPatch, AgentSpec, AgentState, ExitInfo, ExitReason, Isolation, LogsResult,
-    Origin, RestartPolicy, RunParams, SessionInfo, SpecError, WorktreeMode,
+    AgentInfo, AgentPatch, AgentSpec, AgentState, CortadisAgent, ExitInfo, ExitReason, Isolation,
+    LogsResult, Origin, RestartPolicy, RunParams, SessionInfo, SpecError, WorktreeMode,
 };
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
@@ -64,12 +64,22 @@ struct Entry {
     vm_next: bool,
     /// Warnings about the spec on this machine ([`spec_notes`]).
     notes: Vec<String>,
+    /// The Cortadis agent this is.
+    cortadis: Option<CortadisAgent>,
+    /// `agent.rm` already unbound or retired it on Cortadis.
+    remote_done: bool,
+    /// Retire the Cortadis agent when this one is removed: a `run --rm`
+    /// one-shot whose identity was made for it.
+    retire_on_rm: bool,
 }
 
 impl Entry {
     fn new(spec: AgentSpec, machine: String) -> Self {
         Self {
             notes: spec_notes(&spec),
+            cortadis: None,
+            remote_done: false,
+            retire_on_rm: false,
             spec,
             machine,
             was_running: false,
@@ -102,6 +112,7 @@ impl Entry {
             paused: self.paused.clone(),
             harness_session: self.harness_session.clone(),
             notes: self.notes.clone(),
+            cortadis: self.cortadis.clone(),
         }
     }
 
@@ -157,6 +168,8 @@ struct Persisted {
     was_running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     harness_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cortadis: Option<CortadisAgent>,
 }
 
 // Errors.
@@ -207,6 +220,7 @@ impl Agents {
                             e.machine = p.machine.clone();
                             e.was_running = p.was_running;
                             e.harness_session = p.harness_session.clone();
+                            e.cortadis = p.cortadis.clone();
                         }
                         inner.map.insert(spec.name.clone(), e);
                     }
@@ -347,6 +361,7 @@ fn persist(d: &Daemon, g: &Inner) {
                     machine: e.machine.clone(),
                     was_running: e.was_running,
                     harness_session: e.harness_session.clone(),
+                    cortadis: e.cortadis.clone(),
                 },
             )
         })
@@ -533,7 +548,26 @@ fn overlaps(a: &str, b: &str) -> bool {
 
 // Methods.
 
-pub fn create(d: &Arc<Daemon>, spec: AgentSpec) -> Result<AgentInfo, RpcError> {
+/// What `create` checks before anything changes: the spec is valid here and
+/// the name is free. The local API runs it before it links on Cortadis.
+pub fn check_new(d: &Daemon, spec: &AgentSpec) -> Result<(), RpcError> {
+    validate_all(d, spec)?;
+    if d.agents.lock().map.contains_key(&spec.name) {
+        return Err(err(
+            codes::ALREADY_EXISTS,
+            format!("an agent named {:?} already exists", spec.name),
+        ));
+    }
+    Ok(())
+}
+
+/// Create the agent on this machine, as the Cortadis agent `link` when the
+/// link is on (the local API linked it first).
+pub fn create(
+    d: &Arc<Daemon>,
+    spec: AgentSpec,
+    link: Option<CortadisAgent>,
+) -> Result<AgentInfo, RpcError> {
     validate_all(d, &spec)?;
     let info = {
         let mut g = d.agents.lock();
@@ -544,7 +578,8 @@ pub fn create(d: &Arc<Daemon>, spec: AgentSpec) -> Result<AgentInfo, RpcError> {
             ));
         }
         save_spec(d, &spec)?;
-        let e = Entry::new(spec.clone(), d.machine.clone());
+        let mut e = Entry::new(spec.clone(), d.machine.clone());
+        e.cortadis = link;
         let info = e.info();
         g.map.insert(spec.name.clone(), e);
         persist(d, &g);
@@ -559,6 +594,49 @@ pub fn create(d: &Arc<Daemon>, spec: AgentSpec) -> Result<AgentInfo, RpcError> {
         agent: info.clone(),
     });
     Ok(info)
+}
+
+/// What `update` checks before anything changes; returns the new spec. The
+/// local API runs it before it changes rooms or the name on Cortadis.
+pub fn check_update(d: &Daemon, name: &str, patch: &AgentPatch) -> Result<AgentSpec, RpcError> {
+    let g = d.agents.lock();
+    let e = g.map.get(name).ok_or_else(|| not_found(name))?;
+    let new = e.spec.apply(patch);
+    validate_all(d, &new)?;
+    if new.name != name {
+        if g.map.contains_key(&new.name) {
+            return Err(err(
+                codes::ALREADY_EXISTS,
+                format!("an agent named {:?} already exists", new.name),
+            ));
+        }
+        if e.active() {
+            return Err(err(
+                codes::CONFLICT,
+                format!("stop {name} before renaming it"),
+            ));
+        }
+    }
+    Ok(new)
+}
+
+/// What `move_to` checks before anything changes.
+pub fn check_move(d: &Daemon, name: &str, to: &str) -> Result<(), RpcError> {
+    if to.is_empty() || to.chars().any(char::is_whitespace) {
+        return Err(err(
+            codes::INVALID_PARAMS,
+            "machine name must be non-empty with no spaces",
+        ));
+    }
+    let g = d.agents.lock();
+    let e = g.map.get(name).ok_or_else(|| not_found(name))?;
+    if e.active() {
+        return Err(err(
+            codes::CONFLICT,
+            format!("stop {name} before moving it"),
+        ));
+    }
+    Ok(())
 }
 
 pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentInfo, RpcError> {
@@ -609,7 +687,7 @@ pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentIn
 
 pub fn join(d: &Arc<Daemon>, name: &str, room: &str) -> Result<AgentInfo, RpcError> {
     let mut rooms = d.agents.info(name)?.spec.rooms;
-    if !rooms.iter().any(|r| r == room) {
+    if !rooms.iter().any(|r| same_room(r, room)) {
         rooms.push(room.to_string());
     }
     update(
@@ -625,7 +703,7 @@ pub fn join(d: &Arc<Daemon>, name: &str, room: &str) -> Result<AgentInfo, RpcErr
 pub fn leave(d: &Arc<Daemon>, name: &str, room: &str) -> Result<AgentInfo, RpcError> {
     let mut rooms = d.agents.info(name)?.spec.rooms;
     let before = rooms.len();
-    rooms.retain(|r| r != room);
+    rooms.retain(|r| !same_room(r, room));
     if rooms.len() == before {
         return Err(err(codes::NOT_FOUND, format!("{name} is not in {room}")));
     }
@@ -668,13 +746,26 @@ pub fn move_to(d: &Arc<Daemon>, name: &str, to: &str) -> Result<AgentInfo, RpcEr
     Ok(info)
 }
 
-pub fn run(d: &Arc<Daemon>, p: RunParams) -> Result<AgentInfo, RpcError> {
+/// Start a session. With a spec, create the agent first, as `link` (and
+/// with `retire_new`, retire that Cortadis agent when a `--rm` run removes it).
+pub fn run(
+    d: &Arc<Daemon>,
+    p: RunParams,
+    link: Option<CortadisAgent>,
+    retire_new: bool,
+) -> Result<AgentInfo, RpcError> {
     let created = match p.spec {
         Some(spec) => {
             if spec.name != p.name {
                 return Err(err(codes::INVALID_PARAMS, "spec.name must match name"));
             }
-            create(d, spec)?;
+            create(d, spec, link)?;
+            if retire_new
+                && p.rm
+                && let Some(e) = d.agents.lock().map.get_mut(&p.name)
+            {
+                e.retire_on_rm = true;
+            }
             true
         }
         None => false,
@@ -847,6 +938,8 @@ pub async fn restart(d: &Arc<Daemon>, name: &str) -> Result<AgentInfo, RpcError>
             name: name.to_string(),
             ..Default::default()
         },
+        None,
+        false,
     )
 }
 
@@ -873,11 +966,16 @@ pub async fn rm(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
 }
 
 fn remove_now(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
-    {
+    let gone = {
         let mut g = d.agents.lock();
-        g.map.remove(name).ok_or_else(|| not_found(name))?;
+        let e = g.map.remove(name).ok_or_else(|| not_found(name))?;
         g.queue.retain(|n| n != name);
         persist(d, &g);
+        e
+    };
+    if let Some(c) = &gone.cortadis {
+        // `agent.rm` did the Cortadis side already; a `--rm` run did not.
+        crate::remote::forget(d, c, !gone.remote_done, gone.retire_on_rm);
     }
     let _ = std::fs::remove_file(spec_path(d, name));
     d.agents
@@ -894,6 +992,75 @@ fn remove_now(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
         name: name.to_string(),
     });
     Ok(())
+}
+
+/// Remove the agent after `agent.rm` unbound or retired it on Cortadis.
+pub async fn rm_done_remotely(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
+    if let Some(e) = d.agents.lock().map.get_mut(name) {
+        e.remote_done = true;
+    }
+    rm(d, name).await
+}
+
+/// Record the Cortadis agent a local one is (the link found or made it).
+pub fn set_link(d: &Daemon, name: &str, link: Option<CortadisAgent>) -> Option<AgentInfo> {
+    let info = {
+        let mut g = d.agents.lock();
+        let e = g.map.get_mut(name)?;
+        if e.cortadis == link {
+            return None;
+        }
+        e.cortadis = link;
+        let info = e.info();
+        persist(d, &g);
+        info
+    };
+    d.emit(Event::AgentUpdated {
+        agent: info.clone(),
+    });
+    Some(info)
+}
+
+/// The agent's rooms as Cortadis has them (`#name` each): the server's
+/// membership is the source of truth, so no validation and no round trip.
+pub fn set_rooms(d: &Daemon, name: &str, rooms: Vec<String>) -> Option<AgentInfo> {
+    let info = {
+        let mut g = d.agents.lock();
+        let e = g.map.get_mut(name)?;
+        if same_rooms(&e.spec.rooms, &rooms) {
+            return None;
+        }
+        e.spec.rooms = rooms;
+        if let Err(er) = save_spec(d, &e.spec) {
+            log::warn!("agent {name}: saving rooms: {}", er.message);
+        }
+        e.info()
+    };
+    log::info!("agent {name}: rooms now {}", info.spec.rooms.join(", "));
+    d.emit(Event::AgentUpdated {
+        agent: info.clone(),
+    });
+    Some(info)
+}
+
+/// `#eng` and `eng` (any case) are the same room.
+pub fn same_room(a: &str, b: &str) -> bool {
+    a.trim_start_matches('#')
+        .eq_ignore_ascii_case(b.trim_start_matches('#'))
+}
+
+/// Room lists equal as sets, `#eng` and `eng` alike.
+pub fn same_rooms(a: &[String], b: &[String]) -> bool {
+    let norm = |v: &[String]| {
+        let mut v: Vec<String> = v
+            .iter()
+            .map(|r| r.trim_start_matches('#').to_ascii_lowercase())
+            .collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    norm(a) == norm(b)
 }
 
 pub fn logs(d: &Daemon, name: &str, tail: Option<u32>) -> Result<LogsResult, RpcError> {

@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc};
 use crate::agents;
 use crate::daemon::Daemon;
 use crate::exec::{ExecCtl, ExecHandle};
+use crate::remote;
 use crate::service;
 use cortadis_daemon_protocol::agent as at;
 use cortadis_daemon_protocol::base64;
@@ -126,11 +127,22 @@ pub async fn dispatch(
         }
         methods::AgentCreate::NAME => {
             let p: at::CreateParams = params(p)?;
-            ok(agents::create(d, p.spec)?)
+            agents::check_new(d, &p.spec)?;
+            let link = remote::link_new(d, &p.spec, p.move_here).await?;
+            match agents::create(d, p.spec, link.as_ref().map(|(c, _)| c.clone())) {
+                Ok(info) => ok(info),
+                Err(e) => {
+                    // Nothing stays half made: an identity made for it goes again.
+                    if let Some((c, created)) = &link {
+                        remote::forget(d, c, true, *created);
+                    }
+                    Err(e)
+                }
+            }
         }
         methods::AgentUpdate::NAME => {
             let p: at::UpdateParams = params(p)?;
-            ok(agents::update(d, &p.name, &p.patch)?)
+            ok(update(d, &p.name, &p.patch).await?)
         }
         methods::AgentGet::NAME => {
             let p: at::NameParams = params(p)?;
@@ -141,10 +153,38 @@ pub async fn dispatch(
             ok(d.agents.list(p.all))
         }
         methods::AgentRm::NAME => {
-            let p: at::NameParams = params(p)?;
-            ok(agents::rm(d, &p.name).await?)
+            let p: at::RmParams = params(p)?;
+            d.agents.info(&p.name)?;
+            remote::unlink(d, &p.name, p.retire).await?;
+            ok(agents::rm_done_remotely(d, &p.name).await?)
         }
-        methods::AgentRun::NAME => ok(agents::run(d, params(p)?)?),
+        methods::AgentDirectory::NAME => ok(remote::directory(d).await),
+        methods::AgentRun::NAME => {
+            let p: at::RunParams = params(p)?;
+            let name = p.name.clone();
+            let link = match &p.spec {
+                Some(spec) => {
+                    agents::check_new(d, spec)?;
+                    remote::link_new(d, spec, false).await?
+                }
+                None => None,
+            };
+            let (c, created) = match &link {
+                Some((c, created)) => (Some(c.clone()), *created),
+                None => (None, false),
+            };
+            match agents::run(d, p, c, created) {
+                Ok(info) => ok(info),
+                Err(e) => {
+                    if let Some((c, created)) = &link
+                        && d.agents.info(&name).is_err()
+                    {
+                        remote::forget(d, c, true, *created);
+                    }
+                    Err(e)
+                }
+            }
+        }
         methods::AgentStop::NAME => {
             let p: at::NameParams = params(p)?;
             ok(agents::stop(d, &p.name).await?)
@@ -224,14 +264,23 @@ pub async fn dispatch(
         }
         methods::AgentJoin::NAME => {
             let p: at::RoomParams = params(p)?;
+            remote::rooms_change(d, &p.name, std::slice::from_ref(&p.room), &[]).await?;
             ok(agents::join(d, &p.name, &p.room)?)
         }
         methods::AgentLeave::NAME => {
             let p: at::RoomParams = params(p)?;
-            ok(agents::leave(d, &p.name, &p.room)?)
+            let linked = d.agents.info(&p.name)?.cortadis.is_some();
+            remote::rooms_change(d, &p.name, &[], std::slice::from_ref(&p.room)).await?;
+            match agents::leave(d, &p.name, &p.room) {
+                // Cortadis had it even if this machine did not know yet.
+                Err(e) if linked && e.code == codes::NOT_FOUND => ok(d.agents.info(&p.name)?),
+                r => ok(r?),
+            }
         }
         methods::AgentMove::NAME => {
             let p: at::MoveParams = params(p)?;
+            agents::check_move(d, &p.name, &p.to)?;
+            remote::move_to(d, &p.name, &p.to).await?;
             ok(agents::move_to(d, &p.name, &p.to)?)
         }
         methods::AgentExec::NAME => {
@@ -633,4 +682,41 @@ pub async fn close(d: &Arc<Daemon>, conn: &mut Conn) {
     conn.events = None;
     // Dropping the handles kills any exec this connection started.
     conn.execs.clear();
+}
+
+/// `agent.update`, with what Cortadis keeps changed there first: room
+/// membership, and the name (the Cortadis agent renames itself).
+async fn update(
+    d: &Arc<Daemon>,
+    name: &str,
+    patch: &at::AgentPatch,
+) -> Result<at::AgentInfo, RpcError> {
+    let before = d.agents.info(name)?;
+    let new = agents::check_update(d, name, patch)?;
+    if before.cortadis.is_some() {
+        let add: Vec<String> = new
+            .rooms
+            .iter()
+            .filter(|r| !before.spec.rooms.iter().any(|b| agents::same_room(b, r)))
+            .cloned()
+            .collect();
+        let remove: Vec<String> = before
+            .spec
+            .rooms
+            .iter()
+            .filter(|b| !new.rooms.iter().any(|r| agents::same_room(b, r)))
+            .cloned()
+            .collect();
+        remote::rooms_change(d, name, &add, &remove).await?;
+    }
+    let renamed = if new.name != name {
+        remote::rename(d, name, &new.name).await?
+    } else {
+        None
+    };
+    let info = agents::update(d, name, patch)?;
+    Ok(match renamed {
+        Some(c) => agents::set_link(d, &info.spec.name, Some(c)).unwrap_or(info),
+        None => info,
+    })
 }

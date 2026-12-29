@@ -244,6 +244,7 @@ fn attach_drive_take_over_and_detach() {
     let mut ev = events(&d, "rev");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "rev"),
+        move_here: false,
     })
     .unwrap();
     c.call::<AgentRun>(&RunParams {
@@ -426,6 +427,7 @@ fn new_session_picks_an_agent_and_switches() {
     for name in ["alpha", "beta"] {
         c.call::<AgentCreate>(&CreateParams {
             spec: spec(&d, name),
+            move_here: false,
         })
         .unwrap();
         c.call::<AgentRun>(&RunParams {
@@ -515,6 +517,7 @@ fn old_subscriptions_do_not_get_attach_events() {
     all.call::<Subscribe>(&SubscribeParams::default()).unwrap();
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     c.call::<AgentRun>(&RunParams {

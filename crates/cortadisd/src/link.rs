@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortadis_daemon_protocol::FLAVOR;
-use cortadis_daemon_protocol::agent::{AgentInfo, Listen, Origin};
+use cortadis_daemon_protocol::agent::{AgentInfo, CortadisAgent, Listen, Origin};
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use futures_util::{SinkExt, StreamExt};
@@ -146,7 +146,7 @@ pub fn socket_for(api: &str) -> String {
     }
 }
 
-fn token_key(api: &str, agent: &str) -> String {
+pub fn token_key(api: &str, agent: &str) -> String {
     format!("agent-token:{}:{agent}", host_of(api))
 }
 
@@ -154,7 +154,10 @@ fn token_key(api: &str, agent: &str) -> String {
 /// link is on and the agent has a Cortadis agent and a token.
 pub fn credentials(d: &Daemon, local: &str) -> Option<(String, String)> {
     let s = Settings::from_config(&d.config)?;
-    let id = load_state(d, &s.api_url).agents.get(local)?.id.clone();
+    let id = match d.agents.info(local).ok().and_then(|i| i.cortadis) {
+        Some(c) => c.id,
+        None => load_state(d, &s.api_url).agents.get(local)?.id.clone(),
+    };
     let token = d.secrets.get(&token_key(&s.api_url, &id)).ok().flatten()?;
     Some((s.api_url, token))
 }
@@ -317,6 +320,8 @@ struct Link {
     elsewhere: HashMap<String, String>,
     /// Agents that already had their token re-minted once this connection.
     reminted: Vec<String>,
+    /// Local agents whose `attach` is sent and not answered yet.
+    pending: HashSet<String>,
     items: HashMap<String, Item>,
     /// Card message ID -> card; decision ID -> card message ID.
     cards: HashMap<String, Card>,
@@ -358,6 +363,7 @@ pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
         attached: HashMap::new(),
         elsewhere: HashMap::new(),
         reminted: Vec::new(),
+        pending: HashSet::new(),
         items: HashMap::new(),
         cards: HashMap::new(),
         card_of: HashMap::new(),
@@ -488,6 +494,7 @@ impl Link {
                         ws = None;
                         ping_at = None;
                         self.attached.clear();
+                        self.pending.clear();
                         if connected_at.elapsed() >= STABLE { attempt = 0; }
                         let wait = backoff(self.s.backoff_min, self.s.backoff_max, attempt);
                         attempt = attempt.saturating_add(1);
@@ -704,13 +711,14 @@ impl Link {
         }
     }
 
-    /// The local agents the link acts for: bound here, in at least one room.
+    /// The local agents the link acts for: every agent bound here, rooms or
+    /// not (each one is a Cortadis agent).
     fn linkable(&self) -> Vec<AgentInfo> {
         self.d
             .agents
             .list(true)
             .into_iter()
-            .filter(|a| a.machine == self.d.machine && !a.spec.rooms.is_empty())
+            .filter(|a| a.machine == self.d.machine)
             .collect()
     }
 
@@ -723,49 +731,92 @@ impl Link {
         }
     }
 
-    /// Find or create the Cortadis agent for a local one, make sure it has a
-    /// token, and attach it.
+    /// The link's record for a local agent, by the Cortadis agent the daemon
+    /// has for it (carried over a rename).
+    fn linked_as(&mut self, name: &str, c: &CortadisAgent) -> Linked {
+        if let Some(l) = self.state.agents.get_mut(name)
+            && l.id == c.id
+        {
+            if l.handle != c.handle {
+                l.handle = c.handle.clone();
+                let l = l.clone();
+                self.save();
+                return l;
+            }
+            return l.clone();
+        }
+        let prior = self
+            .state
+            .agents
+            .iter()
+            .find(|(_, l)| l.id == c.id)
+            .map(|(n, _)| n.clone());
+        let mut l = prior
+            .and_then(|n| self.state.agents.remove(&n))
+            .unwrap_or_default();
+        l.id = c.id.clone();
+        l.handle = c.handle.clone();
+        self.state.agents.insert(name.to_string(), l.clone());
+        self.save();
+        l
+    }
+
+    /// Make sure a local agent is a Cortadis agent, make sure it has a token,
+    /// and attach it. An agent from before every agent was linked is found
+    /// or created by name now and added to its spec's rooms; from then on the
+    /// server's membership is the source of truth for its rooms.
     async fn attach(&mut self, ws: &mut Option<Ws>, a: &AgentInfo) -> Result<(), String> {
         let name = a.spec.name.clone();
         let person = person_token(&self.s.api_url).ok_or(NOT_SIGNED_IN)?;
-        let linked = match self.state.agents.get(&name) {
-            Some(l) if !l.id.is_empty() => l.clone(),
-            _ => {
-                let list = self.http("GET", "/agents", &person, None).await?;
-                let items = match &list {
-                    Value::Array(a) => a.clone(),
-                    v => v
-                        .get("agents")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                };
-                let suffix = format!("/{name}");
-                let found = items
-                    .into_iter()
-                    .find(|v| str_of(v, "handle").to_ascii_lowercase().ends_with(&suffix));
-                let v = match found {
-                    Some(v) => v,
-                    None => {
-                        log::info!("cortadis link: creating Cortadis agent {name}");
-                        self.http("POST", "/agents", &person, Some(json!({"name": name})))
-                            .await?
+        let linked = match (&a.cortadis, self.state.agents.get(&name).cloned()) {
+            (Some(c), _) => self.linked_as(&name, c),
+            (None, existing) => {
+                let l = match existing {
+                    Some(l) if !l.id.is_empty() => l,
+                    _ => {
+                        let list = self.http("GET", "/agents", &person, None).await?;
+                        let suffix = format!("/{}", name.to_ascii_lowercase());
+                        let found = crate::remote::items(&list, "agents")
+                            .into_iter()
+                            .find(|v| str_of(v, "handle").to_ascii_lowercase().ends_with(&suffix));
+                        let v = match found {
+                            Some(v) => v,
+                            None => {
+                                log::info!("cortadis link: creating Cortadis agent {name}");
+                                self.http("POST", "/agents", &person, Some(json!({"name": name})))
+                                    .await?
+                            }
+                        };
+                        let l = Linked {
+                            id: str_of(&v, "id").to_string(),
+                            handle: str_of(&v, "handle").to_string(),
+                            ..Linked::default()
+                        };
+                        if l.id.is_empty() {
+                            return Err("the server returned no agent id".into());
+                        }
+                        self.state.agents.insert(name.clone(), l.clone());
+                        self.save();
+                        l
                     }
                 };
-                let l = Linked {
-                    id: str_of(&v, "id").to_string(),
-                    handle: str_of(&v, "handle").to_string(),
-                    ..Linked::default()
-                };
-                if l.id.is_empty() {
-                    return Err("the server returned no agent id".into());
-                }
-                self.state.agents.insert(name.clone(), l.clone());
-                self.save();
+                // Linked now: its spec's rooms go to Cortadis once.
+                self.join_rooms(&person, &name, &l.handle, &a.spec.rooms)
+                    .await;
+                log::info!("cortadis link: {name} is {}", l.handle);
+                crate::agents::set_link(
+                    &self.d,
+                    &name,
+                    Some(CortadisAgent {
+                        id: l.id.clone(),
+                        handle: l.handle.clone(),
+                    }),
+                );
                 l
             }
         };
         let token = self.agent_token(&person, &linked.id).await?;
+        self.pending.insert(name);
         self.send(
             ws,
             json!({"op": "attach", "agent": linked.id, "token": token}),
@@ -774,96 +825,87 @@ impl Link {
         Ok(())
     }
 
-    /// Room IDs for the agent's spec rooms, joining it to ones it is not in.
+    /// The agent's rooms on Cortadis, which are its rooms: the spec follows.
     async fn resolve_rooms(&mut self, local: &str) -> Vec<String> {
-        let Some(spec) = self.d.agents.info(local).ok().map(|i| i.spec) else {
-            return vec![];
-        };
         let Some(l) = self.state.agents.get(local).cloned() else {
             return vec![];
         };
         let Some(token) = self.token_of(&l.id) else {
             return vec![];
         };
-        let list_rooms = |v: Value| -> Vec<(String, String)> {
-            let items = match &v {
-                Value::Array(a) => a.clone(),
-                v => v
-                    .get("rooms")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            items
+        let mine = match self.http("GET", "/rooms", &token, None).await {
+            Ok(v) => crate::remote::items(&v, "rooms")
                 .iter()
                 .map(|r| (str_of(r, "id").to_string(), str_of(r, "name").to_string()))
-                .collect()
-        };
-        let mine = match self.http("GET", "/rooms", &token, None).await {
-            Ok(v) => list_rooms(v),
+                .collect::<Vec<_>>(),
             Err(e) => {
                 log::warn!("cortadis link: listing rooms for {local}: {e}");
                 return vec![];
             }
         };
-        let mut ids = Vec::new();
-        for want in &spec.rooms {
-            let bare = want.trim_start_matches('#');
-            let hit = mine.iter().find(|(id, name)| id == want || name == bare);
-            let hit = match hit {
-                Some(h) => Some(h.clone()),
-                None => self.join_room(local, &l.handle, bare).await,
-            };
-            match hit {
-                Some((id, name)) => {
-                    let e = self.state.agents.get_mut(local).expect("linked above");
-                    e.names.insert(id.clone(), name);
-                    e.rooms.entry(id.clone()).or_insert(0);
-                    ids.push(id);
-                }
-                None => log::warn!("cortadis link: {local}: no room {want} on Cortadis"),
-            }
-        }
-        self.save();
-        ids
+        self.sync_rooms(local, &mine);
+        mine.into_iter().map(|(id, _)| id).collect()
     }
 
-    /// Add the agent to a room of its owner's, best effort.
-    async fn join_room(&self, local: &str, handle: &str, name: &str) -> Option<(String, String)> {
-        let person = person_token(&self.s.api_url)?;
-        let rooms = self.http("GET", "/rooms", &person, None).await.ok()?;
-        let items = match &rooms {
-            Value::Array(a) => a.clone(),
-            v => v
-                .get("rooms")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+    /// Record the agent's rooms as Cortadis has them; returns the ones new
+    /// to the link (not subscribed yet).
+    fn sync_rooms(&mut self, local: &str, rooms: &[(String, String)]) -> Vec<String> {
+        let Some(e) = self.state.agents.get_mut(local) else {
+            return vec![];
         };
-        let room = items
-            .iter()
-            .find(|r| str_of(r, "id") == name || str_of(r, "name") == name)?;
-        let id = str_of(room, "id").to_string();
-        match self
-            .http(
-                "POST",
-                &format!("/rooms/{id}/members"),
-                &person,
-                Some(json!({"handle": handle})),
-            )
-            .await
-        {
-            Ok(_) => {
-                log::info!("cortadis link: added {local} to #{name}");
-                Some((id, str_of(room, "name").to_string()))
+        let mut new = Vec::new();
+        for (id, name) in rooms {
+            if !e.rooms.contains_key(id) {
+                new.push(id.clone());
             }
+            e.names.insert(id.clone(), name.clone());
+            e.rooms.entry(id.clone()).or_insert(0);
+        }
+        e.rooms.retain(|id, _| rooms.iter().any(|(r, _)| r == id));
+        e.names.retain(|id, _| rooms.iter().any(|(r, _)| r == id));
+        self.save();
+        let names = rooms.iter().map(|(_, n)| format!("#{n}")).collect();
+        crate::agents::set_rooms(&self.d, local, names);
+        new
+    }
+
+    /// Add a newly linked agent to its spec's rooms, best effort.
+    async fn join_rooms(&self, person: &str, local: &str, handle: &str, want: &[String]) {
+        if want.is_empty() {
+            return;
+        }
+        let rooms = match self.http("GET", "/rooms", person, None).await {
+            Ok(v) => crate::remote::items(&v, "rooms"),
             Err(e) => {
-                log::warn!("cortadis link: adding {local} to #{name}: {e}");
-                None
+                log::warn!("cortadis link: listing rooms for {local}: {e}");
+                return;
+            }
+        };
+        for w in want {
+            let bare = w.trim_start_matches('#');
+            let Some(room) = rooms
+                .iter()
+                .find(|r| str_of(r, "id") == w || str_of(r, "name").eq_ignore_ascii_case(bare))
+            else {
+                log::warn!("cortadis link: {local}: no room {w} on Cortadis");
+                continue;
+            };
+            let id = str_of(room, "id");
+            match self
+                .http(
+                    "POST",
+                    &format!("/rooms/{id}/members"),
+                    person,
+                    Some(json!({"handle": handle})),
+                )
+                .await
+            {
+                Ok(_) => log::info!("cortadis link: added {local} to #{bare}"),
+                Err(e) if e.contains("HTTP 409") => {}
+                Err(e) => log::warn!("cortadis link: adding {local} to #{bare}: {e}"),
             }
         }
     }
-
     async fn subscribe_all(&mut self, ws: &mut Option<Ws>, local: &str) {
         let ids = self.resolve_rooms(local).await;
         let Some(l) = self.state.agents.get(local).cloned() else {
@@ -915,6 +957,7 @@ impl Link {
                     frame.get("queued").and_then(Value::as_u64).unwrap_or(0)
                 );
                 self.elsewhere.remove(&local);
+                self.pending.remove(&local);
                 self.attached.insert(agent, local.clone());
                 self.subscribe_all(ws, &local).await;
             }
@@ -929,6 +972,52 @@ impl Link {
                 }
             }
             ("error", agent) => self.on_error(ws, agent, &frame).await,
+            // Its rooms, sent on attach and whenever its membership changes
+            // anywhere: the spec follows, and new rooms are subscribed.
+            ("inbox", Some(agent)) => {
+                let Some(local) = self.local_of(&agent) else {
+                    return;
+                };
+                let Some(list) = frame.get("rooms").and_then(Value::as_array) else {
+                    return;
+                };
+                let rooms: Vec<(String, String)> = list
+                    .iter()
+                    .map(|r| (str_of(r, "id").to_string(), str_of(r, "name").to_string()))
+                    .filter(|(id, _)| !id.is_empty())
+                    .collect();
+                let new = self.sync_rooms(&local, &rooms);
+                if self.attached.contains_key(&agent) {
+                    for id in new {
+                        log::info!("cortadis link: {local} joined room {id}");
+                        self.backfill.insert((local.clone(), id.clone()));
+                        self.send_as(
+                            ws,
+                            &agent,
+                            json!({"op": "subscribe", "room": id, "after": 0}),
+                        )
+                        .await;
+                    }
+                }
+            }
+            // Removed from a room (anywhere).
+            ("unsubscribed", Some(agent)) => {
+                let Some(local) = self.local_of(&agent) else {
+                    return;
+                };
+                let room = str_of(&frame, "room").to_string();
+                let Some(l) = self.state.agents.get(&local) else {
+                    return;
+                };
+                let rooms: Vec<(String, String)> = l
+                    .names
+                    .iter()
+                    .filter(|(id, _)| **id != room)
+                    .map(|(id, n)| (id.clone(), n.clone()))
+                    .collect();
+                log::info!("cortadis link: {local} left room {room}");
+                self.sync_rooms(&local, &rooms);
+            }
             ("subscribed", Some(agent)) => {
                 if let Some(local) = self.local_of(&agent)
                     && let Some(l) = self.state.agents.get_mut(&local)
@@ -966,6 +1055,9 @@ impl Link {
         let Some(local) = self.local_of(&agent) else {
             return;
         };
+        if op == "attach" {
+            self.pending.remove(&local);
+        }
         match (op, code) {
             ("attach", "conflict") => {
                 log::warn!("cortadis link: {local} is bound to another machine: {msg}");
@@ -1451,15 +1543,31 @@ impl Link {
         match e {
             Event::AgentCreated { agent } | Event::AgentUpdated { agent } => {
                 let name = agent.spec.name.clone();
+                // Renamed: the link's record follows the Cortadis agent.
+                if let Some(c) = &agent.cortadis {
+                    let l = self.linked_as(&name, c);
+                    if let Some(local) = self.attached.get_mut(&l.id) {
+                        *local = name.clone();
+                    }
+                }
                 let linked = self.state.agents.get(&name).map(|l| l.id.clone());
                 let attached = linked
                     .as_ref()
                     .is_some_and(|id| self.attached.contains_key(id));
-                if ws.is_none() || agent.spec.rooms.is_empty() || agent.machine != self.d.machine {
+                if agent.machine != self.d.machine {
+                    // Moved to another machine: its daemon acts for it now.
+                    if let Some(id) = linked.filter(|_| attached) {
+                        self.attached.remove(&id);
+                        self.send(ws, json!({"op": "detach", "agent": id})).await;
+                    }
+                    return;
+                }
+                if ws.is_none() {
                     return;
                 }
                 if !attached {
                     if !self.elsewhere.contains_key(&name)
+                        && !self.pending.contains(&name)
                         && let Err(e) = self.attach(ws, &agent).await
                     {
                         log::warn!("cortadis link: agent {name}: {e}");
@@ -1480,6 +1588,16 @@ impl Link {
                     .any(|r| !known.iter().any(|k| k == r.trim_start_matches('#')))
                 {
                     self.subscribe_all(ws, &name).await;
+                }
+            }
+            Event::AgentRemoved { name } => {
+                self.pending.remove(&name);
+                self.elsewhere.remove(&name);
+                if let Some(l) = self.state.agents.remove(&name) {
+                    if self.attached.remove(&l.id).is_some() {
+                        self.send(ws, json!({"op": "detach", "agent": l.id})).await;
+                    }
+                    self.save();
                 }
             }
             Event::SessionOutput {

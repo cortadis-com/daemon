@@ -134,6 +134,7 @@ fn prompt_streams_steps_and_usage() {
     let mut ev = subscribe(&d, "a");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     run_with(&mut c, "a", Some("hello"), false);
@@ -187,6 +188,7 @@ fn prompts_queue_behind_a_running_turn() {
     let mut ev = subscribe(&d, "a");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     run_with(&mut c, "a", Some("slow"), false);
@@ -209,6 +211,7 @@ fn permission_answered_once() {
     let mut ev = subscribe(&d, "a");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     run_with(&mut c, "a", Some("permission"), false);
@@ -292,7 +295,11 @@ fn permission_times_out_to_deny() {
         // No recommended option on a permission, so this denies too.
         on_timeout: OnTimeout::Recommended,
     };
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("permission"), false);
     let id = wait_event(&mut ev, |e| match e {
         Event::DecisionRequested { decision } => Some(decision.id.clone()),
@@ -321,6 +328,7 @@ fn cancel_turn_and_waiting_permission() {
     let mut ev = subscribe(&d, "a");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     let e = c
@@ -360,6 +368,7 @@ fn next_run_resumes_the_harness_session() {
     let mut ev = subscribe(&d, "a");
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     run_with(&mut c, "a", Some("one"), false);
@@ -420,7 +429,11 @@ fn harness_without_load_starts_new_sessions() {
     let mut ev = subscribe(&d, "a");
     let mut s = spec(&d, "a");
     s.env.insert("FAKE_ACP_NO_LOAD".into(), "1".into());
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("one"), false);
     turn_ended(&mut ev);
     c.call::<AgentStop>(&NameParams { name: "a".into() })
@@ -437,7 +450,11 @@ fn resume_without_replay_when_offered() {
     let mut ev = subscribe(&d, "a");
     let mut s = spec(&d, "a");
     s.env.insert("FAKE_ACP_RESUME".into(), "1".into());
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("one"), false);
     turn_ended(&mut ev);
     c.call::<AgentStop>(&NameParams { name: "a".into() })
@@ -455,7 +472,11 @@ fn version_drift_pauses_the_agent() {
     let mut s = spec(&d, "a");
     s.env.insert("FAKE_ACP_VERSION".into(), "2.0.0".into());
     s.restart = RestartPolicy::UnlessStopped;
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("hello"), false);
     let info = wait_for(10, || {
         Some(get(&mut c, "a")).filter(|i| i.state == AgentState::Paused)
@@ -473,7 +494,11 @@ fn version_drift_pauses_the_agent() {
     // An ACP protocol mismatch pauses too.
     let mut s = spec(&d, "b");
     s.env.insert("FAKE_ACP_PROTOCOL".into(), "2".into());
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "b", None, false);
     let info = wait_for(10, || {
         Some(get(&mut c, "b")).filter(|i| i.state == AgentState::Paused)
@@ -487,7 +512,11 @@ fn harness_without_adapter_is_refused_clearly() {
     let mut c = d.client();
     let mut s = spec(&d, "a");
     s.harness = "aider".into();
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     let e = c
         .call::<AgentRun>(&RunParams {
             name: "a".into(),
@@ -562,7 +591,11 @@ fn ask_sets_the_harness_mode_so_permissions_become_decisions() {
     // The harness starts in auto (local settings) and would ask no one.
     let s = spec(&d, "a");
     assert_eq!(s.permissions, Permissions::Ask);
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("mode"), false);
     output(
         &mut ev,
@@ -609,7 +642,11 @@ fn auto_edits_through_a_mode_config_option() {
     s.env
         .insert("FAKE_ACP_INITIAL_MODE".into(), "bypassPermissions".into());
     s.permissions = Permissions::AutoEdits;
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("edit"), false);
     output(
         &mut ev,
@@ -637,7 +674,11 @@ fn auto_asks_nothing() {
     s.env
         .insert("FAKE_ACP_INITIAL_MODE".into(), "default".into());
     s.permissions = Permissions::Auto;
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("permission"), false);
     output(
         &mut ev,
@@ -658,7 +699,11 @@ fn refused_mode_fails_closed_and_no_modes_is_noted() {
     let mut ev = subscribe(&d, "a");
     let mut s = spec(&d, "a");
     s.env.insert("FAKE_ACP_REFUSE_MODE".into(), "1".into());
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "a", Some("permission"), false);
     output(
         &mut ev,
@@ -673,7 +718,11 @@ fn refused_mode_fails_closed_and_no_modes_is_noted() {
     let mut ev = subscribe(&d, "b");
     let mut s = spec(&d, "b");
     s.env.insert("FAKE_ACP_MODES".into(), "none".into());
-    c.call::<AgentCreate>(&CreateParams { spec: s }).unwrap();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
     run_with(&mut c, "b", Some("hello"), false);
     output(&mut ev, OutputStream::Daemon, "offers no permission modes");
     output(&mut ev, OutputStream::Agent, "echo: hello");
@@ -686,6 +735,7 @@ fn harness_set_disables_and_enables() {
     let mut c = d.client();
     c.call::<AgentCreate>(&CreateParams {
         spec: spec(&d, "a"),
+        move_here: false,
     })
     .unwrap();
     let off = c

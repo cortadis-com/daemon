@@ -18,6 +18,7 @@ pub mod lock;
 pub mod logging;
 pub mod mcp;
 pub mod modes;
+pub mod remote;
 pub mod sandbox;
 pub mod secrets;
 pub mod server;

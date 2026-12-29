@@ -1173,6 +1173,18 @@ pub struct AgentInfo {
     /// of its git repository while `worktree` is `auto`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The Cortadis agent this is (`@owner/name`). Every agent is one once
+    /// the owner is signed in; None only while the link is off or the agent
+    /// has not been linked yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cortadis: Option<CortadisAgent>,
+}
+
+/// A Cortadis agent, by ID and handle.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CortadisAgent {
+    pub id: String,
+    pub handle: String,
 }
 
 // Method params.
@@ -1180,6 +1192,63 @@ pub struct AgentInfo {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct CreateParams {
     pub spec: AgentSpec,
+    /// When `@owner/<name>` already exists and is bound to another machine,
+    /// move it here (`agent move` semantics) instead of refusing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub move_here: bool,
+}
+
+/// `agent.rm`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct RmParams {
+    pub name: String,
+    /// Also retire (delete) the Cortadis agent. By default it stays, with
+    /// its history, unbound from this machine.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retire: bool,
+}
+
+/// `agent.directory`: every Cortadis agent of the owner, with where it runs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Directory {
+    /// The owner is signed in for this daemon's server.
+    pub signed_in: bool,
+    /// Why the Cortadis list is missing (link off, not signed in, unreachable);
+    /// the local agents are still listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub agents: Vec<DirectoryEntry>,
+}
+
+/// One agent in the directory.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DirectoryEntry {
+    /// The local name, or the part of the handle after the owner.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cortadis: Option<CortadisAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The machine it is bound to (on Cortadis, or this one for a local agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Its machine's daemon acts for it now.
+    #[serde(default)]
+    pub attached: bool,
+    /// The agent on this machine, when it runs here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<AgentInfo>,
+}
+
+impl DirectoryEntry {
+    /// Where it runs: `here`, `elsewhere` (another machine) or `cloud` (no machine).
+    pub fn place(&self) -> &'static str {
+        match (&self.local, &self.machine) {
+            (Some(_), _) => "here",
+            (None, Some(_)) => "elsewhere",
+            (None, None) => "cloud",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

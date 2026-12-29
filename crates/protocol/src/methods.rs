@@ -79,11 +79,19 @@ method!(
     Vec<AgentInfo>
 );
 method!(
-    /// Stop if running, then remove the agent.
+    /// Stop if running, then remove the agent from this machine and unbind
+    /// its Cortadis agent (or retire it with `retire`).
     AgentRm,
     "agent.rm",
-    agent::NameParams,
+    agent::RmParams,
     ()
+);
+method!(
+    /// Every Cortadis agent of the owner, marked here, elsewhere or cloud.
+    AgentDirectory,
+    "agent.directory",
+    (),
+    agent::Directory
 );
 method!(
     /// Start a session. One session per agent at a time.
@@ -260,6 +268,7 @@ pub const ALL: &[&str] = &[
     AgentGet::NAME,
     AgentList::NAME,
     AgentRm::NAME,
+    AgentDirectory::NAME,
     AgentRun::NAME,
     AgentStop::NAME,
     AgentRestart::NAME,
