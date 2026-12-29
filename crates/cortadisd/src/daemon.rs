@@ -25,6 +25,8 @@ pub struct Daemon {
     pub secrets: Box<dyn SecretStore>,
     pub agents: Agents,
     pub decisions: Decisions,
+    /// The local MCP proxy for harness sessions.
+    pub mcp: crate::mcp::Mcp,
     /// Runs launchctl / systemctl for `service.*`; tests swap it out.
     pub service_runner: Box<dyn Runner>,
     /// Started by the login service (`--service`).
@@ -47,6 +49,7 @@ impl Daemon {
             secrets,
             agents,
             decisions: Decisions::default(),
+            mcp: Default::default(),
             service_runner: Box::new(SystemRunner),
             in_service: false,
             events,

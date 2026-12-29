@@ -90,6 +90,12 @@ pub fn profile(p: &Policy) -> String {
                     "(allow network-outbound (remote ip \"localhost:{port}\"))"
                 );
             }
+            for port in &p.loopback {
+                let _ = writeln!(
+                    s,
+                    "(allow network-outbound (remote ip \"localhost:{port}\"))"
+                );
+            }
         }
     }
     // UNIX sockets are network, not files, to Seatbelt: keep the daemon's
@@ -109,4 +115,28 @@ pub fn wrap(p: &Policy, argv: &[String]) -> Vec<String> {
     let mut v = vec![SANDBOX_EXEC.to_string(), "-p".into(), profile(p)];
     v.extend(argv.iter().cloned());
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortadis_daemon_protocol::agent::Network;
+
+    #[test]
+    fn loopback_ports_are_reachable_without_network() {
+        for network in [Network::None, Network::Allowlist] {
+            let p = Policy {
+                workdir: "/tmp/w".into(),
+                network,
+                loopback: vec![4242],
+                ..Policy::default()
+            };
+            let s = profile(&p);
+            assert!(s.contains("(deny network*)"), "{s}");
+            assert!(
+                s.contains("(allow network-outbound (remote ip \"localhost:4242\"))"),
+                "{s}"
+            );
+        }
+    }
 }

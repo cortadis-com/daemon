@@ -142,6 +142,9 @@ pub struct Policy {
     pub network: Network,
     /// The allowlist proxy (`network = allowlist`).
     pub proxy_port: Option<u16>,
+    /// Loopback ports the daemon serves to sandboxed processes (the MCP
+    /// proxy), reachable with `network = none` or `allowlist` too.
+    pub loopback: Vec<u16>,
 }
 
 /// Canonical path if it exists, else the path as given.

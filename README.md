@@ -130,6 +130,14 @@ heartbeat_secs = 30
 
 `CORTADIS_CONFIG_DIR` points at the CLI's folder when it is not the default.
 
+### Cortadis tools in harness sessions
+
+With the link on, the daemon serves one local MCP endpoint (cortadis-com/daemon#7) on `127.0.0.1` at `/mcp`. Each harness session gets its own random secret in ACP `session/new` (`mcpServers`, server name `cortadis`), so no harness config file is edited. The daemon forwards a call to Cortadis's `/mcp` as exactly that session's agent, with the agent's token from the keychain: the harness never holds the token. The secret stops working when the session ends.
+
+- Harnesses that take HTTP MCP servers get the URL with an `Authorization: Bearer <secret>` header. Others get `cortadisd mcp-stdio`, a stdio shim that forwards each line with the secret (`CORTADIS_MCP_URL`, `CORTADIS_MCP_SECRET`).
+- Refused: requests from off localhost, requests with an `Origin` header (a browser page), and requests without a live session secret.
+- The sandbox lets sessions reach the endpoint's port with `network = none` or `allowlist` (macOS, and Linux Landlock 6.7+ with `allowlist`), and it is in `NO_PROXY` so it does not go through the allowlist proxy.
+
 ## Login service
 
 `service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall | status | restart` when no daemon is running (prints the status as JSON).

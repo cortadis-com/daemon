@@ -975,6 +975,7 @@ fn spawn_session(
         idle_secs: e.spec.idle_timeout_secs,
         wall_secs: e.spec.limits.wall_time_secs,
         sandbox: guard,
+        mcp: crate::mcp::register(d, name),
     };
     g.queue.retain(|n| n != name);
     persist(d, g);

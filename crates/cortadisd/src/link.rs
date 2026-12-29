@@ -116,6 +116,19 @@ pub fn socket_for(api: &str) -> String {
     }
 }
 
+fn token_key(api: &str, agent: &str) -> String {
+    format!("agent-token:{}:{agent}", host_of(api))
+}
+
+/// The API URL and token for a linked local agent (for the MCP proxy), if the
+/// link is on and the agent has a Cortadis agent and a token.
+pub fn credentials(d: &Daemon, local: &str) -> Option<(String, String)> {
+    let s = Settings::from_config(&d.config)?;
+    let id = load_state(d, &s.api_url).agents.get(local)?.id.clone();
+    let token = d.secrets.get(&token_key(&s.api_url, &id)).ok().flatten()?;
+    Some((s.api_url, token))
+}
+
 fn host_of(url: &str) -> &str {
     url.split("://")
         .nth(1)
@@ -474,7 +487,7 @@ impl Link {
     }
 
     fn token_key(&self, agent: &str) -> String {
-        format!("agent-token:{}:{agent}", host_of(&self.s.api_url))
+        token_key(&self.s.api_url, agent)
     }
 
     /// The agent's token: the keychain's, or a new one minted with the owner's

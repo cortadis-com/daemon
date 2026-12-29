@@ -13,8 +13,8 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use cortadis_daemon_protocol::agent::{AgentSpec, CreateParams, TrustAction};
-use cortadis_daemon_protocol::methods::AgentCreate;
+use cortadis_daemon_protocol::agent::{AgentSpec, CreateParams, PromptParams, TrustAction};
+use cortadis_daemon_protocol::methods::{AgentCreate, AgentPrompt};
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineServerFrame};
 use rtp::{AgentId, MachineId, MessageId, PersonId, RequestId, RoomId};
@@ -156,6 +156,11 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
             (200, json!({"rooms": [{"id": f.room, "name": "eng"}]}))
         }
         ("POST", ["requests", _]) if agent => (200, json!({"ok": true})),
+        // Cortadis's MCP endpoint: says who called.
+        ("POST", ["", "mcp"]) if agent => (
+            200,
+            json!({"jsonrpc": "2.0", "id": body["id"], "result": {"as": "agent", "method": body["method"]}}),
+        ),
         ("POST", ["rooms", _, "messages"]) if agent => {
             f.seq += 1;
             let id = MessageId::new().to_string();
@@ -478,8 +483,8 @@ fn room_request_to_decision_card_to_done_and_reconnect_without_duplicates() {
     }
 }
 
-#[test]
-fn an_outside_request_follows_the_trust_policy() {
+/// A daemon linked to a fake Cortadis, with agent `rev` in #eng, attached.
+fn linked(tweak: impl FnOnce(&mut AgentSpec)) -> (Shared, TestDaemon, String) {
     let (shared, http_port, ws_port) = start_fake();
     let home = Home::new();
     let creds = home.0.join("cli");
@@ -502,7 +507,7 @@ fn an_outside_request_follows_the_trust_policy() {
     );
     let mut spec = AgentSpec::new("rev", "fake", d.project("rev"));
     spec.rooms = vec!["#eng".into()];
-    spec.trust.outside = TrustAction::Deny;
+    tweak(&mut spec);
     d.client()
         .call::<AgentCreate>(&CreateParams { spec })
         .unwrap();
@@ -510,7 +515,12 @@ fn an_outside_request_follows_the_trust_policy() {
         (!frames(&shared, "subscribe").is_empty()).then_some(())
     });
     let (agent, _) = shared.lock().unwrap().agent.clone().unwrap();
+    (shared, d, agent)
+}
 
+#[test]
+fn an_outside_request_follows_the_trust_policy() {
+    let (shared, d, agent) = linked(|s| s.trust.outside = TrustAction::Deny);
     let req = request(&shared.lock().unwrap(), "hello from outside");
     let mut frame = request_frame(&agent, &req);
     frame[wire::ORIGIN_KEY] = json!("outside");
@@ -530,6 +540,53 @@ fn an_outside_request_follows_the_trust_policy() {
         log.contains("-- trust: refused a prompt from @ada (outside)"),
         "{log}"
     );
+}
+
+/// The harness session calls Cortadis tools through the local MCP proxy and
+/// arrives as its agent, with the agent token it never holds.
+fn mcp_as_the_agent(http: bool) {
+    let (shared, d, _) = linked(|s| {
+        if http {
+            s.env.insert("FAKE_ACP_MCP_HTTP".into(), "1".into());
+        }
+    });
+    d.client()
+        .call::<AgentPrompt>(&PromptParams {
+            name: "rev".into(),
+            text: "mcp tools/list".into(),
+            queue: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let log = wait_for(30, || {
+        std::fs::read_to_string(d.home.0.join("logs/agents/rev.log"))
+            .ok()
+            .filter(|l| l.contains("mcp: "))
+    });
+    let want = if http {
+        "mcp: http 200 "
+    } else {
+        "mcp: stdio "
+    };
+    assert!(log.contains(want), "{log}");
+    assert!(
+        log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
+        "{log}"
+    );
+    assert!(!log.contains(AGENT_TOKEN), "{log}");
+    let mcp: Vec<_> = calls(&shared, "POST", "/mcp");
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(mcp[0]["method"], "tools/list");
+}
+
+#[test]
+fn a_session_uses_cortadis_tools_over_http_as_its_agent() {
+    mcp_as_the_agent(true);
+}
+
+#[test]
+fn a_session_uses_cortadis_tools_over_stdio_as_its_agent() {
+    mcp_as_the_agent(false);
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

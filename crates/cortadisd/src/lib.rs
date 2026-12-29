@@ -11,6 +11,7 @@ pub mod harness;
 pub mod link;
 pub mod lock;
 pub mod logging;
+pub mod mcp;
 pub mod modes;
 pub mod sandbox;
 pub mod secrets;

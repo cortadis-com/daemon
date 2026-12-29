@@ -247,6 +247,11 @@ fn landlock_restrict(p: &Policy) -> Result<(), Box<dyn std::error::Error>> {
     if net && let Some(port) = p.proxy_port {
         rc = rc.add_rule(NetPort::new(port, AccessNet::ConnectTcp))?;
     }
+    if net {
+        for port in &p.loopback {
+            rc = rc.add_rule(NetPort::new(*port, AccessNet::ConnectTcp))?;
+        }
+    }
     let st = rc.restrict_self()?;
     if st.ruleset == RulesetStatus::NotEnforced {
         return Err("not enforced by this kernel".into());
