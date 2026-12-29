@@ -10,7 +10,9 @@
 //! Room to session: a request or handoff assigned to the agent, or a mention of
 //! it, becomes a prompt in its session, gated by the agent's trust policy
 //! (`trust::prompt`) with the sender's origin. With `listen = all` (the
-//! default) every other text message in its rooms reaches it too, framed as
+//! default) every other text message in its rooms reaches it too (unless the
+//! sender is from outside the owner's orgs, or the agent is not running: then
+//! it is context only, and never starts the agent), framed as
 //! not addressed to it, with the last few messages for context: it replies
 //! only if it has something to add, and otherwise passes (the Cortadis `pass`
 //! tool through the MCP proxy, or a reply of exactly [`PASS`]), which posts
@@ -1165,7 +1167,11 @@ impl Link {
             } else {
                 by.clone()
             };
-            ear.remember(&msg_id, format!("{who}: {}", truncate(&words, MAX_LINE)));
+            // Outside words never reach the session as context: only a
+            // mention or request from outside does, through the trust policy.
+            if own || origin != Some(Origin::Outside) {
+                ear.remember(&msg_id, format!("{who}: {}", truncate(&words, MAX_LINE)));
+            }
         }
         let streak = ear.agent_streak;
 
@@ -1227,14 +1233,19 @@ impl Link {
             return;
         }
 
-        // Not addressed: heard, if the agent listens to everything.
-        let listen = self
-            .d
-            .agents
-            .info(&local)
-            .map(|i| i.spec.listen)
-            .unwrap_or_default();
-        if listen == Listen::Mentions || self.backfill.contains(&key) {
+        // Not addressed: heard, if the agent listens to everything, the
+        // sender is not from outside (dropped quietly: no prompt, no trust
+        // decision) and the agent is running (chatter never starts it; what
+        // it missed is context for its next prompt).
+        let Ok(info) = self.d.agents.info(&local) else {
+            return;
+        };
+        let origin = origin.unwrap_or(Origin::Outside);
+        if info.spec.listen == Listen::Mentions
+            || self.backfill.contains(&key)
+            || origin == Origin::Outside
+            || !running(&info)
+        {
             return;
         }
         if from_agent && streak > MAX_AGENT_STREAK {
@@ -1248,7 +1259,7 @@ impl Link {
             id: msg_id,
             by,
             words,
-            origin: origin.unwrap_or(Origin::Outside),
+            origin,
         });
         if ear.batch.len() > MAX_BATCH {
             ear.batch.remove(0);
@@ -1275,11 +1286,18 @@ impl Link {
             .map(|(k, _)| k.clone())
             .collect();
         for key in due {
-            let busy = self
-                .d
-                .agents
-                .info(&key.0)
-                .ok()
+            let info = self.d.agents.info(&key.0).ok();
+            if !info.as_ref().is_some_and(running) {
+                // Stopped meanwhile: the batch stays as context only.
+                if let Some(e) = self.ears.get_mut(&key) {
+                    e.batch.clear();
+                    e.skipped = 0;
+                    e.first_at = None;
+                    e.due = None;
+                }
+                continue;
+            }
+            let busy = info
                 .and_then(|i| i.session)
                 .is_some_and(|s| s.busy || s.queued_prompts > 0);
             if busy {
@@ -1683,6 +1701,11 @@ impl Link {
             .await?;
         Ok(str_of(&v, "id").to_string())
     }
+}
+
+/// A running session, the only kind heard messages reach.
+fn running(info: &AgentInfo) -> bool {
+    info.state == cortadis_daemon_protocol::agent::AgentState::Running
 }
 
 /// The MCP proxy saw the agent call Cortadis `pass`: note it in the session,

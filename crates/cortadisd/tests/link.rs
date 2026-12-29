@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use cortadis_daemon_protocol::agent::{
-    AgentSpec, CreateParams, Listen, NameParams, PromptParams, TrustAction,
+    AgentSpec, AgentState, CreateParams, Listen, NameParams, PromptParams, RunParams, TrustAction,
 };
-use cortadis_daemon_protocol::methods::{AgentCancel, AgentCreate, AgentGet, AgentPrompt};
+use cortadis_daemon_protocol::decision::DecisionListParams;
+use cortadis_daemon_protocol::methods::{
+    AgentCancel, AgentCreate, AgentGet, AgentPrompt, AgentRun, DecisionList,
+};
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineServerFrame};
 use rtp::{AgentId, MachineId, MessageId, PersonId, RequestId, RoomId};
@@ -665,6 +668,27 @@ fn turns_ended(d: &TestDaemon, n: usize) -> String {
     })
 }
 
+fn state(d: &TestDaemon) -> AgentState {
+    d.client()
+        .call::<AgentGet>(&NameParams { name: "rev".into() })
+        .unwrap()
+        .state
+}
+
+/// `linked`, with the agent's session running (heard messages reach only a
+/// running session).
+fn listening(tweak: impl FnOnce(&mut AgentSpec)) -> (Shared, TestDaemon, String) {
+    let (shared, d, agent) = linked(tweak);
+    d.client()
+        .call::<AgentRun>(&RunParams {
+            name: "rev".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for(30, || (state(&d) == AgentState::Running).then_some(()));
+    (shared, d, agent)
+}
+
 /// Longer than the debounce, to show nothing more happens.
 fn settle() {
     std::thread::sleep(cortadisd::link::DEBOUNCE + std::time::Duration::from_millis(1500));
@@ -672,7 +696,7 @@ fn settle() {
 
 #[test]
 fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
-    let (shared, d, agent) = linked(|_| {});
+    let (shared, d, agent) = listening(|_| {});
     say(
         &shared,
         &agent,
@@ -725,7 +749,7 @@ fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
 
 #[test]
 fn a_pass_posts_nothing() {
-    let (shared, d, agent) = linked(|_| {});
+    let (shared, d, agent) = listening(|_| {});
     // Through the `pass` tool: the proxy forwards it, answers it as passed
     // although the leads room had no thread to give up, and the turn posts
     // nothing.
@@ -804,7 +828,7 @@ fn messages_during_a_turn_become_one_prompt_when_it_ends() {
 
 #[test]
 fn own_messages_are_ignored_and_agent_loops_are_capped() {
-    let (shared, d, agent) = linked(|_| {});
+    let (shared, d, agent) = listening(|_| {});
     let other = AgentId::new().to_string();
     // The agent's own message: context, never a prompt.
     say(
@@ -874,7 +898,7 @@ fn own_messages_are_ignored_and_agent_loops_are_capped() {
 
 #[test]
 fn listen_mentions_keeps_the_old_behavior() {
-    let (shared, d, agent) = linked(|s| s.listen = Listen::Mentions);
+    let (shared, d, agent) = listening(|s| s.listen = Listen::Mentions);
     say(&shared, &agent, None, "@ada", "chatter", &[], "owner");
     say(
         &shared,
@@ -895,8 +919,10 @@ fn listen_mentions_keeps_the_old_behavior() {
 }
 
 #[test]
-fn heard_messages_from_outside_go_through_the_trust_policy() {
-    let (shared, d, agent) = linked(|s| s.trust.outside = TrustAction::Deny);
+fn outside_messages_are_dropped_unless_they_address_the_agent() {
+    // The default policy asks before outside work: a plain outside message
+    // must not even ask.
+    let (shared, d, agent) = listening(|_| {});
     say(
         &shared,
         &agent,
@@ -906,24 +932,85 @@ fn heard_messages_from_outside_go_through_the_trust_policy() {
         &[],
         "outside",
     );
-    wait_for(30, || {
+    settle();
+    let decisions = |d: &TestDaemon| {
+        d.client()
+            .call::<DecisionList>(&DecisionListParams::default())
+            .unwrap()
+    };
+    assert!(decisions(&d).is_empty());
+    assert!(
+        !agent_log(&d).contains("hello from outside"),
+        "{}",
         agent_log(&d)
-            .contains("-- trust: refused a prompt from @eve (outside)")
-            .then_some(())
-    });
-    // An owner message in the same batch would not launder it: alone or
-    // together, the least trusted sender decides. Nothing is posted.
+    );
+
+    // In a batch with an owner message: only the owner's is heard, and the
+    // outside words are not context either.
     say(&shared, &agent, None, "@eve", "again", &[], "outside");
     say(&shared, &agent, None, "@ada", "me too", &[], "owner");
-    wait_for(30, || {
-        (agent_log(&d)
-            .matches("-- trust: refused a prompt from @eve, @ada (outside)")
-            .count()
-            == 1)
-            .then_some(())
+    let log = turns_ended(&d, 1);
+    assert!(log.contains("> [@ada] me too\n\n(@ada said this"), "{log}");
+    assert!(!log.contains("@eve"), "{log}");
+    assert!(decisions(&d).is_empty());
+
+    // An outside mention still goes through the trust policy.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@eve",
+        "rev, help me",
+        &[&agent],
+        "outside",
+    );
+    let pending = wait_for(30, || {
+        let l = decisions(&d);
+        (!l.is_empty()).then_some(l)
     });
+    assert!(
+        pending[0].prompt.contains("@eve (outside)"),
+        "{}",
+        pending[0].prompt
+    );
+    assert_eq!(posts(&shared).len(), 1, "{:?}", posts(&shared));
+}
+
+#[test]
+fn plain_messages_never_start_a_stopped_agent() {
+    let (shared, d, agent) = linked(|_| {});
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "while you were away",
+        &[],
+        "owner",
+    );
     settle();
-    let log = agent_log(&d);
-    assert!(!log.contains("> [@eve]"), "{log}");
-    assert!(posts(&shared).is_empty(), "{:?}", posts(&shared));
+    assert_ne!(state(&d), AgentState::Running);
+    assert!(
+        !agent_log(&d).contains("while you were away"),
+        "{}",
+        agent_log(&d)
+    );
+
+    // A mention starts it, with what it missed as context.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "rev, you there?",
+        &[&agent],
+        "owner",
+    );
+    let log = turns_ended(&d, 1);
+    assert!(log.contains("> [@ada] rev, you there?"), "{log}");
+    assert!(
+        log.contains("Earlier in #eng, oldest first:\n@ada: while you were away"),
+        "{log}"
+    );
+    assert_eq!(log.matches("not addressed to you").count(), 0, "{log}");
 }
