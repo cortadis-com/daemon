@@ -1091,6 +1091,7 @@ fn spawn_session(
         },
         sandbox: guard,
         git_before,
+        mcp: crate::mcp::register(d, name),
     };
     g.queue.retain(|n| n != name);
     persist(d, g);

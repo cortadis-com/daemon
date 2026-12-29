@@ -358,6 +358,7 @@ dependencies = [
  "cortadis-daemon-protocol",
  "dirs",
  "futures-util",
+ "getrandom 0.3.4",
  "keyring",
  "landlock",
  "libc",

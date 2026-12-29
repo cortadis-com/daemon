@@ -32,6 +32,7 @@ fn usage() -> String {
         "\
 usage: {bin} [--service] [--version] [--help]
        {pad} service install [--exe PATH] | uninstall | status | restart
+       {pad} mcp-stdio   (run by a harness: Cortadis tools over stdio)
 
 Runs the Cortadis daemon in the foreground. Usually started by the login
 service that `{cli} daemon install` sets up.{build}
@@ -92,6 +93,15 @@ pub fn main() -> ExitCode {
         }
         Some("--service") if args.len() == 1 => in_service = true,
         Some("service") => return service_cmd(&args[1..]),
+        Some("mcp-stdio") => {
+            return match mcp::stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("cortadisd mcp-stdio: {e}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(other) => {
             eprintln!(
                 "{}: unknown argument {other:?}\n\n{}",
@@ -209,6 +219,12 @@ async fn serve(
     );
 
     let accept = tokio::spawn(listener.run(d.clone()));
+    // Before boot, so the first sessions already get Cortadis tools.
+    if link::Settings::from_config(&d.config).is_some()
+        && let Err(e) = mcp::start(&d)
+    {
+        log::warn!("mcp proxy not started: {e}");
+    }
     agents::boot(&d);
     let link = link::spawn(&d);
     shutdown_signal().await;
