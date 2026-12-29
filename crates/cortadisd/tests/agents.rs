@@ -288,13 +288,13 @@ fn run_prompt_logs_stop() {
     assert_eq!(info.state, AgentState::Running);
     let session = info.session.unwrap();
     assert!(session.pid > 0);
-    wait_log(&mut c, "a", r#"got: {"type":"prompt","text":"hello"}"#);
+    wait_log(&mut c, "a", "echo: hello");
     prompt(&mut c, "a", "env");
     wait_log(&mut c, "a", "FOO=bar");
     let lines = logs(&mut c, "a");
     assert!(lines.iter().any(|l| l.contains("agent=a")), "{lines:?}");
     assert!(
-        lines.iter().any(|l| l == "starting"),
+        lines.iter().any(|l| l.starts_with("client ")),
         "stderr captured: {lines:?}"
     );
     assert!(
@@ -361,7 +361,7 @@ fn logs_follow_streams() {
         assert_eq!(e.subscription, sub);
         if let Event::SessionOutput { line, .. } = e.event
             && line.contains("ping")
-            && line.starts_with("got:")
+            && line.starts_with("echo:")
         {
             break;
         }
@@ -559,7 +559,7 @@ fn idle_timeout_exits_without_restart() {
     // Work starts it again.
     let info = prompt(&mut c, "a", "back");
     assert_eq!(info.state, AgentState::Running);
-    wait_log(&mut c, "a", "back\"}");
+    wait_log(&mut c, "a", "echo: back");
 }
 
 #[test]
@@ -831,7 +831,7 @@ fn exec_killed_when_connection_closes() {
 }
 
 #[test]
-fn decisions_are_empty_until_queue_lands() {
+fn decisions_empty_and_unknown_id() {
     let d = TestDaemon::with_fake("");
     let mut c = d.client();
     let list = c.call::<DecisionList>(&Default::default()).unwrap();

@@ -1,0 +1,718 @@
+//! One agent session over ACP: `initialize`, then `session/resume`,
+//! `session/load` or `session/new` (cwd = the agent's workdir), then one
+//! `session/prompt` turn at a time. `session/update` notifications become
+//! session log lines and SessionOutput events; `session/request_permission`
+//! becomes a decision; `agent.cancel` sends `session/cancel`.
+//!
+//! The supervisor task owns the harness process and is the only writer of
+//! its session's runtime fields.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_client_protocol_schema::ProtocolVersion;
+use agent_client_protocol_schema::v1 as acp;
+use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason};
+use cortadis_daemon_protocol::decision::{Decision, DecisionContext, DecisionKind, DecisionOption};
+use cortadis_daemon_protocol::events::{Event, OutputStream};
+use cortadis_daemon_protocol::harness::Usage;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Child;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::acp::{Incoming, Peer, Reply, method};
+use crate::agents::{self, Ctl, now_unix, session_log};
+use crate::daemon::Daemon;
+use crate::decisions;
+use crate::harness;
+
+/// How long a harness gets to answer `initialize` and open its session.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub struct Start {
+    pub name: String,
+    pub session: u64,
+    pub workdir: String,
+    /// Harness session to resume, if any.
+    pub resume: Option<String>,
+    pub supported: Option<String>,
+    pub harness: String,
+    pub decisions: DecisionPolicy,
+    pub idle_secs: u64,
+    pub wall_secs: u64,
+}
+
+enum Phase {
+    Init,
+    /// Opening; `resuming` is the harness session we asked to resume.
+    Opening {
+        resuming: Option<String>,
+        load: bool,
+    },
+    Ready {
+        sid: String,
+    },
+}
+
+/// Joins streamed text chunks into lines per stream.
+#[derive(Default)]
+struct Lines {
+    stream: Option<OutputStream>,
+    buf: String,
+}
+
+impl Lines {
+    fn push(&mut self, d: &Daemon, s: &Start, stream: OutputStream, text: &str) {
+        if self.stream != Some(stream) {
+            self.flush(d, s);
+            self.stream = Some(stream);
+        }
+        self.buf.push_str(text);
+        let mut complete = false;
+        while let Some(i) = self.buf.find('\n') {
+            let line: String = self.buf.drain(..=i).collect();
+            session_log(
+                d,
+                &s.name,
+                Some(s.session),
+                stream,
+                line.trim_end_matches(['\n', '\r']),
+            );
+            complete = true;
+        }
+        // Live text for watchers; the log gets the whole line later.
+        let tail = if complete { self.buf.as_str() } else { text };
+        if !tail.is_empty() {
+            agents::session_partial(d, &s.name, Some(s.session), stream, tail);
+        }
+    }
+
+    fn flush(&mut self, d: &Daemon, s: &Start) {
+        if let Some(stream) = self.stream
+            && !self.buf.is_empty()
+        {
+            let line = std::mem::take(&mut self.buf);
+            session_log(d, &s.name, Some(s.session), stream, &line);
+        }
+    }
+}
+
+async fn opt_reply(rx: &mut Option<oneshot::Receiver<Reply>>) -> Reply {
+    match rx {
+        Some(r) => crate::acp::wait(r.await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn sleep_opt(t: Option<Instant>) {
+    match t {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
+// The drain macro's idle reset is overwritten right after at some call sites.
+#[allow(unused_assignments)]
+pub(crate) async fn supervise(
+    d: Arc<Daemon>,
+    s: Start,
+    mut child: Child,
+    mut ctl: mpsc::UnboundedReceiver<Ctl>,
+) {
+    let (err_tx, mut err_lines) = mpsc::channel::<String>(64);
+    if let Some(err) = child.stderr.take() {
+        tokio::spawn(read_lines(err, err_tx));
+    } else {
+        drop(err_tx);
+    }
+    let (peer, mut incoming) = match (child.stdin.take(), child.stdout.take()) {
+        (Some(i), Some(o)) => Peer::start(i, o),
+        _ => {
+            terminate(&mut child, true);
+            let _ = child.wait().await;
+            return end(&d, &s, None, ExitReason::Crashed, None);
+        }
+    };
+
+    let idle = (s.idle_secs > 0).then(|| Duration::from_secs(s.idle_secs));
+    let wall_at = (s.wall_secs > 0).then(|| Instant::now() + Duration::from_secs(s.wall_secs));
+    let grace = Duration::from_millis(d.config.stop_grace_ms);
+    let mut setup_at = Some(Instant::now() + SETUP_TIMEOUT);
+    let mut idle_at: Option<Instant> = None;
+    let mut kill_at: Option<Instant> = None;
+    let mut reason: Option<ExitReason> = None;
+    let mut paused: Option<String> = None;
+
+    let mut phase = Phase::Init;
+    let mut caps = acp::AgentCapabilities::default();
+    let mut setup_rx = Some(peer.request(method::INITIALIZE, &harness::initialize_request()));
+    let mut prompt_rx: Option<oneshot::Receiver<Reply>> = None;
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut lines = Lines::default();
+    let mut usage = Usage::default();
+    let mut replayed = 0u32;
+
+    macro_rules! stop {
+        ($r:expr) => {
+            if reason.is_none() {
+                reason = Some($r);
+                terminate(&mut child, false);
+                kill_at = Some(Instant::now() + grace);
+                setup_at = None;
+            }
+        };
+    }
+
+    // Handle one message from the harness. Replies come on their own
+    // channel, so before acting on a reply, drain what the harness sent
+    // before it (updates precede the prompt result; replays precede the
+    // session/load result).
+    macro_rules! on_incoming {
+        ($msg:expr) => {
+            match $msg {
+                Incoming::Notification { method: m, params } if m == method::SESSION_UPDATE => {
+                    if matches!(phase, Phase::Opening { load: true, .. }) {
+                        // History replay from session/load: already in our log.
+                        replayed += 1;
+                    } else {
+                        if let Some(u) = render(&d, &s, &mut lines, params) {
+                            usage.context_used = Some(u.used);
+                            usage.context_size = Some(u.size);
+                            if let Some(c) = u.cost {
+                                usage.cost = Some(c.amount);
+                                usage.currency = Some(c.currency);
+                            }
+                        }
+                        idle_at = idle.map(|i| Instant::now() + i);
+                    }
+                }
+                Incoming::Notification { method: m, .. } => {
+                    log::debug!("agent {}: ignoring {m}", s.name)
+                }
+                Incoming::Request {
+                    id,
+                    method: m,
+                    params,
+                } if m == method::REQUEST_PERMISSION => {
+                    lines.flush(&d, &s);
+                    permission(&d, &s, &peer, id, params);
+                }
+                Incoming::Request { id, method: m, .. } => {
+                    // No fs or terminal capabilities were offered.
+                    peer.respond_error(id, -32601, &format!("method not found: {m}"));
+                }
+                Incoming::Noise(line) => {
+                    session_log(&d, &s.name, Some(s.session), OutputStream::Stdout, &line);
+                }
+            }
+        };
+    }
+    macro_rules! drain {
+        () => {
+            while let Ok(m) = incoming.try_recv() {
+                on_incoming!(m);
+            }
+        };
+    }
+
+    let status = loop {
+        // Idle counts only while set up, with no turn running and nothing queued.
+        let idle_deadline = match phase {
+            Phase::Ready { .. } if prompt_rx.is_none() && queue.is_empty() => idle_at,
+            _ => None,
+        };
+        tokio::select! {
+            st = child.wait() => break st,
+            Some(line) = err_lines.recv() => {
+                session_log(&d, &s.name, Some(s.session), OutputStream::Stderr, &line);
+            }
+            Some(msg) = incoming.recv() => on_incoming!(msg),
+            r = opt_reply(&mut setup_rx) => {
+                setup_rx = None;
+                drain!();
+                match setup_step(&d, &s, &peer, &mut phase, &mut caps, r, &mut replayed) {
+                    Ok(Some(rx)) => setup_rx = Some(rx),
+                    Ok(None) => {
+                        setup_at = None;
+                        idle_at = idle.map(|i| Instant::now() + i);
+                        if let Phase::Ready { sid } = &phase {
+                            prompt_rx = next_prompt(&peer, sid, &mut queue);
+                        }
+                        publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
+                    }
+                    Err(Fail::Paused(msg)) => {
+                        paused = Some(msg.clone());
+                        session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("-- paused: {msg}"));
+                        stop!(ExitReason::Paused);
+                    }
+                    Err(Fail::Error(msg)) => {
+                        session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("-- harness error: {msg}"));
+                        log::warn!("agent {}: {msg}", s.name);
+                        stop!(ExitReason::Crashed);
+                    }
+                }
+            }
+            r = opt_reply(&mut prompt_rx) => {
+                prompt_rx = None;
+                drain!();
+                lines.flush(&d, &s);
+                usage.turns += 1;
+                let stop_reason = match r {
+                    Ok(v) => match crate::acp::decode::<acp::PromptResponse>(method::SESSION_PROMPT, v) {
+                        Ok(p) => word(&p.stop_reason),
+                        Err(e) => { log::warn!("agent {}: {e}", s.name); "error".into() }
+                    },
+                    Err(e) => {
+                        session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("-- turn failed: {e}"));
+                        "error".into()
+                    }
+                };
+                session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("-- turn ended: {stop_reason}"));
+                d.emit(Event::SessionTurnEnded {
+                    name: s.name.clone(),
+                    session: s.session,
+                    stop_reason,
+                    usage: Some(usage.clone()),
+                });
+                idle_at = idle.map(|i| Instant::now() + i);
+                if reason.is_none() && let Phase::Ready { sid } = &phase {
+                    prompt_rx = next_prompt(&peer, sid, &mut queue);
+                }
+                publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
+            }
+            Some(c) = ctl.recv() => match c {
+                Ctl::Prompt(text) => {
+                    session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("> {text}"));
+                    queue.push_back(text);
+                    if prompt_rx.is_none() && reason.is_none() && let Phase::Ready { sid } = &phase {
+                        prompt_rx = next_prompt(&peer, sid, &mut queue);
+                    }
+                    publish(&d, &s, prompt_rx.is_some(), queue.len(), &usage);
+                }
+                Ctl::Cancel => {
+                    if prompt_rx.is_some() && let Phase::Ready { sid } = &phase {
+                        session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, "-- cancelling the turn");
+                        peer.notify(method::SESSION_CANCEL, &acp::CancelNotification::new(sid.clone()));
+                        decisions::cancel_session(&d, &s.name, s.session, "cancel");
+                    }
+                }
+                Ctl::Stop(r) => stop!(r),
+            },
+            _ = sleep_opt(setup_at) => {
+                session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, "-- harness error: no ACP answer in time");
+                stop!(ExitReason::Crashed);
+            }
+            _ = sleep_opt(idle_deadline), if reason.is_none() => stop!(ExitReason::IdleTimeout),
+            _ = sleep_opt(wall_at), if reason.is_none() => stop!(ExitReason::WallTime),
+            _ = sleep_opt(kill_at) => {
+                terminate(&mut child, true);
+                kill_at = None;
+            }
+        }
+    };
+    lines.flush(&d, &s);
+    decisions::cancel_session(&d, &s.name, s.session, "session-ended");
+    // Output still in the pipe.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(line) = err_lines.recv().await {
+            session_log(&d, &s.name, Some(s.session), OutputStream::Stderr, &line);
+        }
+    })
+    .await;
+    if !queue.is_empty() {
+        session_log(
+            &d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- {} queued prompts dropped", queue.len()),
+        );
+    }
+    let (code, signal) = match &status {
+        Ok(st) => (st.code(), exit_signal(st)),
+        Err(_) => (None, None),
+    };
+    let reason = reason.unwrap_or(if code == Some(0) {
+        ExitReason::Exited
+    } else {
+        ExitReason::Crashed
+    });
+    end(&d, &s, Some((code, signal)), reason, paused);
+}
+
+fn end(
+    d: &Arc<Daemon>,
+    s: &Start,
+    status: Option<(Option<i32>, Option<i32>)>,
+    reason: ExitReason,
+    paused: Option<String>,
+) {
+    let (code, signal) = status.unwrap_or((None, None));
+    agents::finish(
+        d,
+        &s.name,
+        ExitInfo {
+            session: s.session,
+            reason,
+            code,
+            signal,
+            at: now_unix(),
+        },
+        paused,
+    );
+}
+
+enum Fail {
+    Paused(String),
+    Error(String),
+}
+
+/// Advance setup on each reply. Ok(Some) is the next request; Ok(None) means ready.
+fn setup_step(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Peer,
+    phase: &mut Phase,
+    caps: &mut acp::AgentCapabilities,
+    r: Reply,
+    replayed: &mut u32,
+) -> Result<Option<oneshot::Receiver<Reply>>, Fail> {
+    let log = |m: &str| {
+        session_log(
+            d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- {m}"),
+        )
+    };
+    match std::mem::replace(phase, Phase::Init) {
+        Phase::Init => {
+            let v = r.map_err(|e| Fail::Error(format!("initialize: {e}")))?;
+            let init: acp::InitializeResponse = crate::acp::decode(method::INITIALIZE, v)
+                .map_err(|e| Fail::Error(e.to_string()))?;
+            if init.protocol_version != ProtocolVersion::V1 {
+                return Err(Fail::Paused(format!(
+                    "{} speaks ACP protocol {}, this daemon speaks 1",
+                    s.harness,
+                    init.protocol_version.as_u16()
+                )));
+            }
+            let version = init
+                .agent_info
+                .as_ref()
+                .map(|i| format!("{} {}", i.name, i.version));
+            if let Some(info) = &init.agent_info
+                && let Some(msg) =
+                    harness::drift_message(&s.harness, s.supported.as_deref(), &info.version)
+            {
+                return Err(Fail::Paused(msg));
+            }
+            *caps = init.agent_capabilities;
+            let hc = harness::capabilities(caps);
+            agents::with_session(d, &s.name, s.session, |si| {
+                si.harness_version = version.clone();
+                si.capabilities = Some(hc.clone());
+            });
+            log(&format!(
+                "harness {}",
+                version.as_deref().unwrap_or("(no agentInfo)")
+            ));
+            Ok(Some(open(s, peer, phase, caps, s.resume.clone())))
+        }
+        Phase::Opening { resuming, load } => match (r, resuming) {
+            (Ok(v), Some(sid)) => {
+                if load {
+                    let _ = crate::acp::decode::<acp::LoadSessionResponse>(method::SESSION_LOAD, v);
+                    log(&format!(
+                        "resumed harness session {sid} (session/load, {replayed} updates replayed)"
+                    ));
+                } else {
+                    log(&format!("resumed harness session {sid} (session/resume)"));
+                }
+                ready(d, s, phase, sid, true);
+                Ok(None)
+            }
+            (Err(e), Some(sid)) => {
+                log(&format!(
+                    "cannot resume harness session {sid} ({e}); starting a new one"
+                ));
+                Ok(Some(open(s, peer, phase, caps, None)))
+            }
+            (Ok(v), None) => {
+                let resp: acp::NewSessionResponse = crate::acp::decode(method::SESSION_NEW, v)
+                    .map_err(|e| Fail::Error(e.to_string()))?;
+                let sid = resp.session_id.0.to_string();
+                log(&format!("harness session {sid}"));
+                ready(d, s, phase, sid, false);
+                Ok(None)
+            }
+            (Err(e), None) => Err(Fail::Error(format!("session/new: {e}"))),
+        },
+        Phase::Ready { .. } => unreachable!("setup reply after ready"),
+    }
+}
+
+/// Ask to resume `sid` (resume preferred, then load), or start a new session.
+fn open(
+    s: &Start,
+    peer: &Peer,
+    phase: &mut Phase,
+    caps: &acp::AgentCapabilities,
+    sid: Option<String>,
+) -> oneshot::Receiver<Reply> {
+    match sid {
+        Some(sid) if caps.session_capabilities.resume.is_some() => {
+            *phase = Phase::Opening {
+                resuming: Some(sid.clone()),
+                load: false,
+            };
+            peer.request(
+                method::SESSION_RESUME,
+                &acp::ResumeSessionRequest::new(sid, s.workdir.clone()),
+            )
+        }
+        Some(sid) if caps.load_session => {
+            *phase = Phase::Opening {
+                resuming: Some(sid.clone()),
+                load: true,
+            };
+            peer.request(
+                method::SESSION_LOAD,
+                &acp::LoadSessionRequest::new(sid, s.workdir.clone()),
+            )
+        }
+        _ => {
+            *phase = Phase::Opening {
+                resuming: None,
+                load: false,
+            };
+            peer.request(
+                method::SESSION_NEW,
+                &acp::NewSessionRequest::new(s.workdir.clone()),
+            )
+        }
+    }
+}
+
+fn ready(d: &Arc<Daemon>, s: &Start, phase: &mut Phase, sid: String, resumed: bool) {
+    agents::set_harness_session(d, &s.name, s.session, &sid, resumed);
+    *phase = Phase::Ready { sid };
+}
+
+fn next_prompt(
+    peer: &Peer,
+    sid: &str,
+    queue: &mut VecDeque<String>,
+) -> Option<oneshot::Receiver<Reply>> {
+    let text = queue.pop_front()?;
+    let req = acp::PromptRequest::new(
+        sid.to_string(),
+        vec![acp::ContentBlock::Text(acp::TextContent::new(text))],
+    );
+    Some(peer.request(method::SESSION_PROMPT, &req))
+}
+
+fn publish(d: &Arc<Daemon>, s: &Start, busy: bool, queued: usize, usage: &Usage) {
+    agents::with_session(d, &s.name, s.session, |si| {
+        si.busy = busy;
+        si.queued_prompts = queued as u32;
+        si.usage = Some(usage.clone());
+    });
+}
+
+fn word<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Log one `session/update`. Returns a usage update if it was one.
+fn render(d: &Daemon, s: &Start, lines: &mut Lines, params: Value) -> Option<acp::UsageUpdate> {
+    let n: acp::SessionNotification = match serde_json::from_value(params.clone()) {
+        Ok(n) => n,
+        Err(_) => {
+            // A newer update kind than this schema knows.
+            let kind = params
+                .pointer("/update/sessionUpdate")
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            log::debug!("agent {}: unknown session update {kind}", s.name);
+            return None;
+        }
+    };
+    let text = |c: &acp::ContentBlock| match c {
+        acp::ContentBlock::Text(t) => t.text.clone(),
+        acp::ContentBlock::Image(_) => "[image]".into(),
+        acp::ContentBlock::Audio(_) => "[audio]".into(),
+        acp::ContentBlock::ResourceLink(r) => format!("[{}]", r.uri),
+        _ => "[resource]".into(),
+    };
+    let log_line =
+        |stream: OutputStream, line: &str| session_log(d, &s.name, Some(s.session), stream, line);
+    match n.update {
+        acp::SessionUpdate::AgentMessageChunk(c) => {
+            lines.push(d, s, OutputStream::Agent, &text(&c.content))
+        }
+        acp::SessionUpdate::AgentThoughtChunk(c) => {
+            lines.push(d, s, OutputStream::Thought, &text(&c.content))
+        }
+        acp::SessionUpdate::UserMessageChunk(_) => {}
+        acp::SessionUpdate::ToolCall(t) => {
+            lines.flush(d, s);
+            log_line(
+                OutputStream::Tool,
+                &format!("{} [{}] {}", t.title, word(&t.kind), word(&t.status)),
+            );
+        }
+        acp::SessionUpdate::ToolCallUpdate(u) => {
+            if u.fields.status.is_some() || u.fields.title.is_some() {
+                lines.flush(d, s);
+                let title = u
+                    .fields
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| u.tool_call_id.0.to_string());
+                let status = u.fields.status.as_ref().map(word).unwrap_or_default();
+                log_line(OutputStream::Tool, format!("{title} {status}").trim_end());
+            }
+        }
+        acp::SessionUpdate::Plan(p) => {
+            lines.flush(d, s);
+            for e in p.entries {
+                let mark = match word(&e.status).as_str() {
+                    "completed" => "[x]",
+                    "in_progress" => "[~]",
+                    _ => "[ ]",
+                };
+                log_line(OutputStream::Plan, &format!("{mark} {}", e.content));
+            }
+        }
+        acp::SessionUpdate::UsageUpdate(u) => {
+            lines.flush(d, s);
+            let cost = u
+                .cost
+                .as_ref()
+                .map(|c| format!(", cost {:.4} {}", c.amount, c.currency))
+                .unwrap_or_default();
+            log_line(
+                OutputStream::Usage,
+                &format!("context {}/{}{cost}", u.used, u.size),
+            );
+            return Some(u);
+        }
+        other => log::debug!("agent {}: session update {:?}", s.name, word(&other)),
+    }
+    None
+}
+
+/// Turn an ACP permission request into a decision; answer when it settles.
+fn permission(d: &Arc<Daemon>, s: &Start, peer: &Arc<Peer>, id: Value, params: Value) {
+    let req: acp::RequestPermissionRequest = match serde_json::from_value(params) {
+        Ok(r) => r,
+        Err(e) => {
+            peer.respond_error(id, -32602, &format!("bad params: {e}"));
+            return;
+        }
+    };
+    let kind_of = |o: &acp::PermissionOption| word(&o.kind);
+    let deny = ["reject_once", "reject_always"].iter().find_map(|k| {
+        req.options
+            .iter()
+            .find(|o| kind_of(o) == *k)
+            .map(|o| o.option_id.0.to_string())
+    });
+    let title = req
+        .tool_call
+        .fields
+        .title
+        .clone()
+        .unwrap_or_else(|| "a tool call".into());
+    let detail = req.tool_call.fields.raw_input.as_ref().map(|v| {
+        match v.get("command").and_then(Value::as_str) {
+            Some(c) => c.to_string(),
+            None => v.to_string(),
+        }
+    });
+    let decision = Decision {
+        id: String::new(),
+        agent: s.name.clone(),
+        session: Some(s.session),
+        kind: DecisionKind::Permission,
+        prompt: format!("Allow {title}?"),
+        options: req
+            .options
+            .iter()
+            .map(|o| DecisionOption {
+                id: o.option_id.0.to_string(),
+                label: o.name.clone(),
+                description: Some(kind_of(o)),
+            })
+            .collect(),
+        recommended: None,
+        allow_text: false,
+        context: DecisionContext {
+            room: None,
+            requested_by: None,
+            detail,
+            extra: json!({
+                "harness": s.harness,
+                "tool_call_id": req.tool_call.tool_call_id.0.to_string(),
+                "tool_kind": req.tool_call.fields.kind.as_ref().map(word),
+            }),
+        },
+        asked_at: 0,
+        deadline: None,
+    };
+    let (_, rx) = decisions::ask(d, decision, deny, &s.decisions);
+    let peer = peer.clone();
+    tokio::spawn(async move {
+        let outcome = match rx.await.ok().and_then(|a| a.option) {
+            Some(opt) => {
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(opt))
+            }
+            None => acp::RequestPermissionOutcome::Cancelled,
+        };
+        let resp = acp::RequestPermissionResponse::new(outcome);
+        peer.respond(id, serde_json::to_value(resp).unwrap_or_default());
+    });
+}
+
+async fn read_lines<R: AsyncRead + Unpin>(r: R, tx: mpsc::Sender<String>) {
+    let mut lines = BufReader::new(r).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if tx.send(line).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn exit_signal(st: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    st.signal()
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_st: &std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
+/// SIGTERM (or SIGKILL with `force`) to the harness's process group.
+#[cfg(unix)]
+pub fn terminate(child: &mut Child, force: bool) {
+    if let Some(pid) = child.id() {
+        let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: kill(2) on the group we created for this child.
+        unsafe { libc::kill(-(pid as i32), sig) };
+    }
+}
+
+#[cfg(not(unix))]
+pub fn terminate(child: &mut Child, _force: bool) {
+    let _ = child.start_kill();
+}

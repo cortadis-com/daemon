@@ -27,14 +27,18 @@ pub struct Config {
     pub stop_grace_ms: u64,
     /// Size cap for each agent's session log (one rotated file kept).
     pub agent_log_max_bytes: u64,
-    /// Override or add harness commands: `[harnesses.codex] command = ["codex", "acp"]`.
+    /// Override or add harnesses: `[harnesses.gemini] command = ["gemini", "--experimental-acp"]`.
+    /// The command must speak ACP on stdio.
     pub harnesses: BTreeMap<String, HarnessConfig>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HarnessConfig {
-    pub command: Vec<String>,
+    /// The ACP agent command for sessions.
+    pub command: Option<Vec<String>>,
+    /// Replace the built-in version matrix for this harness: `">=1.0.0, <2.0.0"`.
+    pub supported_versions: Option<String>,
 }
 
 impl Default for Config {
@@ -77,7 +81,11 @@ impl Config {
         if cfg.max_running == Some(0) {
             return Err("max_running must be at least 1".into());
         }
-        if cfg.harnesses.values().any(|h| h.command.is_empty()) {
+        if cfg
+            .harnesses
+            .values()
+            .any(|h| h.command.as_ref().is_some_and(|c| c.is_empty()))
+        {
             return Err("harness command must not be empty".into());
         }
         Ok(cfg)
@@ -121,7 +129,7 @@ mod tests {
         assert_eq!(c.log_max_bytes, 5 * 1024 * 1024);
         assert!(toml::from_str::<Config>("nope = 1").is_err());
         let c: Config = toml::from_str("[harnesses.fake]\ncommand = [\"/bin/sh\", \"x\"]").unwrap();
-        assert_eq!(c.harnesses["fake"].command.len(), 2);
+        assert_eq!(c.harnesses["fake"].command.as_ref().unwrap().len(), 2);
         assert!(Config::default().max_running() >= 1);
     }
 }

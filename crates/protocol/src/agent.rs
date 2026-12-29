@@ -752,6 +752,9 @@ pub enum AgentState {
     Stopped,
     /// The harness exited on its own.
     Exited,
+    /// The harness version is outside the supported matrix; `paused` says
+    /// why. `agent.run` checks again.
+    Paused,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -766,6 +769,8 @@ pub enum ExitReason {
     IdleTimeout,
     WallTime,
     DaemonShutdown,
+    /// The harness turned out to be outside the supported version matrix.
+    Paused,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -780,7 +785,7 @@ pub struct ExitInfo {
     pub at: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SessionInfo {
     pub id: u64,
     pub pid: u32,
@@ -788,6 +793,25 @@ pub struct SessionInfo {
     pub started_at: u64,
     /// Where the harness runs: `dir`, or the agent's worktree.
     pub workdir: String,
+    /// The harness's own session id (ACP), once the session is set up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
+    /// The harness session continues an earlier one (`session/resume` or `session/load`).
+    #[serde(default)]
+    pub resumed: bool,
+    /// Harness name and version from its ACP `initialize` answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::harness::HarnessCapabilities>,
+    /// A prompt turn is running.
+    #[serde(default)]
+    pub busy: bool,
+    /// Prompts waiting for the current turn to end.
+    #[serde(default)]
+    pub queued_prompts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::harness::Usage>,
 }
 
 /// What `agent.get`, `agent.list` (ps) and events return.
@@ -805,6 +829,12 @@ pub struct AgentInfo {
     pub restarts: u32,
     /// Interactive shells open in the agent's sandbox (`exec -it`).
     pub shells: u32,
+    /// Why the agent is paused (state `paused`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
+    /// The harness session the next run resumes, if the harness supports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_session: Option<String>,
 }
 
 // Method params.
@@ -847,6 +877,9 @@ pub struct RunParams {
     /// First prompt for the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Start a new harness session instead of resuming the last one.
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
