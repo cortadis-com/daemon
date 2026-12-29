@@ -23,6 +23,7 @@ pub mod methods;
 pub mod paths;
 pub mod rpc;
 pub mod service;
+pub mod transcript;
 
 #[cfg(unix)]
 pub mod client;

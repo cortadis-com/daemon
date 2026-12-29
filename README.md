@@ -87,6 +87,22 @@ The mode in effect is `session.mode` in `agent.get`, and mode changes are in the
 
 When a harness asks for permission (`session/request_permission`), the session waits on a decision: `decision.list` shows what is waiting and `decision.answer` settles it with one of the harness's options (`allow`, `reject`, ...; each option's `description` is its ACP kind). The first answer wins; later ones get CONFLICT "already decided by X via Y". Unanswered decisions time out per the agent's `decisions.timeout_secs` and `decisions.on_timeout` (default: deny after an hour; permissions have no recommended option, so `recommended` also denies). `agent.cancel` and session exit resolve waiting decisions as cancelled. Every decision and answer is in the session log and goes out as `decision_requested` / `decision_resolved` events.
 
+## Session transcripts
+
+Every session gets a transcript under `transcripts/<agent>/`: the session start, each prompt with its origin (owner, org, outside, and who asked), complete output lines per stream (agent, thought, plan, usage, stderr, daemon), tool calls, decisions and their answers, turn ends with usage, and the session end. `agent.logs` keeps reading the plain session log; transcripts are the structured, durable record.
+
+- `transcript.list {agent}`: sessions, newest first, with start, end, size, turns, records, `active` and `synced`.
+- `transcript.get {agent, session, from?, limit?}`: decrypted records, at most 1000 per page; `next` is the next `from`. `session` is a transcript id (`<start unix secs>-<session>`), a session number (its newest transcript) or `last`.
+- `transcript.export {agent, session, format: jsonl | markdown}`.
+
+Encryption at rest: a random per-machine key in the OS keychain (`transcripts/key`) seals a random per-agent key kept in `transcripts/<agent>/key`; every record is sealed with XChaCha20-Poly1305 under the agent key, with the transcript id and the record's position as associated data. A small plaintext `<id>.meta` holds only times, counts, the harness name and the sync flag. `agent.rm` deletes the agent's folder, key included, so its records cannot be read again; a wipe also deletes the machine key.
+
+Redaction: stored harness tokens and secret `env` values are replaced with `[redacted]` before a record is written (and in the session log). Secret means listed in the spec's `secret_env`, or a key containing `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `API_KEY`, `APIKEY`, `PRIVATE_KEY`, `ACCESS_KEY` or `CREDENTIAL`. Values shorter than 8 characters are not redacted.
+
+Retention per agent: `transcript_keep_days` (default 30; 0 keeps them until the size cap) and `transcript_max_mb` (default 200; 0 means no cap, oldest deleted first). Enforced when a session ends, when the daemon starts, and by one timer set for the next expiry. The running session's transcript is never deleted.
+
+Sync: `sync = off | on`, default `off`. Nothing leaves the machine unless it is `on`. Then each finished session is handed to the sync sink; until Cortadis can store transcripts (cortadis-com/cortadis#385) the sink refuses and the transcript stays local and unsynced. `CORTADIS_SYNC_DIR` makes the daemon write uploads to a folder instead (tests, local mirrors).
+
 ## Isolation
 
 Every process the daemon starts for an agent, harness sessions and `agent.exec` shells alike, runs in the same sandbox, picked by the spec's `isolation`. `inspect` (`agent.get`) shows it under `session.sandbox` (backend, network, proxy port, allowlist, and notes on anything this machine cannot enforce); `agent.exec` returns it too.
@@ -147,7 +163,7 @@ With the link on, the daemon serves one local MCP endpoint (cortadis-com/daemon#
 
 ## Login service
 
-`service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall | status | restart` when no daemon is running (prints the status as JSON).
+`service.install`, `service.uninstall` and `service.status` over the API, or `cortadisd service install [--exe PATH] | uninstall [--wipe] | status | restart` when no daemon is running (prints the status as JSON). `service.uninstall` with `wipe: true` (or `uninstall --wipe`) also deletes all daemon data for the flavor: the transcript key, stored harness tokens and the link's agent tokens in the keychain, and `agents/`, `logs/`, `state/`, `transcripts/`, `worktrees/`, `gitguard/`, `vm/`, `daemon.toml` in the daemon's folder (nothing else in it). Over the API it stops every session first and the daemon exits after replying.
 
 - macOS: a LaunchAgent at `~/Library/LaunchAgents/com.cortadis.daemon.plist` (`RunAtLoad`, `KeepAlive`, `ProcessType Background`, `LowPriorityIO`, so App Nap and Low Power Mode can throttle it), loaded with `launchctl bootstrap gui/<uid>`.
 - Linux: a systemd user unit at `~/.config/systemd/user/cortadis-daemon.service` (`Restart=always`, idle IO class), managed with `systemctl --user`. For it to run without a login session, enable lingering: `loginctl enable-linger`.

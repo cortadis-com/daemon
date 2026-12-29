@@ -159,6 +159,19 @@ pub enum Permissions {
 kebab_enum!(Permissions { Ask = "ask", AutoEdits = "auto-edits", Auto = "auto" });
 kebab_enum!(TrustAction { Process = "process", Vm = "vm", Approval = "approval", Deny = "deny" });
 
+/// Whether the agent's finished session transcripts are uploaded to
+/// Cortadis (for another device or read-only sharing). Off by default:
+/// transcripts never leave the machine unless the owner turns this on.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SyncMode {
+    #[default]
+    Off,
+    On,
+}
+
+kebab_enum!(SyncMode { Off = "off", On = "on" });
+
 /// Who a request comes from, for the agent's [`TrustPolicy`].
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -277,6 +290,19 @@ fn default_idle() -> u64 {
     DEFAULT_IDLE_TIMEOUT_SECS
 }
 
+/// Session transcripts older than this many days are deleted.
+pub const DEFAULT_TRANSCRIPT_KEEP_DAYS: u32 = 30;
+/// The oldest session transcripts are deleted past this many MB per agent.
+pub const DEFAULT_TRANSCRIPT_MAX_MB: u64 = 200;
+
+fn default_keep_days() -> u32 {
+    DEFAULT_TRANSCRIPT_KEEP_DAYS
+}
+
+fn default_max_mb() -> u64 {
+    DEFAULT_TRANSCRIPT_MAX_MB
+}
+
 /// One agent. Plain values come before tables so the TOML file stays valid.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AgentSpec {
@@ -309,6 +335,22 @@ pub struct AgentSpec {
     pub idle_timeout_secs: u64,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Days session transcripts are kept. 0 keeps them until the size cap.
+    #[serde(default = "default_keep_days")]
+    pub transcript_keep_days: u32,
+    /// MB of session transcripts kept for this agent, oldest deleted first.
+    /// 0 means no size cap.
+    #[serde(default = "default_max_mb")]
+    pub transcript_max_mb: u64,
+    /// Upload finished session transcripts to Cortadis. Off by default.
+    #[serde(default)]
+    pub sync: SyncMode,
+    /// `env` keys whose values are secret: replaced with `[redacted]` in
+    /// session logs and transcripts. Keys that look like credentials
+    /// (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, ...) are secret
+    /// without being listed.
+    #[serde(default)]
+    pub secret_env: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -341,6 +383,10 @@ impl AgentSpec {
             restart: RestartPolicy::default(),
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             permissions: Permissions::default(),
+            transcript_keep_days: DEFAULT_TRANSCRIPT_KEEP_DAYS,
+            transcript_max_mb: DEFAULT_TRANSCRIPT_MAX_MB,
+            sync: SyncMode::default(),
+            secret_env: Vec::new(),
             env: BTreeMap::new(),
             mounts: Vec::new(),
             limits: Limits::default(),
@@ -433,6 +479,10 @@ impl AgentSpec {
         set!(restart);
         set!(idle_timeout_secs);
         set!(permissions);
+        set!(transcript_keep_days);
+        set!(transcript_max_mb);
+        set!(sync);
+        set!(secret_env);
         set!(env);
         set!(mounts);
         set!(limits.cpus);
@@ -582,6 +632,14 @@ pub struct AgentPatch {
     pub idle_timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<Permissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_keep_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_max_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -842,6 +900,33 @@ pub const FIELDS: &[FieldInfo] = &[
             "Which tool calls ask first: ask (all the harness gates), auto-edits (file edits run) or auto (nothing asks)",
         ),
         Permissions::CHOICES,
+    ),
+    f(
+        "transcript_keep_days",
+        "transcript-keep-days",
+        K::Integer,
+        "Days session transcripts are kept (0 = until the size cap)",
+    ),
+    f(
+        "transcript_max_mb",
+        "transcript-max",
+        K::Integer,
+        "MB of session transcripts kept, oldest deleted first (0 = no cap)",
+    ),
+    choice(
+        f(
+            "sync",
+            "sync",
+            K::Choice,
+            "Upload finished session transcripts to Cortadis: off (default, nothing leaves the machine) or on",
+        ),
+        SyncMode::CHOICES,
+    ),
+    f(
+        "secret_env",
+        "secret-env",
+        K::List,
+        "env keys whose values are redacted from logs and transcripts",
     ),
     f(
         "env",
@@ -1157,6 +1242,7 @@ mod tests {
         s.rooms = vec!["#a".into()];
         s.env.insert("A".into(), "b".into());
         s.mounts.push("/tmp/m:ro".parse().unwrap());
+        s.secret_env = vec!["A".into()];
         s
     }
 
@@ -1206,6 +1292,10 @@ mod tests {
             s.restart = RestartPolicy::UnlessStopped;
             s.idle_timeout_secs = 5;
             s.permissions = Permissions::Auto;
+            s.transcript_keep_days = 7;
+            s.transcript_max_mb = 50;
+            s.sync = SyncMode::On;
+            s.secret_env = vec!["X".into()];
             s.env = BTreeMap::from([("X".into(), "1".into())]);
             s.mounts = vec![];
             s.limits = Limits {

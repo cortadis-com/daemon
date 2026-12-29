@@ -31,7 +31,7 @@ fn usage() -> String {
     format!(
         "\
 usage: {bin} [--service] [--version] [--help]
-       {pad} service install [--exe PATH] | uninstall | status | restart
+       {pad} service install [--exe PATH] | uninstall [--wipe] | status | restart
        {pad} mcp-stdio   (run by a harness: Cortadis tools over stdio)
 
 Runs the Cortadis daemon in the foreground. Usually started by the login
@@ -41,7 +41,9 @@ service that `{cli} daemon install` sets up.{build}
               exit instead of refusing to start
 
   service     manage the per-user login service (launchd on macOS, a systemd
-              user unit on Linux) and print its status as JSON
+              user unit on Linux) and print its status as JSON; uninstall
+              --wipe also deletes all daemon data (agents, logs, session
+              transcripts and their key, stored harness tokens)
 
 Environment:
   CORTADIS_HOME      config folder (default ~/.config/{dir})
@@ -126,7 +128,7 @@ pub fn main() -> ExitCode {
 fn service_cmd(args: &[String]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: {} service install [--exe PATH] | uninstall | status | restart",
+            "usage: {} service install [--exe PATH] | uninstall [--wipe] | status | restart",
             FLAVOR.daemon_bin
         );
         ExitCode::from(2)
@@ -134,9 +136,14 @@ fn service_cmd(args: &[String]) -> ExitCode {
     let Some(cmd) = args.first() else {
         return usage();
     };
+    let mut wipe = false;
     let exe = match &args[1..] {
         [] => None,
         [flag, path] if flag == "--exe" && cmd == "install" => Some(path.into()),
+        [flag] if flag == "--wipe" && cmd == "uninstall" => {
+            wipe = true;
+            None
+        }
         _ => return usage(),
     };
     let res = (|| {
@@ -145,7 +152,24 @@ fn service_cmd(args: &[String]) -> ExitCode {
         let runner = service::runner_from_env();
         match cmd.as_str() {
             "install" => service::install(&env, runner.as_ref(), false),
-            "uninstall" => service::uninstall(&env, runner.as_ref(), false),
+            "uninstall" => {
+                let mut st = service::uninstall(&env, runner.as_ref(), false)?;
+                if wipe {
+                    // Not while a daemon runs: it would keep writing.
+                    if let Err(LockError::Running(_)) = InstanceLock::acquire(&paths.socket) {
+                        return Err("a daemon is running; stop it first, or call service.uninstall with wipe through it".into());
+                    }
+                    let config = Config::load(&paths.config_file()).unwrap_or_default();
+                    let secrets = secrets::open(&config.keychain)?;
+                    let failed = service::wipe_data(&paths, secrets.as_ref(), &config);
+                    st.note = Some(if failed.is_empty() {
+                        "all daemon data deleted".into()
+                    } else {
+                        format!("daemon data deleted except: {}", failed.join("; "))
+                    });
+                }
+                Ok(st)
+            }
             "status" => service::status(&env, runner.as_ref()),
             "restart" => service::restart(&env, runner.as_ref()),
             _ => Err(String::new()),
@@ -225,6 +249,7 @@ async fn serve(
     {
         log::warn!("mcp proxy not started: {e}");
     }
+    transcript::boot(&d);
     agents::boot(&d);
     let link = link::spawn(&d);
     shutdown_signal().await;

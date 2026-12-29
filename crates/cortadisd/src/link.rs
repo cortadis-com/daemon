@@ -284,6 +284,18 @@ pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
     Some(tokio::spawn(link.run(events)))
 }
 
+/// Keychain entries of the agent tokens the link stored, for a wipe.
+pub fn keychain_entries(paths: &cortadis_daemon_protocol::paths::Paths) -> Vec<String> {
+    let st: State = std::fs::read_to_string(paths.state_dir().join("link.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    st.agents
+        .values()
+        .map(|l| token_key(&st.api, &l.id))
+        .collect()
+}
+
 fn state_path(d: &Daemon) -> std::path::PathBuf {
     d.paths.state_dir().join("link.json")
 }

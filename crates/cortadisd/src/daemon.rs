@@ -29,6 +29,8 @@ pub struct Daemon {
     pub decisions: Decisions,
     /// The local MCP proxy for harness sessions.
     pub mcp: crate::mcp::Mcp,
+    /// Session transcripts (records follow [`Daemon::emit`]).
+    pub transcripts: crate::transcript::Transcripts,
     /// Runs launchctl / systemctl for `service.*`; tests swap it out.
     pub service_runner: Box<dyn Runner>,
     /// Started by the login service (`--service`).
@@ -42,6 +44,10 @@ impl Daemon {
         let machine = config.machine.clone().unwrap_or_else(hostname);
         let (events, _) = broadcast::channel(1024);
         let agents = Agents::load(&paths, &machine);
+        let transcripts = crate::transcript::Transcripts::new(
+            paths.transcripts_dir(),
+            crate::transcript::sink_from_env(),
+        );
         Self {
             paths,
             disabled_harnesses: Mutex::new(config.disabled()),
@@ -53,6 +59,7 @@ impl Daemon {
             agents,
             decisions: Decisions::default(),
             mcp: Default::default(),
+            transcripts,
             service_runner: Box::new(SystemRunner),
             in_service: false,
             events,
@@ -61,6 +68,7 @@ impl Daemon {
     }
 
     pub fn emit(&self, event: Event) {
+        crate::transcript::observe(self, &event);
         let _ = self.events.send(event);
     }
 

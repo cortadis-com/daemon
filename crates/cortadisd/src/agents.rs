@@ -542,6 +542,7 @@ pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentIn
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(name);
             let _ = std::fs::rename(log_path(d, name), log_path(d, &new.name));
+            crate::transcript::rename(d, name, &new.name);
         }
         e.spec = new;
         let info = e.info();

@@ -56,6 +56,13 @@ pub struct ServiceStatus {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct UninstallParams {
+    /// Also delete all daemon data for this flavor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wipe: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct InstallParams {
     /// Daemon binary for the unit to start. Defaults to the running daemon's own path.
     #[serde(default, skip_serializing_if = "Option::is_none")]

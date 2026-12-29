@@ -441,6 +441,57 @@ pub fn uninstall(
     Ok(st)
 }
 
+/// What a wipe deletes in the daemon's folder. Only these, so a
+/// `CORTADIS_HOME` pointing at a shared folder loses nothing else; the
+/// folder itself goes if it is empty then.
+const DATA_ENTRIES: &[&str] = &[
+    "agents",
+    "logs",
+    "state",
+    "transcripts",
+    "worktrees",
+    "gitguard",
+    "vm",
+    "daemon.toml",
+    "service.xml",
+    "daemon.lock",
+    "daemon.sock",
+];
+
+/// `service.uninstall` with `wipe`: delete all daemon data for this
+/// flavor: the keychain entries (the transcript key, harness tokens, the
+/// link's agent tokens) and
+/// the daemon's files (agents, logs, state, transcripts, worktrees).
+/// Returns what could not be deleted.
+pub fn wipe_data(
+    paths: &Paths,
+    secrets: &dyn crate::secrets::SecretStore,
+    config: &crate::config::Config,
+) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut entries = crate::credentials::keychain_entries(config);
+    entries.extend(crate::link::keychain_entries(paths));
+    entries.push(crate::transcript::KEY_ENTRY.to_string());
+    for k in entries {
+        if let Err(e) = secrets.delete(&k) {
+            failed.push(format!("keychain {k}: {e}"));
+        }
+    }
+    for name in DATA_ENTRIES {
+        let p = paths.root.join(name);
+        let res = match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+            Ok(_) => std::fs::remove_file(&p),
+            Err(_) => continue,
+        };
+        if let Err(e) = res {
+            failed.push(format!("{}: {e}", p.display()));
+        }
+    }
+    let _ = std::fs::remove_dir(&paths.root);
+    failed
+}
+
 /// The command that stops the service's own daemon (for uninstall from inside it).
 pub fn stop_command(env: &ServiceEnv) -> Option<(String, Vec<String>)> {
     match env.manager {
