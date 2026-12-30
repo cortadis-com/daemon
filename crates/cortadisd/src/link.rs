@@ -9,11 +9,15 @@
 //!
 //! Room to session: a request or handoff assigned to the agent, or a mention of
 //! it, becomes a prompt in its session, gated by the agent's trust policy
-//! (`trust::prompt`) with the sender's origin. With `listen = all` (the
+//! (`trust::prompt`) with the sender's origin; the agent's name, handle or
+//! harness in a message's words counts as a mention. With `listen = all` (the
 //! default) every other text message in its rooms reaches it too (unless the
 //! sender is from outside the owner's orgs, or the agent is not running: then
 //! it is context only, and never starts the agent), framed as
-//! not addressed to it, with the last few messages for context: it replies
+//! not addressed to it (or, for a greeting, a question to the room, or any
+//! message not aimed at someone else when it is the room's only agent, as
+//! said to whoever is listening, which it may answer briefly), with the last
+//! few messages for context: it replies
 //! only if it has something to add, and otherwise passes (the Cortadis `pass`
 //! tool through the MCP proxy, or a reply of exactly [`PASS`]), which posts
 //! nothing. Heard messages wait for [`DEBOUNCE`] of quiet and for the end of
@@ -263,6 +267,8 @@ struct Heard {
     by: String,
     words: String,
     origin: Origin,
+    /// It @-mentions someone else: said to them, not the room.
+    to_others: bool,
 }
 
 /// What an agent hears in one room.
@@ -1280,13 +1286,30 @@ impl Link {
             }
             return;
         }
-        let mentioned = m
+        let mentions: Vec<&str> = m
             .get("mentions")
             .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some(agent)));
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
         if kind != "text" {
             return;
         }
+        let Ok(info) = self.d.agents.info(&local) else {
+            return;
+        };
+        let handle = self
+            .state
+            .agents
+            .get(&local)
+            .map(|l| l.handle.clone())
+            .unwrap_or_default();
+        // Its name, handle or harness in the words ("Claude Code, can you
+        // hear me") is a mention too; from other agents only while they are
+        // still heard, so two agents naming each other cannot loop.
+        let named = names_it(&words, &names_of(&info, &handle))
+            && !(from_agent && streak > MAX_AGENT_STREAK);
+        let mentioned = mentions.contains(&agent) || named;
+        let to_others = !mentions.is_empty();
         let room_name = self
             .state
             .agents
@@ -1332,9 +1355,6 @@ impl Link {
         // sender is not from outside (dropped quietly: no prompt, no trust
         // decision) and the agent is running (chatter never starts it; what
         // it missed is context for its next prompt).
-        let Ok(info) = self.d.agents.info(&local) else {
-            return;
-        };
         let origin = origin.unwrap_or(Origin::Outside);
         if info.spec.listen == Listen::Mentions
             || self.backfill.contains(&key)
@@ -1355,6 +1375,7 @@ impl Link {
             by,
             words,
             origin,
+            to_others,
         });
         if ear.batch.len() > MAX_BATCH {
             ear.batch.remove(0);
@@ -1437,7 +1458,6 @@ impl Link {
         let (Some(first), Some(last)) = (batch.first(), batch.last()) else {
             return;
         };
-        let context = ear.context(&first.id);
         // The least trusted sender decides what the trust policy does.
         let origin = batch
             .iter()
@@ -1455,13 +1475,31 @@ impl Link {
             }
         }
         let by = senders.join(", ");
+        // Said to whoever is listening: a greeting or a question to the
+        // room, or anything not aimed at someone else when this agent is
+        // the only one there. It may answer (briefly); chatter between
+        // other people it passes on.
+        let open = batch.iter().any(|h| !h.to_others);
+        let alone = open && self.only_agent_in(&agent, room).await;
+        let to_room = batch
+            .iter()
+            .any(|h| !h.to_others && (alone || to_the_room(&h.words)));
+        let Some(ear) = self.ears.get(key) else {
+            return;
+        };
+        let context = ear.context(&first.id);
+        let said = if to_room {
+            "to whoever is listening"
+        } else {
+            "not addressed to you"
+        };
         let mut text = if batch.len() == 1 {
             format!(
-                "{}\n\n({} said this in #{room_name}, not addressed to you.)",
+                "{}\n\n({} said this in #{room_name}, {said}.)",
                 first.words, first.by
             )
         } else {
-            let mut t = format!("New messages in #{room_name}, not addressed to you:");
+            let mut t = format!("New messages in #{room_name}, {said}:");
             if skipped > 0 {
                 t.push_str(&format!("\n({skipped} earlier messages skipped)"));
             }
@@ -1476,9 +1514,23 @@ impl Link {
                 context.join("\n")
             ));
         }
-        text.push_str(&format!(
-            "\n\nYou are in #{room_name}, but nobody asked you. Reply only if you have something useful to add; your reply is posted in the room when this turn ends. Otherwise pass: call the cortadis `pass` tool with room \"{room}\" (or reply with exactly {PASS}). A pass posts nothing."
-        ));
+        let pass = format!(
+            "pass: call the cortadis `pass` tool with room \"{room}\" (or reply with exactly {PASS}). A pass posts nothing."
+        );
+        if to_room {
+            let only = if alone {
+                format!(" You are the only agent in #{room_name}.")
+            } else {
+                String::new()
+            };
+            text.push_str(&format!(
+                "\n\nThis reads as said to whoever is listening in #{room_name}, so you may answer.{only} Keep it brief; your reply is posted in the room when this turn ends. If it is plainly meant for someone else, {pass}"
+            ));
+        } else {
+            text.push_str(&format!(
+                "\n\nYou are in #{room_name}, but nobody asked you. Reply only if you have something useful to add; your reply is posted in the room when this turn ends. Otherwise {pass}"
+            ));
+        }
         let item = format!("heard:{}", last.id);
         self.items.insert(
             item.clone(),
@@ -1494,6 +1546,34 @@ impl Link {
         let (local, room) = (local.clone(), room.clone());
         self.prompt(&local, text, Some(origin), item, &room, &by)
             .await;
+    }
+
+    /// Whether `agent` is the only agent member of `room`, as the server
+    /// lists them. False when that cannot be told.
+    async fn only_agent_in(&self, agent: &str, room: &str) -> bool {
+        let Some(token) = self.token_of(agent) else {
+            return false;
+        };
+        match self
+            .http("GET", &format!("/rooms/{room}/members"), &token, None)
+            .await
+        {
+            Ok(v) => {
+                let members = crate::remote::items(&v, "members");
+                !members.is_empty()
+                    && members
+                        .iter()
+                        .filter(|m| {
+                            str_of(m, "kind") == "agent"
+                                || str_of(m, "principal_id").starts_with("ag_")
+                        })
+                        .all(|m| str_of(m, "principal_id") == agent)
+            }
+            Err(e) => {
+                log::debug!("cortadis link: members of {room}: {e}");
+                false
+            }
+        }
     }
 
     /// Someone approved or denied a card in the room: settle the decision.
@@ -1616,7 +1696,9 @@ impl Link {
                     self.replies.remove(&name);
                     self.progress(ws, &name, &line).await
                 }
-                OutputStream::Daemon if line.starts_with(PASS_LINE) => {
+                // Exactly the proxy's line: the link's own "-- passed in ..."
+                // must not count as a pass for the next turn.
+                OutputStream::Daemon if is_pass_line(&line) => {
                     self.passed.insert(name);
                 }
                 _ => {}
@@ -1628,17 +1710,38 @@ impl Link {
                 ..
             } => {
                 let reply = reply_text(&self.replies.remove(&name).unwrap_or_default());
-                let passed = self.passed.remove(&name)
-                    || reply
-                        .lines()
-                        .last()
-                        .is_some_and(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(PASS));
-                if let Some(it) = item.and_then(|i| self.items.remove(&i)) {
-                    self.done(it, &stop_reason, &reply, passed).await;
+                let pass = if self.passed.remove(&name) {
+                    Some("the pass tool")
+                } else if reply
+                    .lines()
+                    .last()
+                    .is_some_and(|l| l.trim().trim_end_matches('.').eq_ignore_ascii_case(PASS))
+                {
+                    Some("a reply of PASS")
+                } else {
+                    None
+                };
+                match item {
+                    Some(i) => match self.items.remove(&i) {
+                        Some(it) => self.done(it, &stop_reason, &reply, pass).await,
+                        None => log::info!(
+                            "cortadis link: {name}: turn for {i} ended ({stop_reason}); not room work the link knows, nothing posted"
+                        ),
+                    },
+                    None => log::debug!(
+                        "cortadis link: {name}: local turn ended ({stop_reason}), nothing posted"
+                    ),
                 }
                 self.release(&name);
             }
+            // A new or ended session starts from nothing: no reply lines or
+            // pass left over from a turn that never ended.
+            Event::SessionStarted { name, .. } => {
+                self.replies.remove(&name);
+                self.passed.remove(&name);
+            }
             Event::SessionExited { name, .. } => {
+                self.replies.remove(&name);
                 self.passed.remove(&name);
                 self.release(&name);
             }
@@ -1722,16 +1825,27 @@ impl Link {
         }
     }
 
-    /// The turn for a piece of room work ended: report it, without the transcript.
-    async fn done(&mut self, it: Item, stop_reason: &str, reply: &str, passed: bool) {
-        if passed && it.request.is_none() {
+    /// The turn for a piece of room work ended: report it, without the
+    /// transcript. `pass` says how the agent passed, if it did.
+    async fn done(&mut self, it: Item, stop_reason: &str, reply: &str, pass: Option<&str>) {
+        let room_name = self
+            .state
+            .agents
+            .get(&it.local)
+            .and_then(|l| l.names.get(&it.room).cloned())
+            .unwrap_or_else(|| it.room.clone());
+        let what = it
+            .request
+            .as_deref()
+            .map_or_else(|| truncate(&it.title, 60), |r| format!("request {r}"));
+        if let Some(how) = pass
+            && it.request.is_none()
+        {
             // Not interested: nothing in the room, a line in the transcript.
-            let room_name = self
-                .state
-                .agents
-                .get(&it.local)
-                .and_then(|l| l.names.get(&it.room).cloned())
-                .unwrap_or_else(|| it.room.clone());
+            log::info!(
+                "cortadis link: {}: passed on \"{what}\" in #{room_name} ({how}); nothing posted",
+                it.local
+            );
             let session = self
                 .d
                 .agents
@@ -1748,6 +1862,10 @@ impl Link {
             return;
         }
         let Some(token) = self.token_of(&it.agent) else {
+            log::warn!(
+                "cortadis link: {}: turn on \"{what}\" ended but the agent has no token; nothing posted in #{room_name}",
+                it.local
+            );
             return;
         };
         let handle = self
@@ -1763,7 +1881,7 @@ impl Link {
         );
         let summary = cut_reply(reply, MAX_REPLY);
         let finished = stop_reason == "end_turn";
-        if let Some(req) = &it.request {
+        let posted = if let Some(req) = &it.request {
             if finished {
                 let note = if summary.is_empty() {
                     session.clone()
@@ -1788,23 +1906,51 @@ impl Link {
                     text.trim(),
                     Some(format!("done:{req}")),
                 )
-                .await;
+                .await
             } else {
                 let text = format!("Stopped ({stop_reason}): {}\n{session}", it.title);
-                self.post_text(&it.agent, &it.room, &text, None).await;
+                self.post_text(&it.agent, &it.room, &text, None).await
             }
-        } else if !summary.is_empty() {
-            self.post_text(&it.agent, &it.room, &summary, None).await;
+        } else if summary.is_empty() {
+            log::info!(
+                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}) with no reply text; nothing posted in #{room_name}",
+                it.local
+            );
+            return;
+        } else {
+            self.post_text(&it.agent, &it.room, &summary, None).await
+        };
+        match posted {
+            Some(id) => log::info!(
+                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}); posted {id} in #{room_name} ({} characters)",
+                it.local,
+                summary.chars().count()
+            ),
+            None => log::info!(
+                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}); posting in #{room_name} failed",
+                it.local
+            ),
         }
     }
 
-    async fn post_text(&self, agent: &str, room: &str, text: &str, client_id: Option<String>) {
+    /// Post a text message as the agent; its ID, or None (logged) if it failed.
+    async fn post_text(
+        &self,
+        agent: &str,
+        room: &str,
+        text: &str,
+        client_id: Option<String>,
+    ) -> Option<String> {
         let mut draft = json!({"type": "text", "body": {"text": text}});
         if let Some(c) = client_id {
             draft["client_id"] = json!(c);
         }
-        if let Err(e) = self.post(agent, room, draft).await {
-            log::warn!("cortadis link: posting to {room}: {e}");
+        match self.post(agent, room, draft).await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                log::warn!("cortadis link: posting to {room}: {e}");
+                None
+            }
         }
     }
 
@@ -1878,9 +2024,81 @@ pub fn cut_reply(reply: &str, max: usize) -> String {
     out
 }
 
+/// The names an agent goes by in a room's words: its name, its handle (and
+/// the handle's last part) and its harness, by name and display name.
+pub fn names_of(info: &AgentInfo, handle: &str) -> Vec<String> {
+    let mut v = vec![info.spec.name.clone(), info.spec.harness.clone()];
+    if let Some(k) = crate::harness::builtin(&info.spec.harness) {
+        v.push(k.display.to_string());
+    }
+    if !handle.is_empty() {
+        v.push(handle.rsplit('/').next().unwrap_or(handle).to_string());
+    }
+    v
+}
+
+fn words_of(s: &str) -> Vec<String> {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// One of `names` appears in `text` as whole words, case and punctuation
+/// aside ("claude-code" and "Claude Code" both match "Claude Code, hi").
+/// Names shorter than three letters never match.
+pub fn names_it(text: &str, names: &[String]) -> bool {
+    let words = words_of(text);
+    names.iter().any(|n| {
+        let name = words_of(n);
+        name.iter().map(String::len).sum::<usize>() >= 3
+            && words.windows(name.len()).any(|w| w == name.as_slice())
+    })
+}
+
+/// Words that read as said to the whole room: a greeting, a call to
+/// everyone, or a question.
+pub fn to_the_room(text: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "hi",
+        "hello",
+        "hey",
+        "heya",
+        "hiya",
+        "yo",
+        "howdy",
+        "greetings",
+        "morning",
+        "anyone",
+        "anybody",
+        "everyone",
+        "everybody",
+        "somebody",
+        "someone",
+        "all",
+        "folks",
+        "team",
+    ];
+    let words = words_of(text);
+    let opener = match words.as_slice() {
+        [a, b, ..] if a == "good" => matches!(b.as_str(), "morning" | "afternoon" | "evening"),
+        [a, b, ..] if a == "y" && b == "all" => true,
+        [a, ..] => OPENERS.contains(&a.as_str()),
+        [] => false,
+    };
+    opener || text.contains('?')
+}
+
 /// A running session, the only kind heard messages reach.
 fn running(info: &AgentInfo) -> bool {
     info.state == cortadis_daemon_protocol::agent::AgentState::Running
+}
+
+/// The line [`note_pass`] writes (`-- pass: ...`), and nothing else: the
+/// link's own `-- passed in #room: nothing posted` shares the prefix.
+pub fn is_pass_line(line: &str) -> bool {
+    line.strip_prefix(PASS_LINE)
+        .is_some_and(|rest| rest.starts_with(':'))
 }
 
 /// The MCP proxy saw the agent call Cortadis `pass`: note it in the session,
@@ -1977,6 +2195,28 @@ mod tests {
         };
         assert_eq!(pick(&d, true).as_deref(), Some("once"));
         assert_eq!(pick(&d, false).as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn names_and_open_words() {
+        let names: Vec<String> = ["claude-code", "Claude Code", "rev"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(names_it("Claude Code, can you hear me", &names));
+        assert!(names_it("ask claude-code about it", &names));
+        assert!(names_it("@rev: thoughts", &names));
+        assert!(!names_it("I asked Claude yesterday", &names));
+        assert!(!names_it("reviewing the code", &names));
+        assert!(!names_it("pi is 3.14", &["pi".to_string()]));
+        assert!(to_the_room("Hello, can you hear me?"));
+        assert!(to_the_room("hey"));
+        assert!(to_the_room("Good morning all"));
+        assert!(to_the_room("y'all see this"));
+        assert!(to_the_room("is CI red?"));
+        assert!(to_the_room("anyone around"));
+        assert!(!to_the_room("pushed the fix"));
+        assert!(!to_the_room("this is a hint"));
     }
 
     #[test]
