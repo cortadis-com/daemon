@@ -1,0 +1,85 @@
+{
+  "agents": [
+    {
+      "attached": true,
+      "cortadis": {
+        "handle": "@ada/reviewer",
+        "id": "agent_reviewer"
+      },
+      "local": {
+        "cortadis": {
+          "handle": "@ada/reviewer",
+          "id": "agent_reviewer"
+        },
+        "machine": "test-machine",
+        "restarts": 0,
+        "shells": 0,
+        "spec": {
+          "decisions": {
+            "on_timeout": "recommended",
+            "timeout_secs": 3600
+          },
+          "dir": "/work/app",
+          "env": {
+            "LOG": "debug"
+          },
+          "harness": "claude-code",
+          "idle_timeout_secs": 600,
+          "isolation": "process",
+          "limits": {
+            "cpus": 2.0,
+            "memory_mb": 4096,
+            "wall_time_secs": 7200
+          },
+          "listen": "all",
+          "mounts": [
+            {
+              "path": "/data",
+              "read_only": true
+            }
+          ],
+          "name": "reviewer",
+          "network": "allowlist",
+          "network_allow": [],
+          "permissions": "ask",
+          "restart": "no",
+          "rooms": [
+            "#eng"
+          ],
+          "secret_env": [],
+          "sync": "off",
+          "transcript_keep_days": 30,
+          "transcript_max_mb": 200,
+          "trust": {
+            "org": "process",
+            "outside": "approval",
+            "owner": "process"
+          },
+          "vm_backend": "auto",
+          "worktree": "auto"
+        },
+        "state": "created"
+      },
+      "machine": "test-machine",
+      "name": "reviewer"
+    },
+    {
+      "attached": true,
+      "cortadis": {
+        "handle": "@ada/nightly",
+        "id": "agent_nightly"
+      },
+      "machine": "studio",
+      "name": "nightly"
+    },
+    {
+      "attached": false,
+      "cortadis": {
+        "handle": "@ada/helper",
+        "id": "agent_helper"
+      },
+      "name": "helper"
+    }
+  ],
+  "signed_in": true
+}

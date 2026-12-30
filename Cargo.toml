@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/cortadisd", "crates/fake-acp-agent"]
+members = ["crates/protocol", "crates/cortadisd", "crates/fake-acp-agent", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +15,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Types only; the daemon has its own small JSON-RPC peer on tokio.
 agent-client-protocol-schema = { version = "1.26.1", default-features = false }
+rtp = { package = "round-table-protocol", version = "0.3" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+ulid = "1"
 
 [profile.dev]
 # No debug info keeps target/ small.

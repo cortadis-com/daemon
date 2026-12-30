@@ -1,0 +1,38 @@
+[
+  {
+    "agent": "reviewer",
+    "allow_text": false,
+    "asked_at": 1798473600,
+    "context": {
+      "detail": "git push origin main",
+      "extra": {
+        "harness": "claude-code",
+        "tool_kind": "execute"
+      },
+      "room": "#eng"
+    },
+    "deadline": 1798477200,
+    "id": "dec-1",
+    "kind": "permission",
+    "options": [
+      {
+        "description": "allow_once",
+        "id": "allow-once",
+        "label": "Yes"
+      },
+      {
+        "description": "allow_always",
+        "id": "allow-always",
+        "label": "Yes, and don't ask again for git push"
+      },
+      {
+        "description": "reject_once",
+        "id": "reject",
+        "label": "No"
+      }
+    ],
+    "prompt": "Allow git push origin main?",
+    "recommended": "reject",
+    "session": 1
+  }
+]

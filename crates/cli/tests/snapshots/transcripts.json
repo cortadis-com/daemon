@@ -1,0 +1,14 @@
+[
+  {
+    "active": false,
+    "ended_at": 1798474200,
+    "harness": "claude-code",
+    "id": "1798473600-3",
+    "records": 5,
+    "session": 3,
+    "size": 4321,
+    "started_at": 1798473600,
+    "synced": false,
+    "turns": 1
+  }
+]

@@ -1,0 +1,68 @@
+[
+  {
+    "line": "-- session 1 started",
+    "name": "reviewer",
+    "session": null,
+    "stream": "log"
+  },
+  {
+    "line": "hello",
+    "name": "reviewer",
+    "session": null,
+    "stream": "log"
+  },
+  {
+    "line": "world",
+    "name": "reviewer",
+    "session": null,
+    "stream": "log"
+  },
+  {
+    "line": "> a prompt",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "daemon"
+  },
+  {
+    "line": "thinking it over",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "thought"
+  },
+  {
+    "line": "hello world",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "agent"
+  },
+  {
+    "line": "Write notes.txt [edit] pending",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "tool"
+  },
+  {
+    "line": "[x] look around",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "plan"
+  },
+  {
+    "line": "[ ] fix it",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "plan"
+  },
+  {
+    "line": "context 29342/1000000, cost 0.2107 USD",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "usage"
+  },
+  {
+    "line": "live one",
+    "name": "reviewer",
+    "session": 1,
+    "stream": "stdout"
+  }
+]

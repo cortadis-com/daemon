@@ -1,0 +1,36 @@
+ ◆ cortadis   test-machine  daemon 0.1.0-fake  ● online                         ⚑ 1 decision waiting   ctrl+p commands
+
+   AGENTS                           2 │  reviewer                                                      ● running · 10m
+                                      │  claude-code  ·  /work/app  ·  #eng
+   docs                 ○ stopped     │  process sandbox (seatbelt) · network allowlist · worktree off · restart no
+ ▌ reviewer        ⚑ 1  ● running     │
+   + New agent                      n │  1 Session    2 Spec    3 Decisions  1
+                                      │  ━━━━━━━━━────────────────────────────────────────────────────────────────────
+                                      │
+   HARNESSES                     3 on │  ● running  waiting on a decision   29k/1M context · $0.21 · 3 tu  ● following
+                                      │
+   ■ Claude Code    on  ! no token    │  --:--:--   daemon    session 1 started
+   ■ Codex CLI      on  ! no token    │  --:--:--   out       hello
+   ■ Gemini CLI     on                │  --:--:--   out       world
+   – Aider          n/a not installed │
+                                      │
+                                      │
+   MACHINE                            │
+                                      │
+   system   test-os · test-arch       │
+   running  1 of 4 slots              │
+   account  @ada                      │
+   server   api.cortadis.com          │
+   tokens   memory keychain           │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+                                      │
+
+ AGENTS  ↑↓ select   s start/stop   r restart   e edit   a attach         tab focus   ctrl+p commands   ? help   q quit

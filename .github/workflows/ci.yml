@@ -11,7 +11,8 @@ env:
 
 jobs:
   # Both flavors: production (default) and development (`--features dev`,
-  # the cortadisd-dev binary).
+  # the cortadisd-dev and cortadis-dev binaries). The workspace steps lint and
+  # test the daemon and the CLI.
   test:
     name: test (${{ matrix.os }}, ${{ matrix.flavor }})
     strategy:
@@ -38,9 +39,20 @@ jobs:
       - run: cargo test --workspace $FEATURES
       - name: Build the ${{ matrix.flavor }} daemon
         run: cargo build -p cortadisd $FEATURES --bin ${{ matrix.flavor == 'dev' && 'cortadisd-dev' || 'cortadisd' }}
+      - name: Build the ${{ matrix.flavor }} CLI
+        run: cargo build -p cortadis-cli $FEATURES --bin ${{ matrix.flavor == 'dev' && 'cortadis-dev' || 'cortadis' }}
+      - name: Production cortadis has no development names
+        if: matrix.flavor == 'prod'
+        run: |
+          fail=0
+          for s in cortadis.dev cortadis-dev cortadisd-dev com.cortadis.daemon.dev localhost:8090; do
+            if LC_ALL=C grep -aqF "$s" target/debug/cortadis; then echo "::error::cortadis contains $s"; fail=1; fi
+          done
+          exit $fail
 
   # The production release build only: size and memory budget, and no
-  # development names or endpoints compiled in.
+  # development names or endpoints compiled in. Built with `-p cortadisd`, so
+  # the CLI and its dependencies' features stay out of the measured binary.
   budget:
     name: budget (${{ matrix.os }})
     strategy:
@@ -59,6 +71,9 @@ jobs:
       - run: scripts/budget.sh target/release/cortadisd
       - run: scripts/check-production.sh target/release/cortadisd
 
+  # The CLI is Unix only (Unix sockets, termios, `exec`), so on Windows its
+  # modules are excluded with `#[cfg(unix)]` in crates/cli/src/main.rs and
+  # crates/cli/tests/daemon_cli.rs, and the binary is a stub.
   windows:
     name: windows compile check
     runs-on: windows-latest

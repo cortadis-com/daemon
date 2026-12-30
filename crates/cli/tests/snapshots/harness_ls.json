@@ -1,0 +1,82 @@
+[
+  {
+    "cli": "claude",
+    "cli_path": "/bin/claude",
+    "cli_version": "2.1.0",
+    "command": [
+      "claude-agent-acp"
+    ],
+    "command_path": "/bin/claude-agent-acp",
+    "configured": false,
+    "display_name": "Claude Code",
+    "enabled": true,
+    "install_hint": "npm install -g @agentclientprotocol/claude-agent-acp",
+    "install_url": "https://github.com/agentclientprotocol/claude-agent-acp",
+    "installed": true,
+    "name": "claude-code",
+    "protocol": "acp",
+    "ready": true,
+    "signed_in": true,
+    "support": "supported",
+    "supported_versions": ">=0.100.0, <1.0.0",
+    "token_env": "CLAUDE_CODE_OAUTH_TOKEN",
+    "token_stored": false,
+    "version": "0.120.1"
+  },
+  {
+    "cli": "codex",
+    "cli_version": "0.80.0",
+    "command": [
+      "codex-acp"
+    ],
+    "configured": false,
+    "display_name": "Codex CLI",
+    "enabled": true,
+    "install_hint": "npm install -g @agentclientprotocol/codex-acp",
+    "install_url": "https://github.com/agentclientprotocol/codex-acp",
+    "installed": true,
+    "name": "codex",
+    "note": "ACP adapter not installed: npm install -g @agentclientprotocol/codex-acp",
+    "protocol": "acp",
+    "ready": false,
+    "support": "unknown",
+    "supported_versions": ">=2.0.0, <3.0.0",
+    "token_env": "CODEX_API_KEY",
+    "token_stored": false
+  },
+  {
+    "cli": "gemini",
+    "cli_version": "1.4.0",
+    "command": [
+      "gemini",
+      "--experimental-acp"
+    ],
+    "configured": true,
+    "display_name": "Gemini CLI",
+    "enabled": true,
+    "install_url": "https://github.com/google-gemini/gemini-cli",
+    "installed": true,
+    "name": "gemini",
+    "protocol": "acp",
+    "ready": true,
+    "support": "too_new",
+    "supported_versions": ">=0.20.0, <1.0.0",
+    "token_stored": false,
+    "version": "1.4.0"
+  },
+  {
+    "cli": "aider",
+    "command": [],
+    "configured": false,
+    "display_name": "Aider",
+    "enabled": true,
+    "install_url": "https://aider.chat/docs/install.html",
+    "installed": false,
+    "name": "aider",
+    "note": "no adapter yet (cortadis-com/daemon#12)",
+    "protocol": "none",
+    "ready": false,
+    "support": "unknown",
+    "token_stored": false
+  }
+]

@@ -1,0 +1,8 @@
+{
+  "error": {
+    "exit_code": 5,
+    "hint": "nothing to do; `cortadis decisions` lists what is still waiting",
+    "kind": "CONFLICT",
+    "message": "already decided by owner via cli"
+  }
+}
