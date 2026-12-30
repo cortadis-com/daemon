@@ -20,10 +20,10 @@ use cortadis_daemon_protocol::agent::{
     AgentInfo, AgentPatch, AgentSpec, AgentState, CreateParams, ListParams, Listen, LogsParams,
     NameParams, PromptParams, RmParams, RoomParams, RunParams, TrustAction, UpdateParams,
 };
-use cortadis_daemon_protocol::decision::DecisionListParams;
+use cortadis_daemon_protocol::decision::{DecisionAnswerParams, DecisionListParams};
 use cortadis_daemon_protocol::methods::{
     AgentCancel, AgentCreate, AgentDirectory, AgentGet, AgentJoin, AgentLeave, AgentList,
-    AgentLogs, AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionList,
+    AgentLogs, AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionAnswer, DecisionList,
 };
 use cortadis_daemon_protocol::rpc::codes;
 use futures_util::{SinkExt, StreamExt};
@@ -71,6 +71,10 @@ struct Fake {
     /// The agent is the only agent in its rooms (otherwise `@zed/bot` is
     /// there too).
     alone: bool,
+    /// Message IDs the fake handed out for posts, in order.
+    posted: Vec<String>,
+    /// (sender handle, words) replayed before `subscribed`.
+    history: Vec<(String, String)>,
 }
 
 impl Fake {
@@ -305,6 +309,7 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
         ("POST", ["rooms", _, "messages"]) if agent => {
             f.seq += 1;
             let id = MessageId::new().to_string();
+            f.posted.push(id.clone());
             if body["client_id"]
                 .as_str()
                 .is_some_and(|c| c.starts_with("decision:"))
@@ -407,10 +412,27 @@ fn answer(shared: &Shared, machine: &MachineId, v: Value) -> Vec<Value> {
         }
         "subscribe" => {
             let id = agent.unwrap();
-            vec![wire::scope(
+            let mut out = Vec::new();
+            for (handle, words) in std::mem::take(&mut f.history) {
+                f.seq += 1;
+                let mut ev = wire::scope(
+                    json!({"op": "event", "message": {
+                        "v": 1, "id": MessageId::new(), "room": frame["room"],
+                        "from": f.person_id, "from_handle": handle,
+                        "type": "text", "trust": "connected", "mentions": [],
+                        "seq": f.seq, "at": "2026-12-28T09:00:00Z", "summary": words,
+                        "body": {"text": words},
+                    }}),
+                    &id,
+                );
+                ev[wire::ORIGIN_KEY] = json!("owner");
+                out.push(ev);
+            }
+            out.push(wire::scope(
                 json!({"op": "subscribed", "room": frame["room"], "seq": f.seq}),
                 &id,
-            )]
+            ));
+            out
         }
         "ping" => vec![json!({"op": "pong"})],
         _ => vec![],
@@ -1059,9 +1081,8 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// A text message in #eng, pushed to the agent's socket. `from` None is a
-/// new person; `origin` is how the server sees the sender.
-/// A message in the room, as the server's machine socket sends it: every message
-/// from someone else carries the sender's `origin`, mentions or not.
+/// new person; `origin` is how the server sees the sender. The real server's
+/// machine socket sends it on every message from someone else, mentions or not.
 fn say(
     shared: &Shared,
     agent: &str,
@@ -1107,6 +1128,35 @@ fn agent_log_of(d: &TestDaemon, name: &str) -> String {
         })
         .map(|r| r.lines.join("\n"))
         .unwrap_or_default()
+}
+
+/// The daemon log's info lines.
+fn info_lines(d: &TestDaemon) -> Vec<String> {
+    std::fs::read_to_string(d.home.0.join("logs/daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["level"] == "info")
+        .filter_map(|v| v["msg"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Wait until both the session log and the daemon's info log say a message
+/// from `by` in #eng was dropped for `why`, exactly `n` times each.
+fn dropped(d: &TestDaemon, by: &str, why: &str, n: usize) {
+    let line = format!("dropped message from {by} in #eng: {why}");
+    let counts = wait_for(20, || {
+        let session = agent_log(d)
+            .lines()
+            .filter(|l| l.starts_with(&format!("-- {line}")))
+            .count();
+        let daemon = info_lines(d)
+            .iter()
+            .filter(|l| l.starts_with(&format!("cortadis link: rev: {line}")))
+            .count();
+        (session >= n && daemon >= n).then_some((session, daemon))
+    });
+    assert_eq!(counts, (n, n), "{line}\n{}", agent_log(d));
 }
 
 fn posts(shared: &Shared) -> Vec<String> {
@@ -1189,6 +1239,11 @@ fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
     assert!(reply.contains("CI is red again"), "{reply}");
     // No working status for a heard message.
     assert!(frames(&shared, "typing").is_empty());
+    // Both logs say what the turn posted.
+    let id = shared.lock().unwrap().posted[0].clone();
+    let outcome = format!("\"CI is red again\" ended (end_turn); posted {id} in #eng");
+    wait_for(10, || agent_log(&d).contains(&outcome).then_some(()));
+    assert!(info_lines(&d).iter().any(|l| l.contains(&outcome)));
 
     // The next one alone, with the earlier ones as context.
     say(&shared, &agent, None, "@ada", "thanks all", &[], "owner");
@@ -1231,6 +1286,9 @@ fn a_pass_posts_nothing() {
     );
     assert!(log.contains("Passed. Nothing is posted"), "{log}");
     assert!(log.contains("-- passed in #eng: nothing posted"), "{log}");
+    assert!(info_lines(&d).iter().any(|l| {
+        l.contains("passed on \"pass on this one\" in #eng (the pass tool); nothing posted")
+    }));
     let mcp = calls(&shared, "POST", "/mcp");
     assert_eq!(mcp.len(), 1);
     assert_eq!(mcp[0]["params"]["name"], "pass");
@@ -1569,6 +1627,13 @@ fn own_messages_are_ignored_and_agent_loops_are_capped() {
     assert!(!log.contains("@zed/bot: bot three"), "{log}");
     assert!(!log.contains("] my own words"), "{log}");
     assert!(log.contains("@ada/rev (you): my own words"), "{log}");
+    dropped(&d, "@ada/rev", "own message", 1);
+    dropped(
+        &d,
+        "@zed/bot",
+        "agent-loop cap (4 agent messages in a row)",
+        1,
+    );
 
     // A mention from an agent still arrives.
     say(
@@ -1632,6 +1697,7 @@ fn listen_mentions_keeps_the_old_behavior() {
     assert!(!log.contains("not addressed"), "{log}");
     assert_eq!(log.matches("-- turn ended").count(), 1, "{log}");
     assert_eq!(posts(&shared).len(), 1);
+    dropped(&d, "@ada", "listen=mentions", 1);
 }
 
 #[test]
@@ -1667,7 +1733,13 @@ fn outside_messages_are_dropped_unless_they_address_the_agent() {
     say(&shared, &agent, None, "@ada", "me too", &[], "owner");
     let log = turns_ended(&d, 1);
     assert!(log.contains("> [@ada] me too\n\n(@ada said this"), "{log}");
-    assert!(!log.contains("@eve"), "{log}");
+    dropped(&d, "@eve", "outside origin", 2);
+    // Only the drop lines name the outside sender.
+    assert!(
+        !log.lines()
+            .any(|l| l.contains("@eve") && !l.starts_with("-- dropped message from @eve")),
+        "{log}"
+    );
     assert!(decisions(&d).is_empty());
 
     // An outside mention still goes through the trust policy.
@@ -1690,6 +1762,18 @@ fn outside_messages_are_dropped_unless_they_address_the_agent() {
         pending[0].prompt
     );
     assert_eq!(posts(&shared).len(), 1, "{:?}", posts(&shared));
+
+    // Denied: the logs say so.
+    let id = pending[0].id.clone();
+    d.client()
+        .call::<DecisionAnswer>(&DecisionAnswerParams {
+            id: id.clone(),
+            option: Some("deny".into()),
+            text: None,
+            via: "cli".into(),
+        })
+        .unwrap();
+    dropped(&d, "@eve", &format!("trust refused ({id} not allowed)"), 1);
 }
 
 #[test]
@@ -1706,6 +1790,7 @@ fn plain_messages_never_start_a_stopped_agent() {
     );
     settle();
     assert_ne!(state(&d), AgentState::Running);
+    dropped(&d, "@ada", "agent not running (Created)", 1);
     assert!(
         !agent_log(&d).contains("while you were away"),
         "{}",
@@ -1729,6 +1814,44 @@ fn plain_messages_never_start_a_stopped_agent() {
         "{log}"
     );
     assert_eq!(log.matches("not addressed to you").count(), 0, "{log}");
+}
+
+/// History replayed on joining and a refusal by the trust policy are logged
+/// with the room and sender, without the message's words.
+#[test]
+fn history_and_trust_refusals_are_logged() {
+    let (shared, d, agent) = listening(|s| s.trust.org = TrustAction::Deny);
+    shared
+        .lock()
+        .unwrap()
+        .history
+        .push(("@old".into(), "ancient words".into()));
+    d.client()
+        .call::<AgentJoin>(&RoomParams {
+            name: "rev".into(),
+            room: "#ops".into(),
+        })
+        .unwrap();
+    let line = "dropped message from @old in #ops: history replay";
+    let log = wait_for(20, || {
+        let log = agent_log(&d);
+        log.contains(&format!("-- {line}")).then_some(log)
+    });
+    assert!(!log.contains("ancient words"), "{log}");
+    assert!(info_lines(&d).contains(&format!("cortadis link: rev: {line}")));
+    say(&shared, &agent, None, "@bob", "refused words", &[], "org");
+    dropped(
+        &d,
+        "@bob",
+        "trust refused (rev's trust policy refuses requests from org)",
+        1,
+    );
+    assert!(
+        !agent_log(&d).contains("refused words"),
+        "{}",
+        agent_log(&d)
+    );
+    assert!(!info_lines(&d).iter().any(|l| l.contains("refused words")));
 }
 
 /// Mention the agent with `chunks`, so the fake agent streams `parts` (a

@@ -48,6 +48,7 @@ use cortadis_daemon_protocol::FLAVOR;
 use cortadis_daemon_protocol::agent::{AgentInfo, CortadisAgent, Listen, Origin};
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer, DecisionKind, plan};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
+use cortadis_daemon_protocol::rpc::codes;
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineClientFrame};
 use serde::{Deserialize, Serialize};
@@ -355,6 +356,8 @@ struct Link {
     backfill: HashSet<(String, String)>,
     /// Local agents that called `pass` in the current turn.
     passed: HashSet<String>,
+    /// Trust decision ID -> (room, sender), to log the ones denied.
+    approvals: HashMap<String, (String, String)>,
 }
 
 /// Start the link if it is on. It runs until the daemon exits.
@@ -391,6 +394,7 @@ pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
         ears: HashMap::new(),
         backfill: HashSet::new(),
         passed: HashSet::new(),
+        approvals: HashMap::new(),
     };
     log::info!("cortadis link: {} ({})", link.s.api_url, link.s.socket_url);
     Some(tokio::spawn(link.run(events)))
@@ -466,6 +470,12 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(3)).collect();
     out.push_str("...");
     out
+}
+
+/// `s` with line breaks and other control characters as spaces, so a log
+/// entry stays one line.
+fn one_line(s: &str) -> String {
+    s.replace(char::is_control, " ")
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -1183,6 +1193,42 @@ impl Link {
         self.prompt(&local, text, origin, item_id, &room, &by).await;
     }
 
+    fn room_name(&self, local: &str, room: &str) -> String {
+        self.state
+            .agents
+            .get(local)
+            .and_then(|l| l.names.get(room).cloned())
+            .unwrap_or_else(|| room.to_string())
+    }
+
+    /// One line in the daemon log and in the agent's session log.
+    fn note(&self, local: &str, level: log::Level, line: &str) {
+        let line = one_line(&self.d.redact.apply(line));
+        log::log!(level, "cortadis link: {local}: {line}");
+        // An agent removed or renamed meanwhile gets no new log file.
+        let Ok(info) = self.d.agents.info(local) else {
+            return;
+        };
+        crate::agents::session_log(
+            &self.d,
+            local,
+            info.session.map(|s| s.id),
+            OutputStream::Daemon,
+            &format!("-- {line}"),
+        );
+    }
+
+    /// Why a room message did not become a prompt. Its words stay out.
+    fn dropped(&self, local: &str, room: &str, by: &str, why: &str) {
+        let room_name = self.room_name(local, room);
+        let by = if by.is_empty() { "unknown sender" } else { by };
+        self.note(
+            local,
+            log::Level::Info,
+            &format!("dropped message from {by} in #{room_name}: {why}"),
+        );
+    }
+
     async fn prompt(
         &mut self,
         local: &str,
@@ -1202,9 +1248,19 @@ impl Link {
                 requested_by: by.clone(),
             }),
         };
+        let sender = by.clone().unwrap_or_default();
         // The agent's trust policy decides: deliver, ask first, or refuse.
         if let Err(e) = crate::trust::prompt(&self.d, local, p, true, by) {
-            log::warn!("cortadis link: {local}: cannot take {item}: {}", e.message);
+            if e.code == codes::TRUST_REFUSED {
+                self.dropped(
+                    local,
+                    room,
+                    &sender,
+                    &format!("trust refused ({})", e.message),
+                );
+            } else {
+                log::warn!("cortadis link: {local}: cannot take {item}: {}", e.message);
+            }
             let Some(it) = self.items.remove(&item) else {
                 return;
             };
@@ -1212,7 +1268,7 @@ impl Link {
                 return;
             }
             // Refused by the trust policy: decline the request, with the reason.
-            if e.code == cortadis_daemon_protocol::rpc::codes::TRUST_REFUSED
+            if e.code == codes::TRUST_REFUSED
                 && let (Some(req), Some(token)) = (&it.request, self.token_of(&it.agent))
             {
                 let body = json!({"status": "declined", "note": e.message});
@@ -1285,8 +1341,16 @@ impl Link {
             }
         }
         let streak = ear.agent_streak;
+        let sender = if by.is_empty() {
+            from.clone()
+        } else {
+            by.clone()
+        };
 
         if own {
+            if kind == "text" {
+                self.dropped(&local, &room, &sender, "own message");
+            }
             return;
         }
         if kind == "action" {
@@ -1376,34 +1440,34 @@ impl Link {
         }
 
         // Not addressed: heard, if the agent listens to everything, the
-        // sender is not from outside (dropped quietly: no prompt, no trust
+        // sender is not from outside (dropped, only logged: no prompt, no trust
         // decision) and the agent is running (chatter never starts it; what
         // it missed is context for its next prompt).
         if info.spec.listen == Listen::Mentions {
+            self.dropped(&local, &room, &sender, "listen=mentions");
+            return;
+        }
+        if self.backfill.contains(&key) {
+            self.dropped(&local, &room, &sender, "history replay");
             return;
         }
         // The server places every sender; one it couldn't place counts as outside.
         let Some(origin) = origin.filter(|o| *o != Origin::Outside) else {
-            log::debug!(
-                "cortadis link: {local}: not hearing {by} in #{room_name} (outside, or no origin: {origin:?})"
-            );
+            let why = match origin {
+                Some(_) => "outside origin",
+                None => "outside origin (the server sent none)",
+            };
+            self.dropped(&local, &room, &sender, why);
             return;
         };
-        if self.backfill.contains(&key) {
-            log::debug!("cortadis link: {local}: not hearing {by} in #{room_name} (history)");
-            return;
-        }
         if !running(&info) {
-            log::debug!(
-                "cortadis link: {local}: not hearing {by} in #{room_name} (agent is {:?})",
-                info.state
-            );
+            let why = format!("agent not running ({:?})", info.state);
+            self.dropped(&local, &room, &sender, &why);
             return;
         }
         if from_agent && streak > MAX_AGENT_STREAK {
-            log::debug!(
-                "cortadis link: {local}: not hearing {by} in #{room_name} ({streak} agent messages in a row)"
-            );
+            let why = format!("agent-loop cap ({streak} agent messages in a row)");
+            self.dropped(&local, &room, &sender, &why);
             return;
         }
         log::debug!("cortadis link: {local}: heard {by} in #{room_name}");
@@ -1444,10 +1508,13 @@ impl Link {
             if !info.as_ref().is_some_and(running) {
                 // Stopped meanwhile: the batch stays as context only.
                 if let Some(e) = self.ears.get_mut(&key) {
-                    e.batch.clear();
+                    let batch = std::mem::take(&mut e.batch);
                     e.skipped = 0;
                     e.first_at = None;
                     e.due = None;
+                    for h in batch {
+                        self.dropped(&key.0, &key.1, &h.by, "agent not running");
+                    }
                 }
                 continue;
             }
@@ -1827,8 +1894,12 @@ impl Link {
                 match item {
                     Some(i) => match self.items.remove(&i) {
                         Some(it) => self.done(it, &stop_reason, &reply, pass).await,
-                        None => log::info!(
-                            "cortadis link: {name}: turn for {i} ended ({stop_reason}); not room work the link knows, nothing posted"
+                        None => self.note(
+                            &name,
+                            log::Level::Info,
+                            &format!(
+                                "turn for {i} ended ({stop_reason}); not room work the link knows, nothing posted"
+                            ),
                         ),
                     },
                     None => log::debug!(
@@ -1848,8 +1919,23 @@ impl Link {
                 self.passed.remove(&name);
                 self.release(&name);
             }
-            Event::DecisionRequested { decision } => self.card(decision).await,
-            Event::DecisionResolved { id, answer, .. } => {
+            Event::DecisionRequested { decision } => {
+                if decision.kind == DecisionKind::Trust
+                    && let Some(room) = &decision.context.room
+                {
+                    let by = decision.context.requested_by.clone().unwrap_or_default();
+                    self.approvals
+                        .insert(decision.id.clone(), (room.clone(), by));
+                }
+                self.card(decision).await
+            }
+            Event::DecisionResolved { id, agent, answer } => {
+                if let Some((room, by)) = self.approvals.remove(&id)
+                    && answer.option.as_deref() != Some(crate::trust::ALLOW)
+                {
+                    let why = format!("trust refused ({id} not allowed)");
+                    self.dropped(&agent, &room, &by, &why);
+                }
                 if let Some(card_id) = self.card_of.remove(&id) {
                     self.settled.push_back(card_id.clone());
                     while self.settled.len() > KEEP_SETTLED_CARDS {
@@ -1971,10 +2057,11 @@ impl Link {
             .get(&it.local)
             .and_then(|l| l.names.get(&it.room).cloned())
             .unwrap_or_else(|| it.room.clone());
-        let what = it
-            .request
-            .as_deref()
-            .map_or_else(|| truncate(&it.title, 60), |r| format!("request {r}"));
+        // Redacted before the cut, which could leave half a secret.
+        let what = it.request.as_deref().map_or_else(
+            || one_line(&truncate(&self.d.redact.apply(&it.title), 60)),
+            |r| format!("request {r}"),
+        );
         if let Some(how) = pass
             && it.request.is_none()
         {
@@ -1999,9 +2086,12 @@ impl Link {
             return;
         }
         let Some(token) = self.token_of(&it.agent) else {
-            log::warn!(
-                "cortadis link: {}: turn on \"{what}\" ended but the agent has no token; nothing posted in #{room_name}",
-                it.local
+            self.note(
+                &it.local,
+                log::Level::Warn,
+                &format!(
+                    "turn on \"{what}\" ended but the agent has no token; nothing posted in #{room_name}"
+                ),
             );
             return;
         };
@@ -2049,25 +2139,29 @@ impl Link {
                 self.post_text(&it.agent, &it.room, &text, None).await
             }
         } else if summary.is_empty() {
-            log::info!(
-                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}) with no reply text; nothing posted in #{room_name}",
-                it.local
+            self.note(
+                &it.local,
+                log::Level::Info,
+                &format!(
+                    "turn on \"{what}\" ended ({stop_reason}) with no reply text; nothing posted in #{room_name}"
+                ),
             );
             return;
         } else {
             self.post_text(&it.agent, &it.room, &summary, None).await
         };
-        match posted {
-            Some(id) => log::info!(
-                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}); posted {id} in #{room_name} ({} characters)",
-                it.local,
+        let outcome = match posted {
+            Some(id) => format!(
+                "posted {id} in #{room_name} ({} characters)",
                 summary.chars().count()
             ),
-            None => log::info!(
-                "cortadis link: {}: turn on \"{what}\" ended ({stop_reason}); posting in #{room_name} failed",
-                it.local
-            ),
-        }
+            None => format!("posting in #{room_name} failed"),
+        };
+        self.note(
+            &it.local,
+            log::Level::Info,
+            &format!("turn on \"{what}\" ended ({stop_reason}); {outcome}"),
+        );
     }
 
     /// Post a text message as the agent; its ID, or None (logged) if it failed.
