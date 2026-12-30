@@ -277,6 +277,8 @@ cargo build --release -p cortadis-cli --features dev --bin cortadis-dev # target
 
 ## Development
 
+Clone with `git clone --recursive`; if you already cloned, run `git submodule update --init`.
+
 ```
 cargo test --workspace
 cargo test --workspace --features dev

@@ -15,22 +15,25 @@ use std::path::{Path, PathBuf};
 
 /// (name, SKILL.md). The core comes first.
 pub const SKILLS: &[(&str, &str)] = &[
-    ("cortadis", include_str!("../skills/cortadis/SKILL.md")),
+    (
+        "cortadis",
+        include_str!("../skills/skills/cortadis/SKILL.md"),
+    ),
     (
         "cortadis-rooms",
-        include_str!("../skills/cortadis-rooms/SKILL.md"),
+        include_str!("../skills/skills/cortadis-rooms/SKILL.md"),
     ),
     (
         "cortadis-teamwork",
-        include_str!("../skills/cortadis-teamwork/SKILL.md"),
+        include_str!("../skills/skills/cortadis-teamwork/SKILL.md"),
     ),
     (
         "cortadis-mail",
-        include_str!("../skills/cortadis-mail/SKILL.md"),
+        include_str!("../skills/skills/cortadis-mail/SKILL.md"),
     ),
     (
         "cortadis-scripting",
-        include_str!("../skills/cortadis-scripting/SKILL.md"),
+        include_str!("../skills/skills/cortadis-scripting/SKILL.md"),
     ),
 ];
 
