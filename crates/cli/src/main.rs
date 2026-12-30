@@ -148,6 +148,7 @@ struct Cli {
     command: Command,
 }
 
+#[cfg(unix)]
 /// `--env` is the server everywhere, and an agent's environment variable on the daemon
 /// commands that take one (the agent spec's `env` field shares the flag name).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,89 +298,6 @@ fn endpoints(
         anyhow::bail!("this build only talks to {want_socket}, not {s}");
     }
     Ok((want_api.to_owned(), want_socket.to_owned()))
-}
-
-#[cfg(unix)]
-#[cfg(test)]
-mod endpoint_tests {
-    use super::{Server, endpoints};
-
-    #[cfg(not(feature = "dev"))]
-    #[test]
-    fn production_is_cortadis_com_only() {
-        assert_eq!(Server::DEFAULT, Server::Prod);
-        assert_eq!(
-            endpoints(Server::Prod, None, None).unwrap(),
-            (
-                "https://api.cortadis.com".into(),
-                "wss://ws.cortadis.com/v1/socket".into()
-            )
-        );
-        // What hooks written by older versions pass.
-        assert!(
-            endpoints(
-                Server::Prod,
-                Some("https://api.cortadis.com/".into()),
-                Some("wss://ws.cortadis.com/v1/socket".into())
-            )
-            .is_ok()
-        );
-        // The daemon's socket path in CORTADIS_SOCKET is not a WebSocket URL.
-        assert!(endpoints(Server::Prod, None, Some("/tmp/daemon.sock".into())).is_ok());
-        assert!(endpoints(Server::Prod, Some("http://localhost:8090".into()), None).is_err());
-        assert!(endpoints(Server::Prod, Some("https://api.cortadis.dev".into()), None).is_err());
-        assert!(
-            endpoints(
-                Server::Prod,
-                None,
-                Some("wss://wss.cortadis.dev/v1/socket".into())
-            )
-            .is_err()
-        );
-        use clap::ValueEnum;
-        assert_eq!(Server::value_variants(), &[Server::Prod]);
-        assert!(Server::from_str("staging", true).is_err());
-        assert!(Server::from_str("local", true).is_err());
-    }
-
-    #[cfg(feature = "dev")]
-    #[test]
-    fn development_defaults_to_cortadis_dev() {
-        assert_eq!(Server::DEFAULT, Server::Dev);
-        assert_eq!(
-            endpoints(Server::Dev, None, None).unwrap(),
-            (
-                "https://api.cortadis.dev".into(),
-                "wss://wss.cortadis.dev/v1/socket".into()
-            )
-        );
-        assert_eq!(
-            endpoints(Server::Local, None, None).unwrap().0,
-            "http://localhost:8090"
-        );
-        assert_eq!(
-            endpoints(Server::Dev, Some("https://api.cortadis.dev/".into()), None)
-                .unwrap()
-                .1,
-            "wss://wss.cortadis.dev/v1/socket"
-        );
-        assert_eq!(
-            endpoints(Server::Dev, Some("http://localhost:8090".into()), None)
-                .unwrap()
-                .1,
-            "ws://localhost:8091/v1/socket"
-        );
-        assert_eq!(
-            endpoints(Server::Dev, None, Some("wss://x/v1/socket".into()))
-                .unwrap()
-                .1,
-            "wss://x/v1/socket"
-        );
-        use clap::ValueEnum;
-        assert_eq!(Server::value_variants(), &[Server::Dev, Server::Local]);
-        assert_eq!(Server::from_str("staging", true).unwrap(), Server::Dev);
-        assert!(Server::from_str("prod", true).is_err());
-    }
 }
 
 #[cfg(unix)]
@@ -863,5 +781,88 @@ async fn run() -> anyhow::Result<()> {
         Command::Hook {
             command: HookCommand::Identity,
         } => hooks::identity(&ctx).await,
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{Server, endpoints};
+
+    #[cfg(not(feature = "dev"))]
+    #[test]
+    fn production_is_cortadis_com_only() {
+        assert_eq!(Server::DEFAULT, Server::Prod);
+        assert_eq!(
+            endpoints(Server::Prod, None, None).unwrap(),
+            (
+                "https://api.cortadis.com".into(),
+                "wss://ws.cortadis.com/v1/socket".into()
+            )
+        );
+        // What hooks written by older versions pass.
+        assert!(
+            endpoints(
+                Server::Prod,
+                Some("https://api.cortadis.com/".into()),
+                Some("wss://ws.cortadis.com/v1/socket".into())
+            )
+            .is_ok()
+        );
+        // The daemon's socket path in CORTADIS_SOCKET is not a WebSocket URL.
+        assert!(endpoints(Server::Prod, None, Some("/tmp/daemon.sock".into())).is_ok());
+        assert!(endpoints(Server::Prod, Some("http://localhost:8090".into()), None).is_err());
+        assert!(endpoints(Server::Prod, Some("https://api.cortadis.dev".into()), None).is_err());
+        assert!(
+            endpoints(
+                Server::Prod,
+                None,
+                Some("wss://wss.cortadis.dev/v1/socket".into())
+            )
+            .is_err()
+        );
+        use clap::ValueEnum;
+        assert_eq!(Server::value_variants(), &[Server::Prod]);
+        assert!(Server::from_str("staging", true).is_err());
+        assert!(Server::from_str("local", true).is_err());
+    }
+
+    #[cfg(feature = "dev")]
+    #[test]
+    fn development_defaults_to_cortadis_dev() {
+        assert_eq!(Server::DEFAULT, Server::Dev);
+        assert_eq!(
+            endpoints(Server::Dev, None, None).unwrap(),
+            (
+                "https://api.cortadis.dev".into(),
+                "wss://wss.cortadis.dev/v1/socket".into()
+            )
+        );
+        assert_eq!(
+            endpoints(Server::Local, None, None).unwrap().0,
+            "http://localhost:8090"
+        );
+        assert_eq!(
+            endpoints(Server::Dev, Some("https://api.cortadis.dev/".into()), None)
+                .unwrap()
+                .1,
+            "wss://wss.cortadis.dev/v1/socket"
+        );
+        assert_eq!(
+            endpoints(Server::Dev, Some("http://localhost:8090".into()), None)
+                .unwrap()
+                .1,
+            "ws://localhost:8091/v1/socket"
+        );
+        assert_eq!(
+            endpoints(Server::Dev, None, Some("wss://x/v1/socket".into()))
+                .unwrap()
+                .1,
+            "wss://x/v1/socket"
+        );
+        use clap::ValueEnum;
+        assert_eq!(Server::value_variants(), &[Server::Dev, Server::Local]);
+        assert_eq!(Server::from_str("staging", true).unwrap(), Server::Dev);
+        assert!(Server::from_str("prod", true).is_err());
     }
 }
