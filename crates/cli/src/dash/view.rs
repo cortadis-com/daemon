@@ -2401,6 +2401,7 @@ fn draw_token(frame: &mut Frame, t: &Theme, area: Rect, p: &TokenPrompt) {
     let how = match p.harness.as_str() {
         "claude-code" => "Paste the token from `claude setup-token`.",
         "codex" => "Paste an OpenAI API key.",
+        "pi" => "Paste an Anthropic API key, or sign in with `pi` (`/login`).",
         _ => "Paste its sign-in token.",
     };
     let dots = "•".repeat(p.input.chars().count().min(40));

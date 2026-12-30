@@ -232,7 +232,7 @@ pub enum HarnessCommand {
     /// Keychain). Reads it from stdin, or asks for it without echoing. Kept in the daemon's
     /// keychain entry; never printed.
     #[command(
-        after_help = "Examples:\n  claude setup-token            # then paste the token:\n  cortadis harness login claude-code\n  pbpaste | cortadis harness login codex"
+        after_help = "Examples:\n  claude setup-token            # then paste the token:\n  cortadis harness login claude-code\n  pbpaste | cortadis harness login codex\n  pbpaste | cortadis harness login pi"
     )]
     Login { name: String },
     /// Forget a harness's stored sign-in token.
@@ -905,6 +905,7 @@ fn read_token(harness: &str) -> Result<String> {
         let how = match harness {
             "claude-code" => " (from `claude setup-token`)",
             "codex" => " (an OpenAI API key)",
+            "pi" => " (an Anthropic API key)",
             _ => "",
         };
         eprint!("Token for {harness}{how}: ");
