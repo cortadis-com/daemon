@@ -7,14 +7,15 @@ A lightweight background service that runs the agent harnesses you already have 
 - One adapter per harness, all in this repo, implementing the same contract (detect, start/resume, send, stream, interrupt, approvals, usage, capabilities). Only the adapters you enable ever start.
 - Built to idle on a weak laptop on battery: under 15 MB idle memory, no polling, harnesses start only when there's work.
 
-The `cortadis` CLI (in the main repo) is a thin client: `cortadis daemon install | status | logs | restart | uninstall | enable <harness> | report <harness>` talks to this daemon over a versioned local socket. The desktop app will bundle the same daemon later.
+The `cortadis` CLI (in `crates/cli`) is a thin client: `cortadis daemon install | status | logs | restart | uninstall | enable <harness> | report <harness>` talks to this daemon over a versioned local socket. The desktop app will bundle the same daemon later.
 
 Plan and acceptance criteria: cortadis-com/cortadis#346.
 
 ## Layout
 
 - `crates/cortadisd`: the daemon binary.
-- `crates/protocol`: `cortadis-daemon-protocol`, the local API types. The CLI and the desktop app depend on it (git or crates.io); it only needs serde and serde_json.
+- `crates/protocol`: `cortadis-daemon-protocol`, the local API types. The CLI depends on it by path and the desktop app by git or crates.io; it only needs serde and serde_json.
+- `crates/cli`: `cortadis-cli`, the `cortadis` CLI.
 
 ## Local API
 
@@ -257,6 +258,15 @@ cargo build --release -p cortadisd --features dev --bin cortadisd-dev   # target
 ```
 
 The two can be installed and run side by side; they share nothing. The development values are only compiled in with the feature: CI checks the production release binary has no `cortadis.dev` (or other dev name) in it (`scripts/check-production.sh`), and releases are built without the feature. A `--features dev` build also produces a `cortadisd` file (cargo builds every target); it refuses to run and points at `cortadisd-dev`. The environment variables (`CORTADIS_HOME`, `CORTADIS_SOCKET`, ...) are the same in both; only their defaults differ.
+
+## CLI
+
+The `cortadis` CLI lives in this repo now, in `crates/cli`. It shares the protocol crate and the `dev` feature with the daemon, and runs on macOS and Linux. [docs/daemon-cli.md](docs/daemon-cli.md) lists its daemon commands.
+
+```
+cargo build --release -p cortadis-cli                                   # target/release/cortadis
+cargo build --release -p cortadis-cli --features dev --bin cortadis-dev # target/release/cortadis-dev
+```
 
 ## Development
 

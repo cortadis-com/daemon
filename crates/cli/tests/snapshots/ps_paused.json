@@ -1,0 +1,53 @@
+[
+  {
+    "cortadis": {
+      "handle": "@ada/gem",
+      "id": "agent_gem"
+    },
+    "last_exit": {
+      "at": 1798473600,
+      "reason": "paused",
+      "session": 1
+    },
+    "machine": "test-machine",
+    "paused": "gemini 1.4.0 is newer than this daemon supports (>=0.20.0, <1.0.0); upgrade cortadisd",
+    "restarts": 0,
+    "shells": 0,
+    "spec": {
+      "decisions": {
+        "on_timeout": "deny",
+        "timeout_secs": 3600
+      },
+      "dir": "/w",
+      "env": {},
+      "harness": "gemini",
+      "idle_timeout_secs": 600,
+      "isolation": "process",
+      "limits": {
+        "cpus": 0.0,
+        "memory_mb": 0,
+        "wall_time_secs": 0
+      },
+      "listen": "all",
+      "mounts": [],
+      "name": "gem",
+      "network": "allowlist",
+      "network_allow": [],
+      "permissions": "ask",
+      "restart": "no",
+      "rooms": [],
+      "secret_env": [],
+      "sync": "off",
+      "transcript_keep_days": 30,
+      "transcript_max_mb": 200,
+      "trust": {
+        "org": "process",
+        "outside": "approval",
+        "owner": "process"
+      },
+      "vm_backend": "auto",
+      "worktree": "off"
+    },
+    "state": "paused"
+  }
+]

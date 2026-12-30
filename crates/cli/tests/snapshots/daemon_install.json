@@ -1,0 +1,11 @@
+{
+  "exe": "/usr/local/bin/cortadisd",
+  "installed": true,
+  "loaded": true,
+  "log_path": "/fake/logs/service.log",
+  "manager": "launchd",
+  "name": "com.cortadis.daemon",
+  "pid": 4242,
+  "running": true,
+  "unit_path": "/fake/Library/LaunchAgents/com.cortadis.daemon.plist"
+}

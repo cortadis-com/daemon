@@ -1,0 +1,68 @@
+[
+  {
+    "error": {
+      "exit_code": 5,
+      "hint": "pick another name, change it with `cortadis agent update reviewer ...`, or remove it with `cortadis agent rm reviewer`",
+      "kind": "ALREADY_EXISTS",
+      "message": "an agent named \"reviewer\" already exists"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 8,
+      "field": "name",
+      "flag": "NAME",
+      "hint": "fix NAME and try again; `cortadis agent create --help` lists every field and its values",
+      "kind": "INVALID_SPEC",
+      "message": "invalid NAME: 1 to 63 characters: lowercase letters, digits, '-', '_' or '.', starting with a letter or digit"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 4,
+      "hint": "list agents with `cortadis agent ls -a`",
+      "kind": "NOT_FOUND",
+      "message": "no agent named \"ghost\""
+    }
+  },
+  {
+    "error": {
+      "exit_code": 6,
+      "hint": "stop an agent (`cortadis ps`, then `cortadis stop NAME`) or pass `--queue` to wait for a free slot",
+      "kind": "AT_CAPACITY",
+      "message": "at capacity: 4 of 4 agents running; stop one or pass --queue"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 9,
+      "hint": "install the harness, or pick another one with `cortadis agent update nope --harness <harness>`; `cortadis daemon doctor` checks what is installed",
+      "kind": "HARNESS_NOT_INSTALLED",
+      "message": "harness missing is not installed: command \"missing\" not found"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 9,
+      "hint": "for now run `cortadisd` in a terminal (or `cortadisd &`)",
+      "kind": "NOT_YET",
+      "message": "`cortadis daemon report` is not available yet; it is coming with cortadis-com/cortadis#374"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 9,
+      "hint": "turn it on with `cortadis harness enable codex`, or pick another with `cortadis agent update dis --harness <harness>`",
+      "kind": "HARNESS_DISABLED",
+      "message": "harness codex is disabled on this machine; turn it on with harness.set (cortadis harness enable codex)"
+    }
+  },
+  {
+    "error": {
+      "exit_code": 11,
+      "hint": "see what the harness said with `cortadis logs brk`; `cortadis harness ls --probe` checks the harness, and `cortadis daemon report <harness>` reports it",
+      "kind": "HARNESS_ERROR",
+      "message": "broken: initialize: expected a JSON-RPC reply"
+    }
+  }
+]

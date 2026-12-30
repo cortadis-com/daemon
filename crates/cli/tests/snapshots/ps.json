@@ -1,0 +1,74 @@
+[
+  {
+    "cortadis": {
+      "handle": "@ada/reviewer",
+      "id": "agent_reviewer"
+    },
+    "harness_session": "hs-1",
+    "machine": "test-machine",
+    "restarts": 0,
+    "session": {
+      "busy": false,
+      "harness_session": "hs-1",
+      "harness_version": "@agentclientprotocol/claude-agent-acp 0.120.1",
+      "id": 1,
+      "mode": "default",
+      "pid": 999,
+      "queued_prompts": 0,
+      "resumed": false,
+      "started_at": 1798473600,
+      "usage": {
+        "context_size": 1000000,
+        "context_used": 29000,
+        "cost": 0.21,
+        "currency": "USD",
+        "turns": 1
+      },
+      "workdir": "/work/app"
+    },
+    "shells": 0,
+    "spec": {
+      "decisions": {
+        "on_timeout": "recommended",
+        "timeout_secs": 3600
+      },
+      "dir": "/work/app",
+      "env": {},
+      "harness": "claude-code",
+      "idle_timeout_secs": 600,
+      "isolation": "vm",
+      "limits": {
+        "cpus": 0.0,
+        "memory_mb": 4096,
+        "wall_time_secs": 7200
+      },
+      "listen": "all",
+      "mounts": [
+        {
+          "path": "/data",
+          "read_only": true
+        }
+      ],
+      "name": "reviewer",
+      "network": "allowlist",
+      "network_allow": [],
+      "permissions": "ask",
+      "restart": "no",
+      "rooms": [
+        "#ops"
+      ],
+      "secret_env": [],
+      "sync": "off",
+      "transcript_keep_days": 30,
+      "transcript_max_mb": 200,
+      "trust": {
+        "org": "process",
+        "outside": "approval",
+        "owner": "process"
+      },
+      "vm_backend": "auto",
+      "worktree": "auto"
+    },
+    "state": "running"
+  }
+]

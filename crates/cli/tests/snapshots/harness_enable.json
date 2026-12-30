@@ -1,0 +1,21 @@
+{
+  "cli": "codex",
+  "cli_version": "0.80.0",
+  "command": [
+    "codex-acp"
+  ],
+  "configured": false,
+  "display_name": "Codex CLI",
+  "enabled": true,
+  "install_hint": "npm install -g @agentclientprotocol/codex-acp",
+  "install_url": "https://github.com/agentclientprotocol/codex-acp",
+  "installed": true,
+  "name": "codex",
+  "note": "ACP adapter not installed: npm install -g @agentclientprotocol/codex-acp",
+  "protocol": "acp",
+  "ready": false,
+  "support": "unknown",
+  "supported_versions": ">=2.0.0, <3.0.0",
+  "token_env": "CODEX_API_KEY",
+  "token_stored": false
+}

@@ -1,0 +1,15 @@
+{
+  "agents_queued": 0,
+  "agents_running": 0,
+  "agents_total": 0,
+  "config_dir": "/fake",
+  "keychain": "memory",
+  "machine": "test-machine",
+  "max_running": 4,
+  "pid": 4242,
+  "protocol_version": 2,
+  "socket": "/fake/daemon.sock",
+  "started_at": 1798473600,
+  "uptime_secs": 3600,
+  "version": "0.1.0-fake"
+}
