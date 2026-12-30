@@ -54,6 +54,9 @@ pub fn harness_state(harness: &str) -> &'static [&'static str] {
         "codex" => &[".codex"],
         "gemini-cli" => &[".gemini"],
         "opencode" => &[".config/opencode", ".local/share/opencode"],
+        // pi's agent folder (`~/.pi/agent`: auth, settings, sessions) and
+        // its ACP adapters' state (`~/.pi/pi-acp`).
+        "pi" => &[".pi"],
         _ => &[],
     }
 }
@@ -70,6 +73,8 @@ pub fn harness_protected(harness: &str) -> &'static [&'static str] {
             ".claude/plugins",
         ],
         "codex" => &[".codex/config.toml"],
+        // Extensions run as pi the next time the owner starts it.
+        "pi" => &[".pi/agent/extensions"],
         _ => &[],
     }
 }
@@ -102,6 +107,19 @@ pub fn harness_hosts(harness: &str) -> &'static [&'static str] {
         ],
         "codex" => &["openai.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com"],
         "gemini-cli" => &["*.googleapis.com", "accounts.google.com"],
+        // pi's built-in providers' APIs (Anthropic, OpenAI, Gemini,
+        // OpenRouter) and pi.dev (version check, recommended model).
+        "pi" => &[
+            "anthropic.com",
+            "*.anthropic.com",
+            "openai.com",
+            "*.openai.com",
+            "generativelanguage.googleapis.com",
+            "openrouter.ai",
+            "*.openrouter.ai",
+            "pi.dev",
+            "*.pi.dev",
+        ],
         _ => &[],
     }
 }

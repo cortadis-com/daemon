@@ -240,6 +240,7 @@ pub fn from_client(e: ClientError, socket: &str, agent: Option<&str>) -> Failure
                     let get = match h.as_str() {
                         "claude-code" => "get a token with `claude setup-token`, then ",
                         "codex" => "create an OpenAI API key, then ",
+                        "pi" => "sign in with `pi` (`/login`) or paste an Anthropic API key, then ",
                         _ => "",
                     };
                     Failure::new("HARNESS_NOT_SIGNED_IN", exit::NOT_SIGNED_IN, msg).hint(format!(

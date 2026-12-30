@@ -1174,6 +1174,10 @@ fn spawn_session(
     }
     let argv = &argv;
     let token = crate::credentials::for_session(d, &spec)?;
+    let mode_env: Vec<(&str, &str)> = crate::modes::harness_env(&spec.harness, spec.permissions)
+        .into_iter()
+        .filter(|(k, _)| !spec.env.contains_key(*k))
+        .collect();
     let git_before = if spec.isolation == cortadis_daemon_protocol::agent::Isolation::None {
         None
     } else {
@@ -1195,7 +1199,11 @@ fn spawn_session(
         argv,
         &sandbox::Opts {
             // Forwarded by name into a tier 2 container.
-            env_keys: token.iter().map(|(k, _)| k.clone()).collect(),
+            env_keys: token
+                .iter()
+                .map(|(k, _)| k.clone())
+                .chain(mode_env.iter().map(|(k, _)| k.to_string()))
+                .collect(),
             session: Some(session),
             ..Default::default()
         },
@@ -1204,6 +1212,7 @@ fn spawn_session(
     if let Some((var, value)) = &token {
         cmd.env(var, value);
     }
+    cmd.envs(mode_env.iter().copied());
     cmd.env("CORTADIS_SESSION", session.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

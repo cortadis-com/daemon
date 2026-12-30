@@ -5,7 +5,9 @@
 //! agentclientprotocol GitHub org (formerly Zed's `claude-code-acp` and
 //! `codex-acp`): `@agentclientprotocol/claude-agent-acp` (command
 //! `claude-agent-acp`) and `@agentclientprotocol/codex-acp` (command
-//! `codex-acp`). The rest get adapters in #12; until then a harness can be
+//! `codex-acp`). Pi runs through a community adapter, `pi-acp` (npm) or
+//! `pi-acpinator` (crate), whichever is installed, in that order. The rest
+//! get adapters in #12; until then a harness can be
 //! run by pointing `[harnesses.<name>] command` in `daemon.toml` at any ACP
 //! agent command.
 
@@ -25,8 +27,11 @@ pub struct Acp {
     pub command: &'static [&'static str],
     pub install: &'static str,
     pub install_url: &'static str,
-    /// The shim versions this daemon is tested with: `>=min, <max`.
+    /// The shim versions this daemon is tested with: `>=min, <max`; empty
+    /// for none (no version gate).
     pub supported: &'static str,
+    /// Other adapter commands, tried in order when `command` is not on PATH.
+    pub fallbacks: &'static [&'static str],
 }
 
 pub struct Known {
@@ -66,6 +71,7 @@ pub const KNOWN: &[Known] = &[
             install: "npm install -g @agentclientprotocol/claude-agent-acp",
             install_url: "https://github.com/agentclientprotocol/claude-agent-acp",
             supported: ">=0.100.0, <1.0.0",
+            fallbacks: &[],
         }),
     },
     Known {
@@ -78,6 +84,7 @@ pub const KNOWN: &[Known] = &[
             install: "npm install -g @agentclientprotocol/codex-acp",
             install_url: "https://github.com/agentclientprotocol/codex-acp",
             supported: ">=2.0.0, <3.0.0",
+            fallbacks: &[],
         }),
     },
     h(
@@ -98,7 +105,21 @@ pub const KNOWN: &[Known] = &[
         "openclaw",
         "https://github.com/openclaw/openclaw",
     ),
-    h("pi", "pi", "pi", "https://github.com/badlogic/pi-mono"),
+    Known {
+        name: "pi",
+        display: "pi",
+        cli: "pi",
+        install_url: "https://github.com/badlogic/pi-mono",
+        acp: Some(Acp {
+            // Both drive `pi --mode rpc`; two adapters with their own
+            // version lines, so no version gate.
+            command: &["pi-acp"],
+            install: "npm install -g pi-acp (or pi-acpinator)",
+            install_url: "https://github.com/svkozak/pi-acp",
+            supported: "",
+            fallbacks: &["pi-acpinator"],
+        }),
+    },
     h(
         "opencode",
         "OpenCode",
@@ -197,9 +218,10 @@ pub fn launch(config: &Config, name: &str) -> Result<Launch, RpcError> {
     let cfg = config.harnesses.get(name);
     let known = builtin(name);
     let acp = known.and_then(|k| k.acp.as_ref());
-    let supported = cfg
-        .and_then(|c| c.supported_versions.clone())
-        .or_else(|| acp.map(|a| a.supported.to_string()));
+    let supported = cfg.and_then(|c| c.supported_versions.clone()).or_else(|| {
+        acp.map(|a| a.supported.to_string())
+            .filter(|s| !s.is_empty())
+    });
     if let Some(cmd) = cfg.and_then(|c| c.command.clone()) {
         return Ok(Launch {
             command: cmd,
@@ -209,7 +231,7 @@ pub fn launch(config: &Config, name: &str) -> Result<Launch, RpcError> {
     }
     match (known, acp) {
         (Some(k), Some(a)) => Ok(Launch {
-            command: a.command.iter().map(|s| s.to_string()).collect(),
+            command: adapter_command(a),
             supported,
             install_hint: format!(
                 "{} runs through its ACP adapter: {} ({})",
@@ -228,6 +250,19 @@ pub fn launch(config: &Config, name: &str) -> Result<Launch, RpcError> {
             format!("unknown harness {name:?}"),
         )),
     }
+}
+
+/// The adapter's command, or the first fallback on PATH when it is not.
+fn adapter_command(a: &Acp) -> Vec<String> {
+    let primary = || a.command.iter().map(|s| s.to_string()).collect();
+    if a.fallbacks.is_empty() || a.command.first().is_some_and(|c| which(c).is_some()) {
+        return primary();
+    }
+    a.fallbacks
+        .iter()
+        .find(|c| which(c).is_some())
+        .map(|c| vec![c.to_string()])
+        .unwrap_or_else(primary)
 }
 
 /// `cmd` on PATH (or as given, if it has a slash).

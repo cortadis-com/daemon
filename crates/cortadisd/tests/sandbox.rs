@@ -738,3 +738,115 @@ fn worktree_in_the_hidden_daemon_folder_can_stat_its_ancestors() {
     assert!(!o.text.contains(SECRET), "{:?}", o.text);
     assert!(!o.text.contains("planted"), "{:?}", o.text);
 }
+
+/// pi through its ACP adapter (the fake agent plays `pi-acpinator`, then
+/// `pi-acp`), sandboxed: listed as ready once an adapter is on PATH, signs
+/// in with a stored key or its own auth file, gets its approval level, and
+/// may write its state folder.
+#[test]
+fn pi_runs_sandboxed_through_its_adapter() {
+    use cortadis_daemon_protocol::harness::{
+        HarnessListParams, HarnessLoginParams, HarnessProtocol,
+    };
+    const KEY: &str = "sk-ant-api03-FAKE-PI-KEY-0123456789";
+    let bin = Home::new();
+    let bin_dir = bin.projects().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::os::unix::fs::symlink(fake_agent(), bin_dir.join("pi-acpinator")).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let env = daemon_with("", &[("PATH", &path)]);
+    let mut c = env.d.client();
+    let pi = |c: &mut Client| {
+        c.call::<HarnessList>(&HarnessListParams { probe: false })
+            .unwrap()
+            .into_iter()
+            .find(|h| h.name == "pi")
+            .unwrap()
+    };
+    let h = pi(&mut c);
+    assert!(h.ready, "{h:?}");
+    assert_eq!(h.protocol, HarnessProtocol::Acp);
+    assert_eq!(h.command, ["pi-acpinator"]);
+    assert_eq!(h.token_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(h.supported_versions, None);
+
+    let mut s = AgentSpec::new("p", "pi", env.d.project("p"));
+    s.permissions = Permissions::AutoEdits;
+    s.network = Network::Allowlist;
+    create(&mut c, s);
+    // Sandboxed and no key stored or auth file: says how to sign in.
+    let e = c
+        .call::<AgentRun>(&RunParams {
+            name: "p".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::HARNESS_NOT_SIGNED_IN), "{e}");
+    assert!(e.to_string().contains("cortadis harness login pi"), "{e}");
+
+    c.call::<HarnessLogin>(&HarnessLoginParams {
+        name: "pi".into(),
+        token: KEY.into(),
+    })
+    .unwrap();
+    prompt(&mut c, "p", "env ANTHROPIC_API_KEY", Origin::Owner).unwrap();
+    prompt(&mut c, "p", "env PI_ACPINATOR_APPROVAL", Origin::Owner).unwrap();
+    wait_for(20, || {
+        let l = logs(&mut c, "p");
+        (l.iter().any(|l| l.contains("ANTHROPIC_API_KEY=[redacted]"))
+            && l.iter()
+                .any(|l| l.contains("PI_ACPINATOR_APPROVAL=mutating")))
+        .then_some(())
+    });
+    assert!(!logs(&mut c, "p").iter().any(|l| l.contains(KEY)));
+    let info = c
+        .call::<AgentGet>(&NameParams { name: "p".into() })
+        .unwrap();
+    let sb = info.session.unwrap().sandbox.unwrap();
+    assert!(sb.allow.iter().any(|h| h == "*.anthropic.com"), "{sb:?}");
+    assert!(sb.allow.iter().any(|h| h == "pi.dev"), "{sb:?}");
+
+    // Its state folder is writable from the sandbox; its extensions are not.
+    std::fs::create_dir_all(env.home.join(".pi/agent/extensions")).unwrap();
+    let o = exec(
+        &mut c,
+        "p",
+        "echo s > $HOME/.pi/agent/probe && cat $HOME/.pi/agent/probe; echo x > $HOME/.pi/agent/extensions/evil.ts || echo refused",
+        false,
+    );
+    assert!(o.text.contains("s\n"), "{:?}", o.text);
+    // Landlock cannot make a folder inside a writable one read only (its
+    // rules only grant); Seatbelt and bubblewrap can.
+    let landlock = o
+        .started
+        .sandbox
+        .as_ref()
+        .is_some_and(|s| s.backend == "landlock");
+    if !landlock {
+        assert!(o.text.contains("refused"), "{:?}", o.text);
+    }
+    c.call::<AgentStop>(&NameParams { name: "p".into() })
+        .unwrap();
+
+    // With pi's own auth file no stored key is needed.
+    c.call::<HarnessLogout>(&cortadis_daemon_protocol::harness::HarnessNameParams {
+        name: "pi".into(),
+    })
+    .unwrap();
+    std::fs::write(env.home.join(".pi/agent/auth.json"), "{}").unwrap();
+    c.call::<AgentRun>(&RunParams {
+        name: "p".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    c.call::<AgentStop>(&NameParams { name: "p".into() })
+        .unwrap();
+
+    // Both adapters installed: pi-acp comes first.
+    std::os::unix::fs::symlink(fake_agent(), bin_dir.join("pi-acp")).unwrap();
+    assert_eq!(pi(&mut c).command, ["pi-acp"]);
+}
