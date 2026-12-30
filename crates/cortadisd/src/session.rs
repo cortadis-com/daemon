@@ -2,19 +2,22 @@
 //! `session/load` or `session/new` (cwd = the agent's workdir), then one
 //! `session/prompt` turn at a time. `session/update` notifications become
 //! session log lines and SessionOutput events; `session/request_permission`
-//! becomes a decision; `agent.cancel` sends `session/cancel`.
+//! becomes a permission or plan decision and `elicitation/create` question
+//! decisions (see `ask`); `agent.cancel` sends `session/cancel`.
 //!
 //! The supervisor task owns the harness process and is the only writer of
 //! its session's runtime fields.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1 as acp;
 use cortadis_daemon_protocol::agent::{DecisionPolicy, ExitInfo, ExitReason, Origin, Permissions};
-use cortadis_daemon_protocol::decision::{Decision, DecisionContext, DecisionKind, DecisionOption};
+use cortadis_daemon_protocol::decision::{
+    Decision, DecisionAnswer, DecisionContext, DecisionKind, DecisionOption,
+};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::harness::Usage;
 use serde_json::{Value, json};
@@ -179,6 +182,8 @@ pub(crate) async fn supervise(
     let mut current: Option<WorkItem> = None;
     // The attached driver's turn that is running, if it is one.
     let mut current_turn: Option<u64> = None;
+    let asks = Asks::default();
+    let mut cancelling = false;
     let mut lines = Lines::default();
     let mut usage = Usage::default();
     let mut replayed = 0u32;
@@ -226,6 +231,11 @@ pub(crate) async fn supervise(
                         idle_at = idle.map(|i| Instant::now() + i);
                     }
                 }
+                Incoming::Notification { method: m, params } if m == method::CANCEL_REQUEST => {
+                    if let Some(id) = params.get("requestId") {
+                        asks.withdraw(&d, id);
+                    }
+                }
                 Incoming::Notification { method: m, .. } => {
                     log::debug!("agent {}: ignoring {m}", s.name)
                 }
@@ -235,7 +245,15 @@ pub(crate) async fn supervise(
                     params,
                 } if m == method::REQUEST_PERMISSION => {
                     lines.flush(&d, &s);
-                    permission(&d, &s, &peer, id, params, current.as_ref());
+                    permission(&d, &s, &peer, &asks, id, params, current.as_ref());
+                }
+                Incoming::Request {
+                    id,
+                    method: m,
+                    params,
+                } if m == method::ELICITATION_CREATE => {
+                    lines.flush(&d, &s);
+                    elicitation(&d, &s, &peer, &asks, id, params, current.as_ref());
                 }
                 Incoming::Request { id, method: m, .. } => {
                     // No fs or terminal capabilities were offered.
@@ -296,7 +314,6 @@ pub(crate) async fn supervise(
                 prompt_rx = None;
                 drain!();
                 lines.flush(&d, &s);
-                usage.turns += 1;
                 let stop_reason = match r {
                     Ok(v) => match crate::acp::decode::<acp::PromptResponse>(method::SESSION_PROMPT, v) {
                         Ok(p) => word(&p.stop_reason),
@@ -307,6 +324,28 @@ pub(crate) async fn supervise(
                         "error".into()
                     }
                 };
+                // A plan rejected with changes: the revision goes on in the
+                // same turn, so the room or editor that asked gets its result
+                // and its decisions.
+                let revision = asks.lock().revision.take();
+                let cancelled = std::mem::take(&mut cancelling);
+                if let Some(text) = revision
+                    && !cancelled
+                    && stop_reason != "error"
+                    && reason.is_none()
+                    && let Phase::Ready { sid } = &phase
+                {
+                    let log = |l: &str| session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, l);
+                    log(crate::ask::REVISING);
+                    log(&format!("> {text}"));
+                    // Only the owner can ask for changes.
+                    crate::transcript::prompt(&d, &s.name, s.session, &text, Origin::Owner, None);
+                    crate::attach::record_prompt(&d, &s.name, s.session, None, &[], &text);
+                    let req = acp::PromptRequest::new(sid.clone(), vec![acp::ContentBlock::Text(acp::TextContent::new(text))]);
+                    prompt_rx = Some(peer.request(method::SESSION_PROMPT, &req));
+                    continue;
+                }
+                usage.turns += 1;
                 session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, &format!("-- turn ended: {stop_reason}"));
                 d.emit(Event::SessionTurnEnded {
                     name: s.name.clone(),
@@ -352,6 +391,7 @@ pub(crate) async fn supervise(
                 Ctl::Cancel => {
                     if prompt_rx.is_some() && let Phase::Ready { sid } = &phase {
                         session_log(&d, &s.name, Some(s.session), OutputStream::Daemon, "-- cancelling the turn");
+                        cancelling = true;
                         peer.notify(method::SESSION_CANCEL, &acp::CancelNotification::new(sid.clone()));
                         decisions::cancel_session(&d, &s.name, s.session, "cancel");
                     }
@@ -371,6 +411,7 @@ pub(crate) async fn supervise(
         }
     };
     lines.flush(&d, &s);
+    asks.lock().ended = true;
     decisions::cancel_session(&d, &s.name, s.session, "session-ended");
     // Output still in the pipe.
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -690,7 +731,7 @@ fn publish(d: &Arc<Daemon>, s: &Start, busy: bool, queued: usize, usage: &Usage)
     });
 }
 
-fn word<T: serde::Serialize>(v: &T) -> String {
+pub(crate) fn word<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
@@ -828,11 +869,67 @@ fn render(
     None
 }
 
+/// Questions and plans of one session, shared with the tasks waiting on them.
+#[derive(Clone, Default)]
+struct Asks(Arc<Mutex<AsksInner>>);
+
+#[derive(Default)]
+struct AsksInner {
+    /// Harness request id -> the decision it waits on (empty between two
+    /// questions of a form). A withdrawn request is not in it.
+    open: HashMap<String, String>,
+    /// The prompt that revises a plan once the harness ends this one.
+    revision: Option<String>,
+    ended: bool,
+}
+
+impl Asks {
+    fn lock(&self) -> MutexGuard<'_, AsksInner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn open(&self, id: &Value) {
+        self.lock().open.insert(id.to_string(), String::new());
+    }
+
+    /// Queue a decision for harness request `id`. None: the session ended
+    /// or the harness withdrew the request.
+    fn ask(
+        &self,
+        d: &Arc<Daemon>,
+        id: &Value,
+        decision: Decision,
+        deny: Option<String>,
+        policy: &DecisionPolicy,
+    ) -> Option<oneshot::Receiver<DecisionAnswer>> {
+        // Under the lock, so a session ending now cancels it too.
+        let mut g = self.lock();
+        if g.ended || !g.open.contains_key(&id.to_string()) {
+            return None;
+        }
+        let (dec, rx) = decisions::ask(d, decision, deny, policy);
+        g.open.insert(id.to_string(), dec);
+        Some(rx)
+    }
+
+    fn withdraw(&self, d: &Arc<Daemon>, id: &Value) {
+        let dec = self.lock().open.remove(&id.to_string());
+        if let Some(dec) = dec {
+            decisions::withdraw(d, &dec);
+        }
+    }
+
+    fn close(&self, id: &Value) {
+        self.lock().open.remove(&id.to_string());
+    }
+}
+
 /// Turn an ACP permission request into a decision; answer when it settles.
 fn permission(
     d: &Arc<Daemon>,
     s: &Start,
     peer: &Arc<Peer>,
+    asks: &Asks,
     id: Value,
     params: Value,
     item: Option<&WorkItem>,
@@ -844,6 +941,9 @@ fn permission(
             return;
         }
     };
+    if let Some(plan) = crate::ask::plan_of(&req) {
+        return plan_decision(d, s, peer, asks, id, (req, plan), item);
+    }
     let kind_of = |o: &acp::PermissionOption| word(&o.kind);
     let deny = ["reject_once", "reject_always"].iter().find_map(|k| {
         req.options
@@ -907,6 +1007,174 @@ fn permission(
         };
         let resp = acp::RequestPermissionResponse::new(outcome);
         peer.respond(id, serde_json::to_value(resp).unwrap_or_default());
+    });
+}
+
+fn context_of(item: Option<&WorkItem>, detail: Option<String>, extra: Value) -> DecisionContext {
+    DecisionContext {
+        room: item.and_then(|w| w.room.clone()),
+        requested_by: item.and_then(|w| w.requested_by.clone()),
+        detail,
+        extra,
+    }
+}
+
+/// A plan the harness proposes: a plan decision; the answer picks the
+/// harness option, and changes go to the session as its next prompt.
+fn plan_decision(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Arc<Peer>,
+    asks: &Asks,
+    id: Value,
+    (req, plan): (acp::RequestPermissionRequest, String),
+    item: Option<&WorkItem>,
+) {
+    let (yes, no) = crate::ask::plan_answers(&req, s.permissions);
+    let decision = Decision {
+        id: String::new(),
+        agent: s.name.clone(),
+        session: Some(s.session),
+        kind: DecisionKind::Plan,
+        prompt: "Approve this plan?".into(),
+        options: crate::ask::plan_options(),
+        recommended: None,
+        allow_text: true,
+        context: context_of(
+            item,
+            Some(plan),
+            json!({
+                "item": item.map(|w| w.id.clone()),
+                "harness": s.harness,
+                "tool_call_id": req.tool_call.tool_call_id.0.to_string(),
+                "harness_options": {"yes": yes, "no": no},
+                "acp_tool_call": serde_json::to_value(&req.tool_call).unwrap_or_default(),
+            }),
+        ),
+        asked_at: 0,
+        deadline: None,
+    };
+    asks.open(&id);
+    let Some(rx) = asks.ask(
+        d,
+        &id,
+        decision,
+        Some(cortadis_daemon_protocol::decision::plan::NO.into()),
+        &s.decisions,
+    ) else {
+        return;
+    };
+    let (peer, asks) = (peer.clone(), asks.clone());
+    tokio::spawn(async move {
+        let verdict = rx.await.ok().and_then(|a| crate::ask::plan_verdict(&a));
+        let (outcome, changes) = match verdict {
+            Some(Ok(())) => (Some(yes), None),
+            Some(Err(changes)) => (Some(no), changes),
+            None => (None, None),
+        };
+        let outcome = match outcome {
+            Some(opt) if !opt.is_empty() => {
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(opt))
+            }
+            _ => acp::RequestPermissionOutcome::Cancelled,
+        };
+        asks.close(&id);
+        if let Some(text) = changes {
+            // The harness stops planning on a reject. Set before it hears
+            // so, for the supervisor to send when the prompt returns.
+            asks.lock().revision = Some(format!("Revise the plan: {text}"));
+        }
+        let resp = acp::RequestPermissionResponse::new(outcome);
+        peer.respond(id, serde_json::to_value(resp).unwrap_or_default());
+    });
+}
+
+/// A harness question (form elicitation): one decision per question, in
+/// order; the form is answered once all are, or cancelled.
+fn elicitation(
+    d: &Arc<Daemon>,
+    s: &Start,
+    peer: &Arc<Peer>,
+    asks: &Asks,
+    id: Value,
+    params: Value,
+    item: Option<&WorkItem>,
+) {
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("");
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let questions = match params.get("requestedSchema") {
+        Some(schema) if mode == "form" => crate::ask::questions(&message, schema),
+        _ => Vec::new(),
+    };
+    if questions.is_empty() {
+        // URL mode (never advertised) or a form with nothing to ask.
+        session_log(
+            d,
+            &s.name,
+            Some(s.session),
+            OutputStream::Daemon,
+            &format!("-- declined a {mode} elicitation with nothing to ask: {message}"),
+        );
+        peer.respond(id, json!({"action": "decline"}));
+        return;
+    }
+    let tool_call_id = params
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let total = questions.len();
+    let (d, peer, asks, policy) = (d.clone(), peer.clone(), asks.clone(), s.decisions.clone());
+    let base = Decision {
+        id: String::new(),
+        agent: s.name.clone(),
+        session: Some(s.session),
+        kind: DecisionKind::Question,
+        prompt: String::new(),
+        options: Vec::new(),
+        recommended: None,
+        allow_text: false,
+        context: context_of(
+            item,
+            None,
+            json!({
+                "item": item.map(|w| w.id.clone()),
+                "harness": s.harness,
+                "tool_call_id": tool_call_id,
+            }),
+        ),
+        asked_at: 0,
+        deadline: None,
+    };
+    asks.open(&id);
+    tokio::spawn(async move {
+        let mut content = serde_json::Map::new();
+        for (i, q) in questions.iter().enumerate() {
+            let mut dec = base.clone();
+            dec.prompt = q.prompt.clone();
+            dec.options = q.options();
+            dec.recommended = q.recommended_id();
+            dec.allow_text = q.allow_text();
+            dec.context.detail =
+                (message.trim() != q.prompt && !message.trim().is_empty()).then(|| message.clone());
+            if total > 1 {
+                dec.context.extra["question"] = json!({"index": i + 1, "of": total});
+            }
+            let answered = match asks.ask(&d, &id, dec, None, &policy) {
+                Some(rx) => rx.await.is_ok_and(|a| q.fill(&a, &mut content)),
+                None => false,
+            };
+            if !answered {
+                asks.close(&id);
+                peer.respond(id, json!({"action": "cancel"}));
+                return;
+            }
+        }
+        asks.close(&id);
+        peer.respond(id, json!({"action": "accept", "content": content}));
     });
 }
 

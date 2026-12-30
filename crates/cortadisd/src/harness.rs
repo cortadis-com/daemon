@@ -544,14 +544,21 @@ async fn probe_acp(
 }
 
 /// What the daemon sends as an ACP client: no file system or terminal
-/// capabilities (the harness does its own, inside the sandbox).
+/// capabilities (the harness does its own, inside the sandbox); form
+/// elicitation, so harness questions (Claude Code's AskUserQuestion, which
+/// its shim disables otherwise; Codex's `request_user_input`) become
+/// decisions.
 pub fn initialize_request() -> agent_client_protocol_schema::v1::InitializeRequest {
     use agent_client_protocol_schema::ProtocolVersion;
     use agent_client_protocol_schema::v1 as acp;
-    acp::InitializeRequest::new(ProtocolVersion::V1).client_info(acp::Implementation::new(
-        cortadis_daemon_protocol::FLAVOR.daemon_bin,
-        env!("CARGO_PKG_VERSION"),
-    ))
+    acp::InitializeRequest::new(ProtocolVersion::V1)
+        .client_capabilities(acp::ClientCapabilities::new().elicitation(
+            acp::ElicitationCapabilities::new().form(acp::ElicitationFormCapabilities::new()),
+        ))
+        .client_info(acp::Implementation::new(
+            cortadis_daemon_protocol::FLAVOR.daemon_bin,
+            env!("CARGO_PKG_VERSION"),
+        ))
 }
 
 #[cfg(test)]

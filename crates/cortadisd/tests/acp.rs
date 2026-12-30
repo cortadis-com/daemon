@@ -1,7 +1,8 @@
 #![cfg(unix)]
 //! Sessions over ACP against the fake agent (crates/fake-acp-agent): prompt,
 //! streaming, permission requests answered, timed out and cancelled,
-//! cancel, resume, version drift, and harness.list. No model calls.
+//! questions and plans answered, timed out and cancelled, cancel, resume,
+//! version drift, and harness.list. No model calls.
 
 mod common;
 
@@ -359,6 +360,291 @@ fn cancel_turn_and_waiting_permission() {
     // The session keeps going after a cancel.
     prompt(&mut c, "a", "again");
     output(&mut ev, OutputStream::Agent, "echo: again");
+}
+
+fn next_decision(ev: &mut Client) -> cortadis_daemon_protocol::decision::Decision {
+    wait_event(ev, |e| match e {
+        Event::DecisionRequested { decision } => Some(decision.clone()),
+        _ => None,
+    })
+}
+
+fn answer_with(
+    c: &mut Client,
+    id: &str,
+    option: Option<&str>,
+    text: Option<&str>,
+) -> Result<
+    cortadis_daemon_protocol::decision::DecisionAnswer,
+    cortadis_daemon_protocol::client::ClientError,
+> {
+    c.call::<DecisionAnswer>(&DecisionAnswerParams {
+        id: id.into(),
+        option: option.map(Into::into),
+        text: text.map(Into::into),
+        via: "cli".into(),
+    })
+}
+
+#[test]
+fn question_answered_from_the_cli_by_option_and_by_text() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+
+    // AskUserQuestion as claude-agent-acp sends it.
+    run_with(&mut c, "a", Some("ask"), false);
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Question);
+    assert_eq!(dec.prompt, "Which database should we use?");
+    let labels: Vec<(&str, &str)> = dec
+        .options
+        .iter()
+        .map(|o| (o.id.as_str(), o.label.as_str()))
+        .collect();
+    assert_eq!(labels, [("1", "Postgres (Recommended)"), ("2", "SQLite")]);
+    assert_eq!(dec.options[1].description.as_deref(), Some("One file"));
+    assert_eq!(dec.recommended.as_deref(), Some("1"));
+    assert!(dec.allow_text);
+    assert_eq!(
+        answer(&mut c, &dec.id, "3").unwrap_err().code(),
+        Some(codes::INVALID_PARAMS)
+    );
+    answer(&mut c, &dec.id, "2").unwrap();
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"question_0":"SQLite"}"#,
+    );
+    assert_eq!(turn_ended(&mut ev).0, "end_turn");
+    let e = answer(&mut c, &dec.id, "1").unwrap_err();
+    assert!(
+        e.to_string().contains("already decided by owner via cli"),
+        "{e}"
+    );
+
+    // The same question answered in the user's own words.
+    prompt(&mut c, "a", "ask");
+    let dec = next_decision(&mut ev);
+    answer_with(&mut c, &dec.id, None, Some("MySQL")).unwrap();
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"question_0_custom":"MySQL"}"#,
+    );
+
+    // A free-text question as codex-acp sends request_user_input.
+    prompt(&mut c, "a", "ask-text");
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.prompt, "What should the service be called?");
+    assert!(dec.options.is_empty() && dec.allow_text);
+    assert_eq!(
+        dec.context.detail.as_deref(),
+        Some("Codex needs your input to continue.")
+    );
+    answer_with(&mut c, &dec.id, None, Some("billing")).unwrap();
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"name":"billing"}"#,
+    );
+
+    // The log has the question and its answer.
+    let lines = c
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: false,
+            tail: None,
+        })
+        .unwrap()
+        .lines;
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == &format!("decision {}: \"billing\" by owner via cli", dec.id)),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn questions_time_out_to_the_recommended_option_or_cancel() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    let mut s = spec(&d, "a");
+    s.decisions = DecisionPolicy {
+        timeout_secs: 1,
+        on_timeout: OnTimeout::Recommended,
+    };
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
+    run_with(&mut c, "a", Some("ask"), false);
+    let a = wait_event(&mut ev, |e| match e {
+        Event::DecisionResolved { answer, .. } => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!((a.by.as_str(), a.option.as_deref()), ("timeout", Some("1")));
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"question_0":"Postgres (Recommended)"}"#,
+    );
+
+    // No recommended option: cancelled.
+    prompt(&mut c, "a", "ask-text");
+    let a = wait_event(&mut ev, |e| match e {
+        Event::DecisionResolved { answer, .. } => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!((a.by.as_str(), a.option.as_deref()), ("timeout", None));
+    output(&mut ev, OutputStream::Agent, "answer: cancel null");
+
+    // A plan times out to no (deny by default).
+    let mut ev = subscribe(&d, "b");
+    let mut s = spec(&d, "b");
+    s.decisions.timeout_secs = 1;
+    assert_eq!(s.decisions.on_timeout, OnTimeout::Deny);
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
+    run_with(&mut c, "b", Some("propose"), false);
+    let a = wait_event(&mut ev, |e| match e {
+        Event::DecisionResolved { answer, .. } => Some(answer.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        (a.by.as_str(), a.option.as_deref()),
+        ("timeout", Some("no"))
+    );
+    output(&mut ev, OutputStream::Agent, "plan: reject");
+    assert_eq!(turn_ended(&mut ev).0, "cancelled");
+}
+
+#[test]
+fn plan_approved_and_changed_from_the_cli() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    run_with(&mut c, "a", Some("propose"), false);
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Plan);
+    assert_eq!(
+        dec.context.detail.as_deref(),
+        Some("1. Add a cache\n2. Test it")
+    );
+    let ids: Vec<&str> = dec.options.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(ids, ["yes", "no", "changes"]);
+    assert!(dec.allow_text);
+    // permissions ask: the approve option that keeps edits asking.
+    answer(&mut c, &dec.id, "yes").unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: exit-plan-default");
+    assert_eq!(turn_ended(&mut ev).0, "end_turn");
+
+    // Changes: rejected, and the changes are the next prompt of the same turn.
+    prompt(&mut c, "a", "propose");
+    let dec = next_decision(&mut ev);
+    for (o, t) in [(Some("changes"), None), (None, Some("  "))] {
+        assert_eq!(
+            answer_with(&mut c, &dec.id, o, t).unwrap_err().code(),
+            Some(codes::INVALID_PARAMS)
+        );
+    }
+    answer_with(&mut c, &dec.id, Some("changes"), Some("use Redis")).unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: reject");
+    output(&mut ev, OutputStream::Daemon, "-- revising the plan");
+    output(&mut ev, OutputStream::Agent, "revising: use Redis");
+    assert_eq!(turn_ended(&mut ev).0, "end_turn");
+}
+
+#[test]
+fn codex_questions_and_plans_round_trip() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+
+    // Two questions in one form, asked in order.
+    run_with(&mut c, "a", Some("ask-codex"), false);
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.prompt, "Where to deploy?");
+    assert_eq!(dec.options.len(), 2);
+    assert_eq!(dec.recommended.as_deref(), Some("1"));
+    assert_eq!(dec.context.extra["question"]["of"], 2);
+    answer_with(&mut c, &dec.id, None, Some("canary")).unwrap();
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.prompt, "Which size?");
+    assert!(!dec.allow_text);
+    answer(&mut c, &dec.id, "2").unwrap();
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"env":"None of the above","env_note":"canary","size":"Large"}"#,
+    );
+
+    // A question the harness withdraws leaves the queue.
+    prompt(&mut c, "a", "ask-withdraw");
+    output(&mut ev, OutputStream::Agent, "answer: cancel null");
+    assert!(
+        c.call::<DecisionList>(&Default::default())
+            .unwrap()
+            .is_empty()
+    );
+
+    prompt(&mut c, "a", "propose-codex");
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Plan);
+    answer(&mut c, &dec.id, "yes").unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: implement_plan");
+    prompt(&mut c, "a", "propose-codex");
+    let dec = next_decision(&mut ev);
+    answer_with(&mut c, &dec.id, None, Some("again")).unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: revise_plan");
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Plan);
+    answer(&mut c, &dec.id, "no").unwrap();
+    assert_eq!(turn_ended(&mut ev).0, "cancelled");
+}
+
+#[test]
+fn cancel_settles_a_waiting_question() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    run_with(&mut c, "a", Some("ask"), false);
+    let dec = next_decision(&mut ev);
+    c.call::<AgentCancel>(&NameParams { name: "a".into() })
+        .unwrap();
+    assert_eq!(turn_ended(&mut ev).0, "cancelled");
+    assert!(
+        answer(&mut c, &dec.id, "1")
+            .unwrap_err()
+            .to_string()
+            .contains("already decided by cancel")
+    );
 }
 
 #[test]

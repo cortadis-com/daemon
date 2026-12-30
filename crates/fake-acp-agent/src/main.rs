@@ -15,6 +15,23 @@
 //! - `mode`: says the session's permission mode.
 //! - `slow`: runs until `session/cancel`, then stops with `cancelled`.
 //! - `tool`, `plan`: a tool call, or a plan.
+//! - `ask`: asks one question as claude-agent-acp sends AskUserQuestion
+//!   (`elicitation/create`, a `question_0` choice field and a
+//!   `question_0_custom` free-text field), then says `answer: <action>
+//!   <content>`. Without form elicitation from the client, says so.
+//! - `ask-text`: a free-text question as codex-acp sends
+//!   `request_user_input` without choices.
+//! - `ask-codex`: two questions as codex-acp sends `request_user_input`: one
+//!   that takes an own answer (with "None of the above" and a note field) and
+//!   one that takes only its choices.
+//! - `ask-withdraw`: asks, then withdraws the request (`$/cancel_request`).
+//! - `propose-codex`: proposes a plan as codex-acp does (`implement_plan`,
+//!   `revise_plan`; the plan in `rawInput` only).
+//! - `propose`: proposes a plan as claude-agent-acp sends ExitPlanMode (a
+//!   `switch_mode` tool call with `rawInput.plan`, options `exit-plan-*` and
+//!   `reject`), then says `plan: <option>`; a reject stops the turn as
+//!   `cancelled`, as Claude Code does. A prompt starting `Revise the plan:`
+//!   says `revising: <rest>`, or proposes again when the rest is `again`.
 //! - `env`: says `FOO=$FOO`.
 //! - `history`: says how many earlier prompts the session has seen.
 //! - `mcp <method>`: calls the session's first MCP server (HTTP or stdio)
@@ -63,6 +80,8 @@ struct Agent {
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     modes: Mutex<HashMap<String, String>>,
     state: PathBuf,
+    /// The client advertised form elicitation.
+    forms: AtomicBool,
 }
 
 const MODES: &[(&str, &str)] = &[
@@ -191,7 +210,10 @@ impl Agent {
 
     fn turn(&self, session: &str, text: &str, cancel: &AtomicBool) -> &'static str {
         let mut history = self.history(session).unwrap_or_default();
-        let word = text.split_whitespace().next().unwrap_or("");
+        let word = match text.strip_prefix("Revise the plan:") {
+            Some(rest) if rest.trim() == "again" => "propose",
+            _ => text.split_whitespace().next().unwrap_or(""),
+        };
         let reply: String = match word {
             "crash" => {
                 eprintln!("crashing");
@@ -277,6 +299,138 @@ impl Agent {
                 "planned".into()
             }
             "mode" => format!("mode: {}", self.mode(session)),
+            "ask" | "ask-text" | "ask-codex" | "ask-withdraw"
+                if !self.forms.load(Ordering::Relaxed) =>
+            {
+                "ask: the client has no form elicitation".into()
+            }
+            "ask" | "ask-text" | "ask-codex" | "ask-withdraw" => {
+                let req = if word == "ask-codex" {
+                    json!({
+                        "mode": "form",
+                        "sessionId": session,
+                        "toolCallId": "q3",
+                        "message": "Codex needs your input to continue.",
+                        "requestedSchema": {"type": "object", "properties": {
+                            "env": {"type": "string", "title": "Where to deploy?", "description": "Environment",
+                                "oneOf": [
+                                    {"const": "Staging (Recommended)", "title": "Staging (Recommended)"},
+                                    {"const": "Prod", "title": "Prod"},
+                                    {"const": "None of the above", "title": "None of the above", "description": "Provide a different answer in the note field."},
+                                ],
+                                "_meta": {"codex": {"isOther": true, "isSecret": false}}},
+                            "env_note": {"type": "string", "title": "Additional answer or note",
+                                "_meta": {"codex": {"questionId": "env", "role": "user_note", "isSecret": false}}},
+                            "size": {"type": "string", "title": "Which size?", "description": "Size",
+                                "oneOf": [{"const": "Small", "title": "Small"}, {"const": "Large", "title": "Large"}],
+                                "_meta": {"codex": {"isOther": false, "isSecret": false}}},
+                        }, "required": ["env", "size"]},
+                        "_meta": {"codex": {"autoResolutionMs": null}},
+                    })
+                } else if word != "ask-text" {
+                    json!({
+                        "mode": "form",
+                        "sessionId": session,
+                        "toolCallId": "q1",
+                        "message": "Which database should we use?",
+                        "requestedSchema": {"type": "object", "properties": {
+                            "question_0": {"type": "string", "title": "Database", "oneOf": [
+                                {"const": "Postgres (Recommended)", "title": "Postgres (Recommended)", "description": "Scales"},
+                                {"const": "SQLite", "title": "SQLite", "description": "One file"},
+                            ]},
+                            "question_0_custom": {"type": "string", "title": "Other", "description": "Type your own answer, or add a note to the option you chose above (optional)."},
+                        }},
+                    })
+                } else {
+                    json!({
+                        "mode": "form",
+                        "sessionId": session,
+                        "toolCallId": "q2",
+                        "message": "Codex needs your input to continue.",
+                        "requestedSchema": {"type": "object", "properties": {
+                            "name": {"type": "string", "title": "What should the service be called?", "_meta": {"codex": {"isOther": false, "isSecret": false}}},
+                        }, "required": ["name"]},
+                    })
+                };
+                // The request must parse as an ACP elicitation.
+                serde_json::from_value::<acp::CreateElicitationRequest>(req.clone())
+                    .expect("an ACP elicitation request");
+                let answer = if word == "ask-withdraw" {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = channel();
+                    self.pending.lock().unwrap().insert(id, tx);
+                    self.send(json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": req}));
+                    std::thread::sleep(Duration::from_millis(200));
+                    self.send(json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": id}}));
+                    rx.recv().ok()
+                } else {
+                    self.request("elicitation/create", req, cancel)
+                };
+                let result = answer.and_then(|v| v.get("result").cloned());
+                let parsed = result
+                    .clone()
+                    .and_then(|r| serde_json::from_value::<acp::CreateElicitationResponse>(r).ok());
+                match (parsed, result) {
+                    (Some(_), Some(r)) => {
+                        if r["action"] == "cancel" && cancel.load(Ordering::Relaxed) {
+                            return "cancelled";
+                        }
+                        let content = r.get("content").cloned().unwrap_or(Value::Null);
+                        format!("answer: {} {content}", r["action"].as_str().unwrap_or("?"))
+                    }
+                    (_, r) => format!("answer: not an elicitation response: {r:?}"),
+                }
+            }
+            "propose" | "propose-codex" => {
+                let plan = "1. Add a cache\n2. Test it";
+                self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "p1", "title": "Approve Plan", "kind": "switch_mode", "status": "pending", "rawInput": {"plan": plan}}));
+                let codex = json!({
+                    "sessionId": session,
+                    "toolCall": {"toolCallId": "plan-review:1", "title": "Implement this plan?", "kind": "switch_mode", "status": "pending", "rawInput": {"plan": plan}},
+                    "options": [
+                        {"optionId": "implement_plan", "name": "Yes, implement this plan", "kind": "allow_once"},
+                        {"optionId": "revise_plan", "name": "No, and tell Codex what to do differently", "kind": "reject_once"},
+                    ],
+                });
+                let claude = json!({
+                        "sessionId": session,
+                        "toolCall": {"toolCallId": "p1", "title": "Ready to code?", "kind": "switch_mode", "rawInput": {"plan": plan},
+                            "content": [{"type": "content", "content": {"type": "text", "text": plan}}]},
+                        "options": [
+                            {"optionId": "exit-plan-auto", "name": "Yes, and use auto mode", "kind": "allow_always"},
+                            {"optionId": "exit-plan-bypass", "name": "Yes, and bypass permissions", "kind": "allow_always"},
+                            {"optionId": "exit-plan-default", "name": "Yes, manually approve edits", "kind": "allow_once"},
+                            {"optionId": "reject", "name": "No, keep planning", "kind": "reject_once"},
+                        ],
+                });
+                let req = if word == "propose" { claude } else { codex };
+                let answer = self.request("session/request_permission", req, cancel);
+                let parsed = answer.as_ref().and_then(|v| v.get("result")).and_then(|r| {
+                    serde_json::from_value::<acp::RequestPermissionResponse>(r.clone()).ok()
+                });
+                match parsed.map(|p| p.outcome) {
+                    Some(acp::RequestPermissionOutcome::Selected(s)) => {
+                        let id = s.option_id.0.to_string();
+                        self.say(session, &format!("plan: {id}"));
+                        if id == "revise_plan" {
+                            history.push((text.to_string(), format!("plan: {id}")));
+                            self.save(session, &history);
+                            return "end_turn";
+                        }
+                        if id == "reject" {
+                            history.push((text.to_string(), format!("plan: {id}")));
+                            self.save(session, &history);
+                            return "cancelled";
+                        }
+                        format!("building with {id}")
+                    }
+                    _ => return "cancelled",
+                }
+            }
+            "Revise" => format!(
+                "revising: {}",
+                text.strip_prefix("Revise the plan:").unwrap_or(text).trim()
+            ),
             "permission" | "edit" => {
                 let (title, kind, input) = if word == "edit" {
                     (
@@ -371,6 +525,7 @@ fn main() {
         cancels: Mutex::new(HashMap::new()),
         modes: Mutex::new(HashMap::new()),
         state,
+        forms: AtomicBool::new(false),
     });
     eprintln!(
         "fake agent ready in {} agent={} session={}",
@@ -406,6 +561,12 @@ fn main() {
                 let req: acp::InitializeRequest =
                     serde_json::from_value(params).expect("initialize params");
                 eprintln!("client {:?}", req.client_info.map(|i| i.name));
+                let forms = req
+                    .client_capabilities
+                    .elicitation
+                    .as_ref()
+                    .is_some_and(|e| e.supports_form());
+                agent.forms.store(forms, Ordering::Relaxed);
                 let protocol: u64 = env_or("FAKE_ACP_PROTOCOL", "1").parse().unwrap_or(1);
                 let mut caps = json!({
                     "loadSession": std::env::var_os("FAKE_ACP_NO_LOAD").is_none(),

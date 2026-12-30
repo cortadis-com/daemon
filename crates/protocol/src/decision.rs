@@ -9,6 +9,18 @@
 //! ACP permission requests become [`DecisionKind::Permission`] decisions
 //! whose options are the harness's permission options (`allow_once`,
 //! `reject_once`, ...; the kind is in each option's `description`).
+//!
+//! A harness question (ACP `elicitation/create` in form mode: Claude Code's
+//! AskUserQuestion, Codex's `request_user_input`) becomes one
+//! [`DecisionKind::Question`] decision per question: options `1`, `2`, ...
+//! labelled as the harness labels them, the recommended one, and
+//! `allow_text` when the question takes an answer in the user's own words.
+//!
+//! A plan the harness proposes for approval (Claude Code's ExitPlanMode,
+//! Codex's plan review; both ACP permission requests of kind `switch_mode`
+//! carrying the plan) becomes a [`DecisionKind::Plan`] decision with the
+//! options in [`plan`] and the plan text in `context.detail`; free text is
+//! the changes to make (option `changes`, or text alone).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +36,18 @@ pub enum DecisionKind {
     Plan,
     /// A request from outside the owner's orgs needs approval first.
     Trust,
+}
+
+/// Option ids of a [`DecisionKind::Plan`] decision.
+pub mod plan {
+    /// Approve the plan; the agent starts on it.
+    pub const YES: &str = "yes";
+    /// Reject it; the agent keeps planning.
+    pub const NO: &str = "no";
+    /// Reject it with the changes to make (the answer's `text`, required);
+    /// the agent gets them as its next prompt, in the same turn, and revises
+    /// the plan.
+    pub const CHANGES: &str = "changes";
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

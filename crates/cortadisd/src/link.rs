@@ -26,9 +26,11 @@
 //! person speaks (mentions still arrive; the server's leads gate and budget
 //! stay the outer limit).
 //! Session to room: the request is accepted, the room sees the agent's working
-//! status while it runs, each permission prompt becomes an approval card, and
-//! the turn's end posts a short done line with where the session lives. The
-//! transcript stays on this machine.
+//! status while it runs, each decision becomes a card there (a permission or
+//! plan: an approval block, approve or deny; a plan's changes: a reply to the
+//! card; a question: a poll with its options, or a reply in the owner's own
+//! words), and the turn's end posts a short done line with where the session
+//! lives. The transcript stays on this machine.
 //!
 //! Exactly once: each request is marked `delivered` to the server and kept in
 //! `state/link.json` (no secrets there), and every room is subscribed from the
@@ -44,7 +46,7 @@ use std::time::Duration;
 
 use cortadis_daemon_protocol::FLAVOR;
 use cortadis_daemon_protocol::agent::{AgentInfo, CortadisAgent, Listen, Origin};
-use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer};
+use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer, DecisionKind, plan};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use futures_util::{SinkExt, StreamExt};
 use rtp::machine::{self as wire, MachineClientFrame};
@@ -309,9 +311,13 @@ impl Ear {
     }
 }
 
-/// An approval card posted for a daemon decision.
+/// Settled cards kept for late answers.
+const KEEP_SETTLED_CARDS: usize = 256;
+
+/// A card posted for a daemon decision.
 struct Card {
     decision: String,
+    kind: DecisionKind,
     local: String,
     agent: String,
     room: String,
@@ -334,6 +340,9 @@ struct Link {
     /// Card message ID -> card; decision ID -> card message ID.
     cards: HashMap<String, Card>,
     card_of: HashMap<String, String>,
+    /// Cards whose decision is settled, oldest first: kept a while so a late
+    /// answer in the room hears who decided it and from where.
+    settled: VecDeque<String>,
     /// The agent's reply lines since its last tool call in the turn, as the
     /// harness wrote them (blank lines, indentation and fences included).
     replies: HashMap<String, Vec<String>>,
@@ -376,6 +385,7 @@ pub fn spawn(d: &Arc<Daemon>) -> Option<tokio::task::JoinHandle<()>> {
         items: HashMap::new(),
         cards: HashMap::new(),
         card_of: HashMap::new(),
+        settled: VecDeque::new(),
         replies: HashMap::new(),
         typed: HashMap::new(),
         ears: HashMap::new(),
@@ -1282,8 +1292,22 @@ impl Link {
         if kind == "action" {
             let target = str_of(&m, "correlation_id").to_string();
             if self.cards.contains_key(&target) {
-                self.on_card_answer(&target, &m).await;
+                self.on_card_answer(&target, &m, origin).await;
             }
+            return;
+        }
+        // A reply to this agent's plan or question card: the plan's changes,
+        // the question's answer. While it waits only the owner's counts;
+        // afterwards others' replies are ordinary messages.
+        let target = str_of(&m, "correlation_id").to_string();
+        if kind == "text"
+            && self.cards.get(&target).is_some_and(|c| {
+                c.agent == agent
+                    && matches!(c.kind, DecisionKind::Plan | DecisionKind::Question)
+                    && (origin == Some(Origin::Owner) || self.card_of.contains_key(&c.decision))
+            })
+        {
+            self.on_card_answer(&target, &m, origin).await;
             return;
         }
         let mentions: Vec<&str> = m
@@ -1576,15 +1600,27 @@ impl Link {
         }
     }
 
-    /// Someone approved or denied a card in the room: settle the decision.
-    async fn on_card_answer(&mut self, card_id: &str, m: &Value) {
+    /// Someone answered a card in the room (approve, deny, vote, or a reply):
+    /// settle the decision. The server lets only the owner or a moderator
+    /// decide an approval; votes and replies count from the owner only.
+    async fn on_card_answer(&mut self, card_id: &str, m: &Value, origin: Option<Origin>) {
         let Some(card) = self.cards.get(card_id) else {
             return;
         };
+        let kind = str_of(m, "type");
         let action = m
             .pointer("/body/action")
             .and_then(Value::as_str)
             .unwrap_or("");
+        let reply = m
+            .pointer("/body/text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        if action != "approve" && action != "deny" && origin != Some(Origin::Owner) {
+            return;
+        }
         let pending = self
             .d
             .decisions
@@ -1598,26 +1634,73 @@ impl Link {
             .get(&card.local)
             .and_then(|l| l.names.get(&card.room).cloned())
             .unwrap_or_else(|| card.room.clone());
-        let (agent, room) = (card.agent.clone(), card.room.clone());
+        let (agent, room, dkind) = (card.agent.clone(), card.room.clone(), card.kind);
         let decision_id = card.decision.clone();
-        let Some(pending) = pending else {
-            self.post_text(&agent, &room, "That approval was already decided.", None)
-                .await;
-            return;
+        let (option, text) = match (kind, action) {
+            ("action", "approve" | "deny") => match dkind {
+                DecisionKind::Plan => (
+                    Some(
+                        if action == "approve" {
+                            plan::YES
+                        } else {
+                            plan::NO
+                        }
+                        .to_string(),
+                    ),
+                    None,
+                ),
+                _ => (
+                    pending.as_ref().and_then(|p| pick(p, action == "approve")),
+                    None,
+                ),
+            },
+            ("action", "vote") if dkind == DecisionKind::Question => {
+                let option = str_of(&m["body"], "option_id");
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| !p.options.iter().any(|o| o.id == option))
+                {
+                    return;
+                }
+                (Some(option.to_string()), None)
+            }
+            ("text", _) if reply.is_some() => match (dkind, &pending, reply) {
+                (DecisionKind::Plan, _, reply) => (Some(plan::CHANGES.to_string()), reply),
+                (DecisionKind::Question, Some(p), Some(r)) if !p.allow_text => {
+                    let Some(o) = named_option(p, &r) else {
+                        let ids: Vec<&str> = p.options.iter().map(|o| o.id.as_str()).collect();
+                        let msg = format!(
+                            "{decision_id} takes one of its options: {}.",
+                            ids.join(", ")
+                        );
+                        self.post_text(&agent, &room, &msg, None).await;
+                        return;
+                    };
+                    (Some(o), None)
+                }
+                (DecisionKind::Question, Some(p), Some(r)) if !pollable(p) => {
+                    match named_option(p, &r) {
+                        Some(o) => (Some(o), None),
+                        None => (None, Some(r)),
+                    }
+                }
+                (DecisionKind::Question, _, reply) => (None, reply),
+                _ => return,
+            },
+            _ => return,
         };
-        let option = pick(&pending, action == "approve");
         let answer = DecisionAnswer {
             option,
-            text: None,
+            text,
             by: if by.is_empty() { "room".into() } else { by },
             via: format!("room:#{room_name}"),
             at: now_unix(),
         };
+        // Settled already (here, elsewhere, or timed out): the room hears by
+        // whom and from where.
         if let Err(e) = decisions::resolve(&self.d, &decision_id, answer) {
             self.post_text(&agent, &room, &e.message, None).await;
         }
-        self.cards.remove(card_id);
-        self.card_of.remove(&decision_id);
     }
 
     // Daemon events.
@@ -1701,6 +1784,11 @@ impl Link {
                 OutputStream::Daemon if is_pass_line(&line) => {
                     self.passed.insert(name);
                 }
+                // The turn goes on with a revised plan; its reply is the one.
+                OutputStream::Daemon if line == crate::ask::REVISING => {
+                    self.replies.remove(&name);
+                    self.passed.remove(&name);
+                }
                 _ => {}
             },
             Event::SessionTurnEnded {
@@ -1748,13 +1836,24 @@ impl Link {
             Event::DecisionRequested { decision } => self.card(decision).await,
             Event::DecisionResolved { id, answer, .. } => {
                 if let Some(card_id) = self.card_of.remove(&id) {
-                    let card = self.cards.remove(&card_id);
-                    if let Some(card) = card
+                    self.settled.push_back(card_id.clone());
+                    while self.settled.len() > KEEP_SETTLED_CARDS {
+                        if let Some(old) = self.settled.pop_front() {
+                            self.cards.remove(&old);
+                        }
+                    }
+                    if let Some(card) = self.cards.get(&card_id)
                         && !answer.via.starts_with("room:")
                     {
-                        let what = answer.option.clone().unwrap_or_else(|| "cancelled".into());
+                        let (agent, room) = (card.agent.clone(), card.room.clone());
+                        let what = match (&answer.option, &answer.text) {
+                            (Some(o), Some(t)) => format!("{o} ({t:?})"),
+                            (Some(o), None) => o.clone(),
+                            (None, Some(t)) => format!("{t:?}"),
+                            (None, None) => "cancelled".into(),
+                        };
                         let msg = format!("Decided via {} by {}: {what}.", answer.via, answer.by);
-                        self.post_text(&card.agent, &card.room, &msg, None).await;
+                        self.post_text(&agent, &room, &msg, None).await;
                     }
                 }
             }
@@ -1785,7 +1884,9 @@ impl Link {
         .await;
     }
 
-    /// A permission prompt during room work becomes an approval card there.
+    /// A decision during room work becomes a card there: an approval block
+    /// for a permission or plan, a poll for a question with options, a text
+    /// for a free-text question.
     async fn card(&mut self, decision: Decision) {
         let Some(item) = decision.context.extra.get("item").and_then(Value::as_str) else {
             return;
@@ -1794,18 +1895,38 @@ impl Link {
             return;
         };
         let (agent, room, local) = (it.agent.clone(), it.room.clone(), it.local.clone());
-        let command = decision
-            .context
-            .detail
-            .clone()
-            .unwrap_or_else(|| decision.prompt.clone());
-        let draft = json!({
-            "type": "block",
-            "body": {
+        let at = format!("({local} on {})", self.machine_name);
+        let body = match decision.kind {
+            DecisionKind::Plan => json!({
                 "block": "approval",
-                "command": truncate(&command, 1000),
-                "body": format!("{} ({} on {})", decision.prompt, local, self.machine_name),
-            },
+                "command": truncate(decision.context.detail.as_deref().unwrap_or(""), MAX_REPLY),
+                "body": format!(
+                    "{} Approve to go ahead, deny to keep planning, or reply to this card with what to change. {at}",
+                    decision.prompt
+                ),
+            }),
+            DecisionKind::Question => question_card(&decision, &at),
+            _ => {
+                let command = decision
+                    .context
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| decision.prompt.clone());
+                json!({
+                    "block": "approval",
+                    "command": truncate(&command, 1000),
+                    "body": format!("{} {at}", decision.prompt),
+                })
+            }
+        };
+        let ty = if body.get("block").is_some() {
+            "block"
+        } else {
+            "text"
+        };
+        let draft = json!({
+            "type": ty,
+            "body": body,
             "client_id": format!("decision:{}", decision.id),
         });
         match self.post(&agent, &room, draft).await {
@@ -1815,13 +1936,14 @@ impl Link {
                     id,
                     Card {
                         decision: decision.id,
+                        kind: decision.kind,
                         local,
                         agent,
                         room,
                     },
                 );
             }
-            Err(e) => log::warn!("cortadis link: posting an approval card: {e}"),
+            Err(e) => log::warn!("cortadis link: posting a decision card: {e}"),
         }
     }
 
@@ -2121,6 +2243,75 @@ pub fn note_pass(d: &Daemon, local: &str, room: &str) {
 
 /// The harness option for a room answer: allow_once first, then any allow;
 /// reject_once first, then any reject.
+/// What a poll block holds: characters per text, and how many options.
+const POLL_TEXT: usize = 200;
+const POLL_OPTIONS: std::ops::RangeInclusive<usize> = 2..=20;
+
+fn pollable(d: &Decision) -> bool {
+    POLL_OPTIONS.contains(&d.options.len())
+}
+
+/// The option a reply names, by id or label.
+fn named_option(d: &Decision, reply: &str) -> Option<String> {
+    let r = reply.trim().trim_end_matches('.').to_lowercase();
+    d.options
+        .iter()
+        .find(|o| o.id.to_lowercase() == r || o.label.trim().to_lowercase() == r)
+        .map(|o| o.id.clone())
+}
+
+/// A question's card body: a poll, or a text listing the options when a
+/// poll cannot hold them.
+fn question_card(d: &Decision, at: &str) -> Value {
+    let label = |o: &cortadis_daemon_protocol::decision::DecisionOption| {
+        let l = if o.label.trim().is_empty() {
+            &o.id
+        } else {
+            &o.label
+        };
+        if d.recommended.as_deref() == Some(o.id.as_str())
+            && !l.to_ascii_lowercase().contains("recommended")
+        {
+            format!("{l} (recommended)")
+        } else {
+            l.clone()
+        }
+    };
+    if pollable(d) {
+        let hint = if d.allow_text {
+            " (or reply in your own words)"
+        } else {
+            ""
+        };
+        let q = truncate(&d.prompt, POLL_TEXT - hint.len());
+        return json!({
+            "block": "poll",
+            "question": format!("{q}{hint}"),
+            "options": d.options.iter().map(|o| {
+                json!({"id": o.id, "label": truncate(&label(o), POLL_TEXT)})
+            }).collect::<Vec<_>>(),
+        });
+    }
+    if d.options.is_empty() {
+        return json!({"text": format!("{} Reply to this message to answer. {at}", d.prompt)});
+    }
+    let list: Vec<String> = d
+        .options
+        .iter()
+        .map(|o| format!("{}: {}", o.id, label(o)))
+        .collect();
+    let how = if d.allow_text {
+        "an option or your own words"
+    } else {
+        "an option"
+    };
+    json!({"text": format!(
+        "{}\n{}\nReply to this message with {how}. {at}",
+        d.prompt,
+        list.join("\n")
+    )})
+}
+
 fn pick(d: &Decision, approve: bool) -> Option<String> {
     let kinds: &[&str] = if approve {
         &["allow_once", "allow_always"]
@@ -2142,6 +2333,40 @@ fn pick(d: &Decision, approve: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_cards_fit_the_message_format() {
+        let mut d: Decision = serde_json::from_value(json!({
+            "id": "dec-1", "agent": "a", "kind": "question", "asked_at": 0,
+            "prompt": "why ".repeat(100), "allow_text": true, "recommended": "2",
+        }))
+        .unwrap();
+        for n in [0, 1, 2, 20, 21] {
+            d.options = (1..=n)
+                .map(|i| cortadis_daemon_protocol::decision::DecisionOption {
+                    id: i.to_string(),
+                    label: if i == 1 {
+                        String::new()
+                    } else {
+                        "x".repeat(300)
+                    },
+                    description: None,
+                })
+                .collect();
+            let body = question_card(&d, "(a on m)");
+            let poll = body.get("block").is_some();
+            assert_eq!(poll, (2..=20).contains(&n));
+            if poll {
+                assert!(str_of(&body, "question").ends_with("(or reply in your own words)"));
+            }
+            let ty = if poll { "block" } else { "text" };
+            let draft: rtp::MessageDraft =
+                serde_json::from_value(json!({"type": ty, "body": body})).unwrap();
+            draft.validate().unwrap();
+        }
+        assert_eq!(named_option(&d, "3.").as_deref(), Some("3"));
+        assert_eq!(named_option(&d, "other"), None);
+    }
 
     #[test]
     fn sockets_follow_the_api() {
