@@ -2208,15 +2208,26 @@ fn a_permission_card_keeps_the_command_out_of_its_body() {
     let req = request(&shared.lock().unwrap(), "permission to clean the build");
     push(&shared, request_frame(&agent, &req));
     let (card, draft) = next_card(&shared, 0);
+    let workdir = info(&d, "rev").spec.dir;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cwd = match std::path::Path::new(&workdir).strip_prefix(&home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => workdir.clone(),
+    };
     assert_eq!(
         draft["body"],
         json!({
             "block": "approval",
             "command": "rm -rf build",
             "body": "Run a command on ada-mbp",
+            "action": "Run a command",
+            "kind": "execute",
+            "agent": "rev",
+            "machine": "ada-mbp",
+            "cwd": cwd,
         })
     );
-    // The real server refuses fields its approval block does not know.
     serde_json::from_value::<rtp::MessageDraft>(draft)
         .unwrap()
         .validate()

@@ -2015,7 +2015,7 @@ impl Link {
                     .map(|i| i.session.map_or(i.spec.dir, |s| s.workdir))
                     .unwrap_or_default();
                 let home = std::env::var("HOME").unwrap_or_default();
-                approval_card(&decision, &self.machine_name, &workdir, &home)
+                approval_card(&decision, &local, &self.machine_name, &workdir, &home)
             }
         };
         let ty = if body.get("block").is_some() {
@@ -2348,16 +2348,44 @@ pub fn note_pass(d: &Daemon, local: &str, room: &str) {
     );
 }
 
-/// A permission's card: the full command, and a short line saying what it
-/// does and where. rtp's approval block refuses fields it does not know, so
-/// that line is the only place for the action.
-fn approval_card(d: &Decision, machine: &str, workdir: &str, home: &str) -> Value {
+/// A permission's card: the full command, a short line saying what it does
+/// and where, and structured fields for clients that read them directly.
+fn approval_card(d: &Decision, agent: &str, machine: &str, workdir: &str, home: &str) -> Value {
+    let action = action_of(d, workdir, home);
     let command = d.context.detail.as_deref().unwrap_or(&d.prompt);
     json!({
         "block": "approval",
         "command": truncate(command, 1000),
-        "body": format!("{} on {machine}", action_of(d, workdir, home)),
+        "body": format!("{action} on {machine}"),
+        "action": action,
+        "kind": kind_of(d),
+        "agent": agent,
+        "machine": machine,
+        "cwd": show_workdir(workdir, home),
     })
+}
+
+fn kind_of(d: &Decision) -> &'static str {
+    match str_of(&d.context.extra, "tool_kind") {
+        "execute" => "execute",
+        "edit" | "delete" | "move" => "edit",
+        "fetch" => "fetch",
+        _ => "other",
+    }
+}
+
+fn show_workdir(workdir: &str, home: &str) -> String {
+    if workdir.is_empty() {
+        return String::new();
+    }
+    if home.is_empty() {
+        return workdir.to_string();
+    }
+    match std::path::Path::new(workdir).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => workdir.to_string(),
+    }
 }
 
 const MAX_ACTION: usize = 60;
@@ -2389,7 +2417,7 @@ fn action_of(d: &Decision, workdir: &str, home: &str) -> String {
             format!("{verb} {path} and {more} more")
         };
     }
-    let title = one_line(str_of(call, "title"));
+    let title = collapse_ws(str_of(call, "title"));
     let title = title.trim_end_matches(['?', '.', ' ']);
     if title.is_empty() {
         return "Run a tool".into();
@@ -2397,7 +2425,7 @@ fn action_of(d: &Decision, workdir: &str, home: &str) -> String {
     truncate(title, MAX_ACTION)
 }
 
-fn one_line(s: &str) -> String {
+fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -2407,7 +2435,7 @@ fn paths_of(call: &Value) -> Vec<String> {
     let listed = |key: &str, diff: bool| {
         let mut out: Vec<String> = Vec::new();
         for c in call[key].as_array().into_iter().flatten() {
-            let p = one_line(str_of(c, "path"));
+            let p = collapse_ws(str_of(c, "path"));
             if (!diff || c["type"] == "diff") && !p.is_empty() && !out.contains(&p) {
                 out.push(p);
             }
@@ -2422,7 +2450,7 @@ fn paths_of(call: &Value) -> Vec<String> {
         paths.extend(
             ["file_path", "notebook_path", "filePath", "path"]
                 .iter()
-                .map(|k| one_line(str_of(&call["rawInput"], k)))
+                .map(|k| collapse_ws(str_of(&call["rawInput"], k)))
                 .find(|p| !p.is_empty()),
         );
     }
@@ -2591,51 +2619,75 @@ mod tests {
                 "context": {"detail": "rm -rf build", "extra": {"tool_kind": kind, "acp_tool_call": call}},
             }))
             .unwrap();
-            let card = approval_card(&d, "m", "/h/ada/w", "/h/ada");
+            let card = approval_card(&d, "a", "m", "/h/ada/w", "/h/ada");
             assert_eq!(card["command"], "rm -rf build");
+            assert_eq!(card["agent"], "a");
+            assert_eq!(card["machine"], "m");
+            assert_eq!(card["cwd"], "~/w");
+            let action = card["action"].as_str().unwrap();
+            assert_eq!(card["body"], format!("{action} on m"));
             let draft: rtp::MessageDraft =
                 serde_json::from_value(json!({"type": "block", "body": card})).unwrap();
             draft.validate().unwrap();
-            str_of(&card, "body").to_string()
+            (
+                str_of(&card, "body").to_string(),
+                card["kind"].as_str().unwrap().to_string(),
+            )
         };
         let at = |p: &str| json!({"locations": [{"path": p}]});
-        assert_eq!(body(json!("execute"), json!({})), "Run a command on m");
-        assert_eq!(body(json!("fetch"), json!({})), "Fetch a web page on m");
+        let (line, kind) = body(json!("execute"), json!({}));
         assert_eq!(
-            body(json!("edit"), at("/h/ada/w/src/a.rs")),
-            "Edit src/a.rs on m"
+            (line.as_str(), kind.as_str()),
+            ("Run a command on m", "execute")
         );
-        assert_eq!(body(json!("read"), at("/h/ada/.rc")), "Read ~/.rc on m");
-        assert_eq!(body(json!("read"), at("/h/adam/x")), "Read /h/adam/x on m");
+        let (line, kind) = body(json!("fetch"), json!({}));
         assert_eq!(
-            body(
-                json!("delete"),
-                json!({"content": [{"type": "diff", "path": "/etc/x"}]})
-            ),
-            "Delete /etc/x on m"
+            (line.as_str(), kind.as_str()),
+            ("Fetch a web page on m", "fetch")
+        );
+        let (line, kind) = body(json!("edit"), at("/h/ada/w/src/a.rs"));
+        assert_eq!(
+            (line.as_str(), kind.as_str()),
+            ("Edit src/a.rs on m", "edit")
+        );
+        assert_eq!(body(json!("read"), at("/h/ada/.rc")).0, "Read ~/.rc on m");
+        assert_eq!(
+            body(json!("read"), at("/h/adam/x")).0,
+            "Read /h/adam/x on m"
+        );
+        assert_eq!(body(json!("read"), at("/h/ada/.rc")).1, "other");
+        let (line, kind) = body(
+            json!("delete"),
+            json!({"content": [{"type": "diff", "path": "/etc/x"}]}),
         );
         assert_eq!(
-            body(json!("move"), json!({"rawInput": {"file_path": "a"}})),
-            "Move a on m"
+            (line.as_str(), kind.as_str()),
+            ("Delete /etc/x on m", "edit")
         );
+        let (line, kind) = body(json!("move"), json!({"rawInput": {"file_path": "a"}}));
+        assert_eq!((line.as_str(), kind.as_str()), ("Move a on m", "edit"));
         assert_eq!(
             body(
                 json!("edit"),
                 json!({"locations": [{"path": "a"}, {"path": "b"}]})
-            ),
+            )
+            .0,
             "Edit a and 1 more on m"
         );
-        let long = body(json!("edit"), at(&format!("/{}/a.rs", "d".repeat(100))));
+        let long = body(json!("edit"), at(&format!("/{}/a.rs", "d".repeat(100)))).0;
         assert!(long.starts_with("Edit ...") && long.ends_with("/a.rs on m"));
 
         let titled = |t: &str| json!({"title": t});
         assert_eq!(
-            body(json!("other"), titled("Use\nLinear?")),
+            body(json!("other"), titled("Use\nLinear?")).0,
             "Use Linear on m"
         );
-        assert_eq!(body(json!("edit"), titled("Edit files")), "Edit files on m");
-        assert_eq!(body(Value::Null, json!({})), "Run a tool on m");
-        let long = body(json!("search"), titled(&"x".repeat(200)));
+        assert_eq!(
+            body(json!("edit"), titled("Edit files")).0,
+            "Edit files on m"
+        );
+        assert_eq!(body(Value::Null, json!({})).0, "Run a tool on m");
+        let long = body(json!("search"), titled(&"x".repeat(200))).0;
         assert_eq!(long.chars().count(), MAX_ACTION + " on m".len());
     }
 
