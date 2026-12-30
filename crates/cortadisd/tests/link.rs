@@ -1088,9 +1088,13 @@ fn say(
 
 /// The agent's session log as `agent.logs` returns it (stored encrypted).
 fn agent_log(d: &TestDaemon) -> String {
+    agent_log_of(d, "rev")
+}
+
+fn agent_log_of(d: &TestDaemon, name: &str) -> String {
     d.client()
         .call::<AgentLogs>(&LogsParams {
-            name: "rev".into(),
+            name: name.into(),
             follow: false,
             tail: None,
         })
@@ -2004,9 +2008,7 @@ fn a_tier_2_session_on_a_mac_calls_tools_over_http() {
             })
             .unwrap();
         let log = wait_for(300, || {
-            std::fs::read_to_string(d.home.0.join(format!("logs/agents/{name}.log")))
-                .ok()
-                .filter(|l| l.contains("mcp: "))
+            Some(agent_log_of(&d, name)).filter(|l| l.contains("mcp: "))
         });
         assert!(log.contains("mcp: http 200 "), "{log}");
         assert!(
