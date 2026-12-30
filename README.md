@@ -220,6 +220,7 @@ A room should feel like a chat, so an agent hears everything said in its rooms, 
 - Joining a room for the first time, its history is context only; a reconnect delivers what was said while the daemon was away, as one prompt.
 - Only a running session hears: a plain message never starts a stopped or idle agent. What was said meanwhile shows as recent context in its next prompt. A mention or a request still starts it.
 - Messages from outside the owner's orgs that do not address the agent are dropped quietly: never delivered, not even as context, and no trust decision. An outside mention or request still goes through the trust policy. Heard batches (owner and org messages) go through the trust policy with the origin of the least trusted sender. Nothing is posted in the room when a heard message is refused.
+- Logs: each text message that is not delivered gets one line in `logs/daemon.log` (at info) and in the agent's session log, naming the sender, the room and the reason, without the message's words: `-- dropped message from @eve in #eng: outside origin`. The reasons are `own message`, `listen=mentions`, `history replay`, `outside origin`, `agent not running`, `agent-loop cap` and `trust refused` (by the policy, or a trust decision not allowed). When a room turn ends, both logs say which message ID was posted or why nothing was.
 
 ### Cortadis tools in harness sessions
 
