@@ -73,7 +73,8 @@ struct Fake {
     alone: bool,
     /// Message IDs the fake handed out for posts, in order.
     posted: Vec<String>,
-    /// (sender handle, words) replayed before `subscribed`.
+    /// (sender handle, words) replayed in #ops before its `subscribed`.
+    /// Joining #ops may resubscribe #eng first, which must not take it.
     history: Vec<(String, String)>,
 }
 
@@ -413,7 +414,12 @@ fn answer(shared: &Shared, machine: &MachineId, v: Value) -> Vec<Value> {
         "subscribe" => {
             let id = agent.unwrap();
             let mut out = Vec::new();
-            for (handle, words) in std::mem::take(&mut f.history) {
+            let history = if frame["room"] == f.ops.as_str() {
+                std::mem::take(&mut f.history)
+            } else {
+                Vec::new()
+            };
+            for (handle, words) in history {
                 f.seq += 1;
                 let mut ev = wire::scope(
                     json!({"op": "event", "message": {
