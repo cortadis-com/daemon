@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use cortadis_daemon_protocol::agent::{DecisionPolicy, OnTimeout};
-use cortadis_daemon_protocol::decision::{Decision, DecisionAnswer, DecisionAnswerParams};
+use cortadis_daemon_protocol::decision::{
+    Decision, DecisionAnswer, DecisionAnswerParams, DecisionKind, plan,
+};
 use cortadis_daemon_protocol::events::{Event, OutputStream};
 use cortadis_daemon_protocol::rpc::{RpcError, codes};
 use tokio::sync::oneshot;
@@ -146,6 +148,22 @@ pub fn answer(d: &Arc<Daemon>, p: DecisionAnswerParams) -> Result<DecisionAnswer
                             "give an option or text",
                         ));
                     }
+                    (None, Some(t)) if t.trim().is_empty() => {
+                        return Err(RpcError::new(
+                            codes::INVALID_PARAMS,
+                            "the text is empty; give an option or text",
+                        ));
+                    }
+                    (Some(o), t)
+                        if dec.kind == DecisionKind::Plan
+                            && o == plan::CHANGES
+                            && t.as_deref().is_none_or(|t| t.trim().is_empty()) =>
+                    {
+                        return Err(RpcError::new(
+                            codes::INVALID_PARAMS,
+                            format!("{}: {o} needs text saying what to change", p.id),
+                        ));
+                    }
                     _ => {}
                 }
             }
@@ -233,6 +251,21 @@ fn timed_out(d: &Arc<Daemon>, id: &str, on_timeout: OnTimeout) {
             option,
             text: None,
             by: "timeout".into(),
+            via: "daemon".into(),
+            at: now_unix(),
+        },
+    );
+}
+
+/// The harness withdrew the request behind decision `id`.
+pub fn withdraw(d: &Arc<Daemon>, id: &str) {
+    let _ = resolve(
+        d,
+        id,
+        DecisionAnswer {
+            option: None,
+            text: None,
+            by: "harness".into(),
             via: "daemon".into(),
             at: now_unix(),
         },

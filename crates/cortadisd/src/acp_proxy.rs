@@ -35,7 +35,7 @@
 //!   takes text, a free-text field (`text`; a plan's changes). A client
 //!   without it gets them as `session/request_permission` with the options
 //!   (no text: a plan's `changes` and free-text questions are left to the
-//!   other paths).
+//!   other paths, and the thread is told about the latter).
 //! - `session/cancel`: `agent.cancel`.
 //!
 //! Each ACP session has its own daemon connection, so closing it (or the
@@ -1034,10 +1034,32 @@ impl Proxy {
                 })
                 .collect();
             if options.is_empty() {
+                if decision.kind == DecisionKind::Question {
+                    self.say(
+                        sid,
+                        &format!(
+                            "{} asks: {}\nThis editor cannot show a text answer. Answer with `{} decide {} --text \"...\"`.",
+                            decision.agent, decision.prompt, FLAVOR.cli_bin, decision.id
+                        ),
+                    );
+                }
                 return;
             }
             let tool_call = match decision.context.extra.get("acp_tool_call") {
-                Some(v) if v.get("toolCallId").is_some() => v.clone(),
+                Some(v) if v.get("toolCallId").is_some() => {
+                    let mut v = v.clone();
+                    // Codex sends the plan in rawInput only.
+                    if decision.kind == DecisionKind::Plan
+                        && v.get("content")
+                            .and_then(Value::as_array)
+                            .is_none_or(|c| c.is_empty())
+                        && let Some(plan) = &decision.context.detail
+                    {
+                        v["content"] =
+                            json!([{"type": "content", "content": {"type": "text", "text": plan}}]);
+                    }
+                    v
+                }
                 _ => json!({
                     "toolCallId": decision.id,
                     "title": decision.prompt,
@@ -1110,6 +1132,9 @@ impl Proxy {
         .await;
         if let Err(e) = res {
             eprintln!("decision {decision}: {}", e.message);
+            if form.is_some() {
+                self.say(sid, &format!("That answer was not taken: {}.", e.message));
+            }
         }
     }
 }
@@ -1219,6 +1244,11 @@ fn form_answer(kind: DecisionKind, v: &Value) -> Option<(Option<String>, Option<
     if kind == DecisionKind::Plan && text.is_some() && option.as_deref() != Some(plan::YES) {
         option = Some(plan::CHANGES.into());
     }
+    // The form offers text instead of an option, and may come back with the
+    // prefilled recommended one beside it.
+    if kind == DecisionKind::Question && text.is_some() {
+        option = None;
+    }
     (option.is_some() || text.is_some()).then_some((option, text))
 }
 
@@ -1320,6 +1350,11 @@ mod tests {
         assert_eq!(
             form_answer(DecisionKind::Plan, &json!({"action": "decline"})),
             None
+        );
+        let v = json!({"action": "accept", "content": {"answer": "1", "text": "mine"}});
+        assert_eq!(
+            form_answer(DecisionKind::Question, &v),
+            Some((None, Some("mine".into())))
         );
         assert_eq!(
             form_answer(

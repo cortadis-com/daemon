@@ -555,13 +555,73 @@ fn plan_approved_and_changed_from_the_cli() {
     output(&mut ev, OutputStream::Agent, "plan: exit-plan-default");
     assert_eq!(turn_ended(&mut ev).0, "end_turn");
 
-    // Changes: rejected, and the changes are the next prompt.
+    // Changes: rejected, and the changes are the next prompt of the same turn.
     prompt(&mut c, "a", "propose");
     let dec = next_decision(&mut ev);
+    for (o, t) in [(Some("changes"), None), (None, Some("  "))] {
+        assert_eq!(
+            answer_with(&mut c, &dec.id, o, t).unwrap_err().code(),
+            Some(codes::INVALID_PARAMS)
+        );
+    }
     answer_with(&mut c, &dec.id, Some("changes"), Some("use Redis")).unwrap();
     output(&mut ev, OutputStream::Agent, "plan: reject");
-    assert_eq!(turn_ended(&mut ev).0, "cancelled");
+    output(&mut ev, OutputStream::Daemon, "-- revising the plan");
     output(&mut ev, OutputStream::Agent, "revising: use Redis");
+    assert_eq!(turn_ended(&mut ev).0, "end_turn");
+}
+
+#[test]
+fn codex_questions_and_plans_round_trip() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = subscribe(&d, "a");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+
+    // Two questions in one form, asked in order.
+    run_with(&mut c, "a", Some("ask-codex"), false);
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.prompt, "Where to deploy?");
+    assert_eq!(dec.options.len(), 2);
+    assert_eq!(dec.recommended.as_deref(), Some("1"));
+    assert_eq!(dec.context.extra["question"]["of"], 2);
+    answer_with(&mut c, &dec.id, None, Some("canary")).unwrap();
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.prompt, "Which size?");
+    assert!(!dec.allow_text);
+    answer(&mut c, &dec.id, "2").unwrap();
+    output(
+        &mut ev,
+        OutputStream::Agent,
+        r#"answer: accept {"env":"None of the above","env_note":"canary","size":"Large"}"#,
+    );
+
+    // A question the harness withdraws leaves the queue.
+    prompt(&mut c, "a", "ask-withdraw");
+    output(&mut ev, OutputStream::Agent, "answer: cancel null");
+    assert!(
+        c.call::<DecisionList>(&Default::default())
+            .unwrap()
+            .is_empty()
+    );
+
+    prompt(&mut c, "a", "propose-codex");
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Plan);
+    answer(&mut c, &dec.id, "yes").unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: implement_plan");
+    prompt(&mut c, "a", "propose-codex");
+    let dec = next_decision(&mut ev);
+    answer_with(&mut c, &dec.id, None, Some("again")).unwrap();
+    output(&mut ev, OutputStream::Agent, "plan: revise_plan");
+    let dec = next_decision(&mut ev);
+    assert_eq!(dec.kind, DecisionKind::Plan);
+    answer(&mut c, &dec.id, "no").unwrap();
+    assert_eq!(turn_ended(&mut ev).0, "cancelled");
 }
 
 #[test]

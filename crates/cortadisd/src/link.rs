@@ -1296,9 +1296,17 @@ impl Link {
             }
             return;
         }
-        // A reply to a card: a plan's changes, a question's answer in words.
+        // A reply to this agent's plan or question card: the plan's changes,
+        // the question's answer. While it waits only the owner's counts;
+        // afterwards others' replies are ordinary messages.
         let target = str_of(&m, "correlation_id").to_string();
-        if kind == "text" && self.cards.contains_key(&target) {
+        if kind == "text"
+            && self.cards.get(&target).is_some_and(|c| {
+                c.agent == agent
+                    && matches!(c.kind, DecisionKind::Plan | DecisionKind::Question)
+                    && (origin == Some(Origin::Owner) || self.card_of.contains_key(&c.decision))
+            })
+        {
             self.on_card_answer(&target, &m, origin).await;
             return;
         }
@@ -1646,17 +1654,37 @@ impl Link {
                     None,
                 ),
             },
-            ("action", "vote") => (
-                m.pointer("/body/option_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                None,
-            ),
-            ("text", _) if reply.is_some() => match dkind {
-                DecisionKind::Plan => (Some(plan::CHANGES.to_string()), reply),
-                DecisionKind::Question if pending.as_ref().is_none_or(|p| p.allow_text) => {
-                    (None, reply)
+            ("action", "vote") if dkind == DecisionKind::Question => {
+                let option = str_of(&m["body"], "option_id");
+                if pending
+                    .as_ref()
+                    .is_some_and(|p| !p.options.iter().any(|o| o.id == option))
+                {
+                    return;
                 }
+                (Some(option.to_string()), None)
+            }
+            ("text", _) if reply.is_some() => match (dkind, &pending, reply) {
+                (DecisionKind::Plan, _, reply) => (Some(plan::CHANGES.to_string()), reply),
+                (DecisionKind::Question, Some(p), Some(r)) if !p.allow_text => {
+                    let Some(o) = named_option(p, &r) else {
+                        let ids: Vec<&str> = p.options.iter().map(|o| o.id.as_str()).collect();
+                        let msg = format!(
+                            "{decision_id} takes one of its options: {}.",
+                            ids.join(", ")
+                        );
+                        self.post_text(&agent, &room, &msg, None).await;
+                        return;
+                    };
+                    (Some(o), None)
+                }
+                (DecisionKind::Question, Some(p), Some(r)) if !pollable(p) => {
+                    match named_option(p, &r) {
+                        Some(o) => (Some(o), None),
+                        None => (None, Some(r)),
+                    }
+                }
+                (DecisionKind::Question, _, reply) => (None, reply),
                 _ => return,
             },
             _ => return,
@@ -1755,6 +1783,11 @@ impl Link {
                 // must not count as a pass for the next turn.
                 OutputStream::Daemon if is_pass_line(&line) => {
                     self.passed.insert(name);
+                }
+                // The turn goes on with a revised plan; its reply is the one.
+                OutputStream::Daemon if line == crate::ask::REVISING => {
+                    self.replies.remove(&name);
+                    self.passed.remove(&name);
                 }
                 _ => {}
             },
@@ -1866,35 +1899,13 @@ impl Link {
         let body = match decision.kind {
             DecisionKind::Plan => json!({
                 "block": "approval",
-                "command": truncate(decision.context.detail.as_deref().unwrap_or(""), 1000),
+                "command": truncate(decision.context.detail.as_deref().unwrap_or(""), MAX_REPLY),
                 "body": format!(
                     "{} Approve to go ahead, deny to keep planning, or reply to this card with what to change. {at}",
                     decision.prompt
                 ),
             }),
-            DecisionKind::Question if !decision.options.is_empty() => {
-                let mut q = decision.prompt.clone();
-                if decision.allow_text {
-                    q.push_str(" (or reply in your own words)");
-                }
-                json!({
-                    "block": "poll",
-                    "question": truncate(&q, 1000),
-                    "options": decision.options.iter().map(|o| {
-                        let label = if decision.recommended.as_deref() == Some(o.id.as_str())
-                            && !o.label.to_ascii_lowercase().contains("recommended")
-                        {
-                            format!("{} (recommended)", o.label)
-                        } else {
-                            o.label.clone()
-                        };
-                        json!({"id": o.id, "label": label})
-                    }).collect::<Vec<_>>(),
-                })
-            }
-            DecisionKind::Question => json!({
-                "text": format!("{} Reply to this message to answer. {at}", decision.prompt),
-            }),
+            DecisionKind::Question => question_card(&decision, &at),
             _ => {
                 let command = decision
                     .context
@@ -2232,6 +2243,75 @@ pub fn note_pass(d: &Daemon, local: &str, room: &str) {
 
 /// The harness option for a room answer: allow_once first, then any allow;
 /// reject_once first, then any reject.
+/// What a poll block holds: characters per text, and how many options.
+const POLL_TEXT: usize = 200;
+const POLL_OPTIONS: std::ops::RangeInclusive<usize> = 2..=20;
+
+fn pollable(d: &Decision) -> bool {
+    POLL_OPTIONS.contains(&d.options.len())
+}
+
+/// The option a reply names, by id or label.
+fn named_option(d: &Decision, reply: &str) -> Option<String> {
+    let r = reply.trim().trim_end_matches('.').to_lowercase();
+    d.options
+        .iter()
+        .find(|o| o.id.to_lowercase() == r || o.label.trim().to_lowercase() == r)
+        .map(|o| o.id.clone())
+}
+
+/// A question's card body: a poll, or a text listing the options when a
+/// poll cannot hold them.
+fn question_card(d: &Decision, at: &str) -> Value {
+    let label = |o: &cortadis_daemon_protocol::decision::DecisionOption| {
+        let l = if o.label.trim().is_empty() {
+            &o.id
+        } else {
+            &o.label
+        };
+        if d.recommended.as_deref() == Some(o.id.as_str())
+            && !l.to_ascii_lowercase().contains("recommended")
+        {
+            format!("{l} (recommended)")
+        } else {
+            l.clone()
+        }
+    };
+    if pollable(d) {
+        let hint = if d.allow_text {
+            " (or reply in your own words)"
+        } else {
+            ""
+        };
+        let q = truncate(&d.prompt, POLL_TEXT - hint.len());
+        return json!({
+            "block": "poll",
+            "question": format!("{q}{hint}"),
+            "options": d.options.iter().map(|o| {
+                json!({"id": o.id, "label": truncate(&label(o), POLL_TEXT)})
+            }).collect::<Vec<_>>(),
+        });
+    }
+    if d.options.is_empty() {
+        return json!({"text": format!("{} Reply to this message to answer. {at}", d.prompt)});
+    }
+    let list: Vec<String> = d
+        .options
+        .iter()
+        .map(|o| format!("{}: {}", o.id, label(o)))
+        .collect();
+    let how = if d.allow_text {
+        "an option or your own words"
+    } else {
+        "an option"
+    };
+    json!({"text": format!(
+        "{}\n{}\nReply to this message with {how}. {at}",
+        d.prompt,
+        list.join("\n")
+    )})
+}
+
 fn pick(d: &Decision, approve: bool) -> Option<String> {
     let kinds: &[&str] = if approve {
         &["allow_once", "allow_always"]
@@ -2253,6 +2333,40 @@ fn pick(d: &Decision, approve: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn question_cards_fit_the_message_format() {
+        let mut d: Decision = serde_json::from_value(json!({
+            "id": "dec-1", "agent": "a", "kind": "question", "asked_at": 0,
+            "prompt": "why ".repeat(100), "allow_text": true, "recommended": "2",
+        }))
+        .unwrap();
+        for n in [0, 1, 2, 20, 21] {
+            d.options = (1..=n)
+                .map(|i| cortadis_daemon_protocol::decision::DecisionOption {
+                    id: i.to_string(),
+                    label: if i == 1 {
+                        String::new()
+                    } else {
+                        "x".repeat(300)
+                    },
+                    description: None,
+                })
+                .collect();
+            let body = question_card(&d, "(a on m)");
+            let poll = body.get("block").is_some();
+            assert_eq!(poll, (2..=20).contains(&n));
+            if poll {
+                assert!(str_of(&body, "question").ends_with("(or reply in your own words)"));
+            }
+            let ty = if poll { "block" } else { "text" };
+            let draft: rtp::MessageDraft =
+                serde_json::from_value(json!({"type": ty, "body": body})).unwrap();
+            draft.validate().unwrap();
+        }
+        assert_eq!(named_option(&d, "3.").as_deref(), Some("3"));
+        assert_eq!(named_option(&d, "other"), None);
+    }
 
     #[test]
     fn sockets_follow_the_api() {

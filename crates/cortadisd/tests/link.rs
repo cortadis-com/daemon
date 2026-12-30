@@ -2125,10 +2125,21 @@ fn plans_and_questions_are_answered_in_the_room_once() {
     assert!(log.contains("plan: reject"), "{log}");
     assert!(!log.contains("do nothing"), "{log}");
     assert!(log.contains(": changes by @ada via room:#eng"), "{log}");
+    // The revision finishes the request it belongs to.
+    let done = wait_for(30, || {
+        posts(&shared)
+            .into_iter()
+            .find(|p| p.contains("revising: use Redis"))
+    });
+    assert!(
+        done.starts_with("Done: propose a cache\nrevising: use Redis"),
+        "{done}"
+    );
+    assert!(!posts(&shared).iter().any(|p| p.starts_with("Stopped")));
 
     // A question becomes a poll; answered from the CLI first, the room
     // hears it, and a late vote is told who decided.
-    turns_ended(&d, 3);
+    turns_ended(&d, 2);
     let before = post_count(&shared);
     let req = request(&shared.lock().unwrap(), "ask about the database");
     push(&shared, request_frame(&agent, &req));
@@ -2181,7 +2192,7 @@ fn plans_and_questions_are_answered_in_the_room_once() {
     assert!(!log.contains("Postgres (Recommended)\"}"), "{log}");
 
     // A question answered by a reply in the owner's words.
-    turns_ended(&d, 4);
+    turns_ended(&d, 3);
     let before = post_count(&shared);
     let req = request(&shared.lock().unwrap(), "ask about the database");
     push(&shared, request_frame(&agent, &req));
@@ -2197,6 +2208,83 @@ fn plans_and_questions_are_answered_in_the_room_once() {
     wait_for(30, || {
         agent_log(&d)
             .contains(r#"answer: accept {"question_0_custom":"DuckDB"}"#)
+            .then_some(())
+    });
+
+    // A revised plan comes back to the room as a card of its own.
+    turns_ended(&d, 4);
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "propose-codex a cache");
+    push(&shared, request_frame(&agent, &req));
+    let (card, _) = next_card(&shared, before);
+    let before = post_count(&shared);
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "again"}),
+        "owner",
+    );
+    let (card, body) = next_card(&shared, before);
+    assert_eq!(body["body"]["block"], "approval");
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "action",
+        json!({"action": "approve"}),
+        "owner",
+    );
+    wait_for(30, || {
+        posts(&shared)
+            .iter()
+            .any(|p| p.starts_with("Done: propose-codex a cache"))
+            .then_some(())
+    });
+
+    // A vote picks an option; a question without free text takes a reply
+    // that names one.
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "ask-codex about deploying");
+    push(&shared, request_frame(&agent, &req));
+    let (card, _) = next_card(&shared, before);
+    let before = post_count(&shared);
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "action",
+        json!({"action": "vote", "option_id": "2"}),
+        "owner",
+    );
+    let (card, body) = next_card(&shared, before);
+    assert_eq!(body["body"]["question"], "Which size?");
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "huge"}),
+        "owner",
+    );
+    wait_for(30, || {
+        posts(&shared)
+            .iter()
+            .any(|p| p.ends_with("takes one of its options: 1, 2."))
+            .then_some(())
+    });
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "text",
+        json!({"text": "large"}),
+        "owner",
+    );
+    wait_for(30, || {
+        agent_log(&d)
+            .contains(r#"answer: accept {"env":"Prod","size":"Large"}"#)
             .then_some(())
     });
 }

@@ -44,8 +44,9 @@ pub mod plan {
     pub const YES: &str = "yes";
     /// Reject it; the agent keeps planning.
     pub const NO: &str = "no";
-    /// Reject it with the changes to make (the answer's `text`); the agent
-    /// gets them as its next prompt and revises the plan.
+    /// Reject it with the changes to make (the answer's `text`, required);
+    /// the agent gets them as its next prompt, in the same turn, and revises
+    /// the plan.
     pub const CHANGES: &str = "changes";
 }
 

@@ -17,7 +17,7 @@
 //!   plan review (`implement_plan`, `revise_plan`). The decision offers yes,
 //!   no and changes; yes picks the harness option that keeps the agent's
 //!   `permissions`, no and changes pick its reject option, and changes then
-//!   go to the session as its next prompt.
+//!   go to the session as its next prompt, within the same turn.
 
 use agent_client_protocol_schema::v1 as acp;
 use cortadis_daemon_protocol::agent::Permissions;
@@ -38,6 +38,9 @@ pub struct Question {
     pub kind: String,
     /// The field for an answer in the user's own words, beside the choices.
     pub text_key: Option<String>,
+    /// The value the choice field takes beside a free-text answer (Codex's
+    /// "None of the above", which is not offered as a choice).
+    pub other: Option<Value>,
     /// Index into `choices`.
     pub recommended: Option<usize>,
 }
@@ -91,7 +94,7 @@ impl Question {
         if choice.is_none() && text.is_none() {
             return false;
         }
-        if let Some(v) = choice {
+        if let Some(v) = choice.or_else(|| self.other.clone()) {
             let v = if self.multi { json!([v]) } else { v };
             content.insert(self.key.clone(), v);
         }
@@ -109,6 +112,12 @@ impl Question {
         true
     }
 }
+
+/// The choice codex-acp adds to a question that takes an answer of one's own.
+const CODEX_OTHER: &str = "None of the above";
+
+/// The session log line before a plan's changes go to the harness.
+pub const REVISING: &str = "-- revising the plan";
 
 fn typed(kind: &str, t: &str) -> Value {
     match kind {
@@ -210,9 +219,13 @@ pub fn questions(message: &str, schema: &Value) -> Vec<Question> {
             .to_string();
         let title = text(p, "title");
         let desc = text(p, "description");
-        // The question is the longer of title and description (Claude puts
-        // the header in the title, Codex the question).
+        let codex = p.pointer("/_meta/codex").is_some();
+        // Codex puts the question in the title and the header in the
+        // description; Claude Code the other way round. Else the longer one.
+        let claude = props.contains_key(&format!("{k}_custom")) && k.starts_with("question_");
         let mut prompt = match (&title, &desc) {
+            (Some(t), Some(_)) if codex => t.clone(),
+            (Some(_), Some(d)) if claude => d.clone(),
             (Some(t), Some(d)) => {
                 if d.len() > t.len() {
                     d.clone()
@@ -236,6 +249,7 @@ pub fn questions(message: &str, schema: &Value) -> Vec<Question> {
                 multi: false,
                 kind: ty,
                 text_key: None,
+                other: None,
                 recommended: None,
             });
             continue;
@@ -281,12 +295,29 @@ pub fn questions(message: &str, schema: &Value) -> Vec<Question> {
             multi,
             kind: ty,
             text_key: None,
+            other: None,
             recommended,
         });
     }
     for (c, t) in texts {
         if let Some(q) = out.iter_mut().find(|q| q.key == c) {
             q.text_key = Some(t);
+            let codex_other = props
+                .get(&c)
+                .and_then(|p| p.pointer("/_meta/codex/isOther"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if codex_other
+                && q.choices.len() > 1
+                && let Some(i) = q.choices.iter().position(|x| x.value == CODEX_OTHER)
+            {
+                q.other = Some(q.choices.remove(i).value);
+                q.recommended = match q.recommended {
+                    Some(r) if r == i => None,
+                    Some(r) if r > i => Some(r - 1),
+                    r => r,
+                };
+            }
         }
     }
     // One question: the form's message is the question (Claude: the field
@@ -493,13 +524,24 @@ mod tests {
                 "_meta": {"codex": {"isOther": true, "isSecret": false}}},
             "env_note": {"type": "string", "title": "Additional answer or note",
                 "_meta": {"codex": {"questionId": "env", "role": "user_note", "isSecret": false}}},
-            "name": {"type": "string", "title": "What should the service be called?"},
+            "name": {"type": "string", "title": "Name it?", "description": "Service name",
+                "_meta": {"codex": {"isOther": false, "isSecret": false}}},
         }, "required": ["env", "name"]});
         let qs = questions("Codex needs your input to continue.", &schema);
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].prompt, "Which environment should I deploy to?");
         assert_eq!(qs[0].text_key.as_deref(), Some("env_note"));
         assert_eq!(qs[0].recommended, None);
+        // "None of the above" only points at the note field: it goes back
+        // beside a free-text answer.
+        assert_eq!(qs[0].choices.len(), 1);
+        let mut c = Map::new();
+        assert!(qs[0].fill(&answer(None, Some("canary")), &mut c));
+        assert_eq!(
+            Value::Object(c),
+            json!({"env": "None of the above", "env_note": "canary"})
+        );
+        assert_eq!(qs[1].prompt, "Name it?");
         assert!(qs[1].choices.is_empty() && qs[1].allow_text());
         let mut c = Map::new();
         assert!(qs[1].fill(&answer(None, Some("billing")), &mut c));

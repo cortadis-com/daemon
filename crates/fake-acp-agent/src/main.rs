@@ -21,11 +21,17 @@
 //!   <content>`. Without form elicitation from the client, says so.
 //! - `ask-text`: a free-text question as codex-acp sends
 //!   `request_user_input` without choices.
+//! - `ask-codex`: two questions as codex-acp sends `request_user_input`: one
+//!   that takes an own answer (with "None of the above" and a note field) and
+//!   one that takes only its choices.
+//! - `ask-withdraw`: asks, then withdraws the request (`$/cancel_request`).
+//! - `propose-codex`: proposes a plan as codex-acp does (`implement_plan`,
+//!   `revise_plan`; the plan in `rawInput` only).
 //! - `propose`: proposes a plan as claude-agent-acp sends ExitPlanMode (a
 //!   `switch_mode` tool call with `rawInput.plan`, options `exit-plan-*` and
 //!   `reject`), then says `plan: <option>`; a reject stops the turn as
 //!   `cancelled`, as Claude Code does. A prompt starting `Revise the plan:`
-//!   says `revising: <rest>`.
+//!   says `revising: <rest>`, or proposes again when the rest is `again`.
 //! - `env`: says `FOO=$FOO`.
 //! - `history`: says how many earlier prompts the session has seen.
 //! - `mcp <method>`: calls the session's first MCP server (HTTP or stdio)
@@ -204,7 +210,10 @@ impl Agent {
 
     fn turn(&self, session: &str, text: &str, cancel: &AtomicBool) -> &'static str {
         let mut history = self.history(session).unwrap_or_default();
-        let word = text.split_whitespace().next().unwrap_or("");
+        let word = match text.strip_prefix("Revise the plan:") {
+            Some(rest) if rest.trim() == "again" => "propose",
+            _ => text.split_whitespace().next().unwrap_or(""),
+        };
         let reply: String = match word {
             "crash" => {
                 eprintln!("crashing");
@@ -290,11 +299,35 @@ impl Agent {
                 "planned".into()
             }
             "mode" => format!("mode: {}", self.mode(session)),
-            "ask" | "ask-text" if !self.forms.load(Ordering::Relaxed) => {
+            "ask" | "ask-text" | "ask-codex" | "ask-withdraw"
+                if !self.forms.load(Ordering::Relaxed) =>
+            {
                 "ask: the client has no form elicitation".into()
             }
-            "ask" | "ask-text" => {
-                let req = if word == "ask" {
+            "ask" | "ask-text" | "ask-codex" | "ask-withdraw" => {
+                let req = if word == "ask-codex" {
+                    json!({
+                        "mode": "form",
+                        "sessionId": session,
+                        "toolCallId": "q3",
+                        "message": "Codex needs your input to continue.",
+                        "requestedSchema": {"type": "object", "properties": {
+                            "env": {"type": "string", "title": "Where to deploy?", "description": "Environment",
+                                "oneOf": [
+                                    {"const": "Staging (Recommended)", "title": "Staging (Recommended)"},
+                                    {"const": "Prod", "title": "Prod"},
+                                    {"const": "None of the above", "title": "None of the above", "description": "Provide a different answer in the note field."},
+                                ],
+                                "_meta": {"codex": {"isOther": true, "isSecret": false}}},
+                            "env_note": {"type": "string", "title": "Additional answer or note",
+                                "_meta": {"codex": {"questionId": "env", "role": "user_note", "isSecret": false}}},
+                            "size": {"type": "string", "title": "Which size?", "description": "Size",
+                                "oneOf": [{"const": "Small", "title": "Small"}, {"const": "Large", "title": "Large"}],
+                                "_meta": {"codex": {"isOther": false, "isSecret": false}}},
+                        }, "required": ["env", "size"]},
+                        "_meta": {"codex": {"autoResolutionMs": null}},
+                    })
+                } else if word != "ask-text" {
                     json!({
                         "mode": "form",
                         "sessionId": session,
@@ -322,7 +355,17 @@ impl Agent {
                 // The request must parse as an ACP elicitation.
                 serde_json::from_value::<acp::CreateElicitationRequest>(req.clone())
                     .expect("an ACP elicitation request");
-                let answer = self.request("elicitation/create", req, cancel);
+                let answer = if word == "ask-withdraw" {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = channel();
+                    self.pending.lock().unwrap().insert(id, tx);
+                    self.send(json!({"jsonrpc": "2.0", "id": id, "method": "elicitation/create", "params": req}));
+                    std::thread::sleep(Duration::from_millis(200));
+                    self.send(json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": id}}));
+                    rx.recv().ok()
+                } else {
+                    self.request("elicitation/create", req, cancel)
+                };
                 let result = answer.and_then(|v| v.get("result").cloned());
                 let parsed = result
                     .clone()
@@ -338,12 +381,18 @@ impl Agent {
                     (_, r) => format!("answer: not an elicitation response: {r:?}"),
                 }
             }
-            "propose" => {
+            "propose" | "propose-codex" => {
                 let plan = "1. Add a cache\n2. Test it";
                 self.update(session, json!({"sessionUpdate": "tool_call", "toolCallId": "p1", "title": "Approve Plan", "kind": "switch_mode", "status": "pending", "rawInput": {"plan": plan}}));
-                let answer = self.request(
-                    "session/request_permission",
-                    json!({
+                let codex = json!({
+                    "sessionId": session,
+                    "toolCall": {"toolCallId": "plan-review:1", "title": "Implement this plan?", "kind": "switch_mode", "status": "pending", "rawInput": {"plan": plan}},
+                    "options": [
+                        {"optionId": "implement_plan", "name": "Yes, implement this plan", "kind": "allow_once"},
+                        {"optionId": "revise_plan", "name": "No, and tell Codex what to do differently", "kind": "reject_once"},
+                    ],
+                });
+                let claude = json!({
                         "sessionId": session,
                         "toolCall": {"toolCallId": "p1", "title": "Ready to code?", "kind": "switch_mode", "rawInput": {"plan": plan},
                             "content": [{"type": "content", "content": {"type": "text", "text": plan}}]},
@@ -353,9 +402,9 @@ impl Agent {
                             {"optionId": "exit-plan-default", "name": "Yes, manually approve edits", "kind": "allow_once"},
                             {"optionId": "reject", "name": "No, keep planning", "kind": "reject_once"},
                         ],
-                    }),
-                    cancel,
-                );
+                });
+                let req = if word == "propose" { claude } else { codex };
+                let answer = self.request("session/request_permission", req, cancel);
                 let parsed = answer.as_ref().and_then(|v| v.get("result")).and_then(|r| {
                     serde_json::from_value::<acp::RequestPermissionResponse>(r.clone()).ok()
                 });
@@ -363,6 +412,11 @@ impl Agent {
                     Some(acp::RequestPermissionOutcome::Selected(s)) => {
                         let id = s.option_id.0.to_string();
                         self.say(session, &format!("plan: {id}"));
+                        if id == "revise_plan" {
+                            history.push((text.to_string(), format!("plan: {id}")));
+                            self.save(session, &history);
+                            return "end_turn";
+                        }
                         if id == "reject" {
                             history.push((text.to_string(), format!("plan: {id}")));
                             self.save(session, &history);

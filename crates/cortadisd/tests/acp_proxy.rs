@@ -478,10 +478,14 @@ fn questions_and_plans_reach_the_driving_client() {
     assert_eq!(answer.option.as_deref(), Some("changes"));
     assert_eq!(answer.text.as_deref(), Some("cache in Redis"));
     zed.agent_text("rev", "plan: reject");
-    assert_eq!(stop_reason(zed.response(id)), "cancelled");
-    let user = zed.wait(|m| chunk(m, "rev", "user_message_chunk"));
+    // The revision runs inside the editor's prompt.
+    let user = zed.wait(|m| {
+        assert!(m.get("method").is_some(), "ended before the revision: {m}");
+        chunk(m, "rev", "user_message_chunk")
+    });
     assert_eq!(user, "Revise the plan: cache in Redis");
     zed.agent_text("rev", "revising: cache in Redis");
+    assert_eq!(stop_reason(zed.response(id)), "end_turn");
 
     // A question as a form, answered with an option.
     let id = zed.prompt("rev", "ask");
@@ -518,6 +522,27 @@ fn questions_and_plans_reach_the_driving_client() {
         r#"answer: accept {"question_0":"Postgres (Recommended)"}"#,
     );
     assert_eq!(stop_reason(t3.response(id)), "end_turn");
+
+    // A plan there shows its text and offers yes and no.
+    let id = t3.prompt("rev", "propose-codex");
+    let (rid, params) = t3.permission_request();
+    assert_eq!(
+        params["toolCall"]["content"][0]["content"]["text"],
+        "1. Add a cache\n2. Test it"
+    );
+    assert_eq!(params["options"].as_array().unwrap().len(), 2);
+    t3.respond(
+        &rid,
+        json!({"outcome": {"outcome": "selected", "optionId": "yes"}}),
+    );
+    t3.agent_text("rev", "plan: implement_plan");
+    assert_eq!(stop_reason(t3.response(id)), "end_turn");
+
+    // A free-text question: the thread says where to answer it.
+    let id = t3.prompt("rev", "ask-text");
+    t3.agent_text("rev", "What should the service be called?");
+    t3.notify("session/cancel", json!({"sessionId": "rev"}));
+    assert_eq!(stop_reason(t3.response(id)), "cancelled");
     t3.close();
 }
 
