@@ -1907,16 +1907,14 @@ impl Link {
             }),
             DecisionKind::Question => question_card(&decision, &at),
             _ => {
-                let command = decision
-                    .context
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| decision.prompt.clone());
-                json!({
-                    "block": "approval",
-                    "command": truncate(&command, 1000),
-                    "body": format!("{} {at}", decision.prompt),
-                })
+                let workdir = self
+                    .d
+                    .agents
+                    .info(&local)
+                    .map(|i| i.session.map_or(i.spec.dir, |s| s.workdir))
+                    .unwrap_or_default();
+                let home = std::env::var("HOME").unwrap_or_default();
+                approval_card(&decision, &self.machine_name, &workdir, &home)
             }
         };
         let ty = if body.get("block").is_some() {
@@ -2241,6 +2239,113 @@ pub fn note_pass(d: &Daemon, local: &str, room: &str) {
     );
 }
 
+/// A permission's card: the full command, and a short line saying what it
+/// does and where. rtp's approval block refuses fields it does not know, so
+/// that line is the only place for the action.
+fn approval_card(d: &Decision, machine: &str, workdir: &str, home: &str) -> Value {
+    let command = d.context.detail.as_deref().unwrap_or(&d.prompt);
+    json!({
+        "block": "approval",
+        "command": truncate(command, 1000),
+        "body": format!("{} on {machine}", action_of(d, workdir, home)),
+    })
+}
+
+const MAX_ACTION: usize = 60;
+
+/// What a permission would do, in a few words: from the tool kind, else
+/// from the harness's title.
+fn action_of(d: &Decision, workdir: &str, home: &str) -> String {
+    let extra = &d.context.extra;
+    let call = &extra["acp_tool_call"];
+    let verb = match str_of(extra, "tool_kind") {
+        "execute" => return "Run a command".into(),
+        "fetch" => return "Fetch a web page".into(),
+        "edit" => "Edit",
+        "read" => "Read",
+        "delete" => "Delete",
+        "move" => "Move",
+        _ => "",
+    };
+    let paths = paths_of(call);
+    if !verb.is_empty()
+        && let Some(first) = paths.first()
+    {
+        let path = short_path(first, workdir, home);
+        let more = paths.len() - 1;
+        // A move's second location is where the first one goes.
+        return if more == 0 || verb == "Move" {
+            format!("{verb} {path}")
+        } else {
+            format!("{verb} {path} and {more} more")
+        };
+    }
+    let title = one_line(str_of(call, "title"));
+    let title = title.trim_end_matches(['?', '.', ' ']);
+    if title.is_empty() {
+        return "Run a tool".into();
+    }
+    truncate(title, MAX_ACTION)
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The files an ACP tool call touches: its locations, else its diffs, else
+/// the path in its input.
+fn paths_of(call: &Value) -> Vec<String> {
+    let listed = |key: &str, diff: bool| {
+        let mut out: Vec<String> = Vec::new();
+        for c in call[key].as_array().into_iter().flatten() {
+            let p = one_line(str_of(c, "path"));
+            if (!diff || c["type"] == "diff") && !p.is_empty() && !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    };
+    let mut paths = listed("locations", false);
+    if paths.is_empty() {
+        paths = listed("content", true);
+    }
+    if paths.is_empty() {
+        paths.extend(
+            ["file_path", "notebook_path", "filePath", "path"]
+                .iter()
+                .map(|k| one_line(str_of(&call["rawInput"], k)))
+                .find(|p| !p.is_empty()),
+        );
+    }
+    paths
+}
+
+/// `path` relative to the workdir, or with `~` for home; a long one keeps
+/// its end.
+fn short_path(path: &str, workdir: &str, home: &str) -> String {
+    let under = |base: &str| {
+        if base.is_empty() {
+            return None;
+        }
+        let rest = std::path::Path::new(path).strip_prefix(base).ok()?;
+        Some(rest.display().to_string())
+    };
+    let shown = match under(workdir) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => match under(home) {
+            Some(rest) if rest.is_empty() => "~".into(),
+            Some(rest) => format!("~/{rest}"),
+            None => path.to_string(),
+        },
+    };
+    let n = shown.chars().count();
+    if n <= MAX_ACTION {
+        return shown;
+    }
+    let tail: String = shown.chars().skip(n - (MAX_ACTION - 3)).collect();
+    format!("...{tail}")
+}
+
 /// The harness option for a room answer: allow_once first, then any allow;
 /// reject_once first, then any reject.
 /// What a poll block holds: characters per text, and how many options.
@@ -2366,6 +2471,63 @@ mod tests {
         }
         assert_eq!(named_option(&d, "3.").as_deref(), Some("3"));
         assert_eq!(named_option(&d, "other"), None);
+    }
+
+    #[test]
+    fn approval_cards_say_the_action_briefly() {
+        let body = |kind: Value, call: Value| {
+            let d: Decision = serde_json::from_value(json!({
+                "id": "dec-1", "agent": "a", "kind": "permission", "asked_at": 0,
+                "prompt": "Allow it?",
+                "context": {"detail": "rm -rf build", "extra": {"tool_kind": kind, "acp_tool_call": call}},
+            }))
+            .unwrap();
+            let card = approval_card(&d, "m", "/h/ada/w", "/h/ada");
+            assert_eq!(card["command"], "rm -rf build");
+            let draft: rtp::MessageDraft =
+                serde_json::from_value(json!({"type": "block", "body": card})).unwrap();
+            draft.validate().unwrap();
+            str_of(&card, "body").to_string()
+        };
+        let at = |p: &str| json!({"locations": [{"path": p}]});
+        assert_eq!(body(json!("execute"), json!({})), "Run a command on m");
+        assert_eq!(body(json!("fetch"), json!({})), "Fetch a web page on m");
+        assert_eq!(
+            body(json!("edit"), at("/h/ada/w/src/a.rs")),
+            "Edit src/a.rs on m"
+        );
+        assert_eq!(body(json!("read"), at("/h/ada/.rc")), "Read ~/.rc on m");
+        assert_eq!(body(json!("read"), at("/h/adam/x")), "Read /h/adam/x on m");
+        assert_eq!(
+            body(
+                json!("delete"),
+                json!({"content": [{"type": "diff", "path": "/etc/x"}]})
+            ),
+            "Delete /etc/x on m"
+        );
+        assert_eq!(
+            body(json!("move"), json!({"rawInput": {"file_path": "a"}})),
+            "Move a on m"
+        );
+        assert_eq!(
+            body(
+                json!("edit"),
+                json!({"locations": [{"path": "a"}, {"path": "b"}]})
+            ),
+            "Edit a and 1 more on m"
+        );
+        let long = body(json!("edit"), at(&format!("/{}/a.rs", "d".repeat(100))));
+        assert!(long.starts_with("Edit ...") && long.ends_with("/a.rs on m"));
+
+        let titled = |t: &str| json!({"title": t});
+        assert_eq!(
+            body(json!("other"), titled("Use\nLinear?")),
+            "Use Linear on m"
+        );
+        assert_eq!(body(json!("edit"), titled("Edit files")), "Edit files on m");
+        assert_eq!(body(Value::Null, json!({})), "Run a tool on m");
+        let long = body(json!("search"), titled(&"x".repeat(200)));
+        assert_eq!(long.chars().count(), MAX_ACTION + " on m".len());
     }
 
     #[test]

@@ -2072,6 +2072,42 @@ fn post_count(shared: &Shared) -> usize {
 }
 
 #[test]
+fn a_permission_card_keeps_the_command_out_of_its_body() {
+    let (shared, d, agent) = linked(|_| {});
+    let req = request(&shared.lock().unwrap(), "permission to clean the build");
+    push(&shared, request_frame(&agent, &req));
+    let (card, draft) = next_card(&shared, 0);
+    assert_eq!(
+        draft["body"],
+        json!({
+            "block": "approval",
+            "command": "rm -rf build",
+            "body": "Run a command on ada-mbp",
+        })
+    );
+    // The real server refuses fields its approval block does not know.
+    serde_json::from_value::<rtp::MessageDraft>(draft)
+        .unwrap()
+        .validate()
+        .unwrap();
+    on_card(
+        &shared,
+        &agent,
+        &card,
+        "action",
+        json!({"action": "deny"}),
+        "owner",
+    );
+    turns_ended(&d, 1);
+
+    let before = post_count(&shared);
+    let req = request(&shared.lock().unwrap(), "edit the notes");
+    push(&shared, request_frame(&agent, &req));
+    let (_, draft) = next_card(&shared, before);
+    assert_eq!(draft["body"]["body"], "Edit notes.txt on ada-mbp");
+}
+
+#[test]
 fn plans_and_questions_are_answered_in_the_room_once() {
     let (shared, d, agent) = linked(|_| {});
     let mut c = d.client();
