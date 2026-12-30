@@ -27,6 +27,16 @@
 //! enforced when a session ends, when the daemon starts, and by one timer
 //! set for the next expiry. No polling.
 //!
+//! Session log: the lines `agent.logs` and `cortadis logs` show (every
+//! line the daemon publishes for the agent, inside a session or between
+//! sessions) live in `transcripts/<agent>/session.log`, sealed with the same
+//! agent key, one frame per line (the file's random id and the line's
+//! position are the associated data). It rotates at the daemon's
+//! `agent_log_max_bytes` (counted as plain text) into `session.log.1`,
+//! which `agent.logs` leaves out as before. It goes with the agent's folder,
+//! and replaces the old plaintext `logs/agents/<name>.log`, which [`boot`]
+//! moves in once and deletes.
+//!
 //! Sync: off unless the agent's `sync` is `on`. Then a finished session's
 //! records go to a [`SyncSink`] (see there for the server side).
 //!
@@ -37,7 +47,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -164,6 +174,13 @@ struct State {
     open: HashMap<String, Writer>,
     settings: HashMap<String, Settings>,
     timer: Option<tokio::task::AbortHandle>,
+    /// Open session logs, by agent.
+    logs: HashMap<String, LogWriter>,
+    /// Agents whose session log could not be opened (warned once).
+    log_failed: std::collections::HashSet<String>,
+    /// Agents whose plaintext log could not be moved at start; the next
+    /// line tries again.
+    unmigrated: std::collections::HashSet<String>,
     /// After a wipe: record nothing more.
     disabled: bool,
 }
@@ -253,6 +270,8 @@ fn record_aad(id: &str, seq: u64) -> Vec<u8> {
     format!("{id}/{seq}").into_bytes()
 }
 
+const NO_MASTER: &str = "no transcript key in the keychain";
+
 /// The machine key from the keychain, created on first use.
 fn master(st: &mut State, secrets: &dyn SecretStore, create: bool) -> Result<Key, String> {
     if let Some(k) = st.master {
@@ -270,7 +289,7 @@ fn master(st: &mut State, secrets: &dyn SecretStore, create: bool) -> Result<Key
                 .map_err(|e| e.to_string())?;
             k
         }
-        None => return Err("no transcript key in the keychain".into()),
+        None => return Err(NO_MASTER.into()),
     };
     st.master = Some(key);
     Ok(key)
@@ -291,10 +310,32 @@ fn agent_cipher(
     let path = dir.join("key");
     let key = match std::fs::read(&path) {
         Ok(sealed) => {
-            let m = master(st, secrets, false)?;
-            let plain = unseal(&cipher(&m), AGENT_KEY_AAD, &sealed)
-                .ok_or("the transcript key does not match this machine's key")?;
-            Key::try_from(plain.as_slice()).map_err(|_| "bad agent transcript key")?
+            // A keychain that cannot answer is an error; one that has no
+            // machine key (or another one) means this agent's records are
+            // unreadable for good.
+            let m = match master(st, secrets, false) {
+                Ok(m) => Some(m),
+                Err(e) if e == NO_MASTER => None,
+                Err(e) => return Err(e),
+            };
+            match m.and_then(|m| unseal(&cipher(&m), AGENT_KEY_AAD, &sealed)) {
+                Some(plain) => {
+                    Key::try_from(plain.as_slice()).map_err(|_| "bad agent transcript key")?
+                }
+                None if create => {
+                    // Start over so recording goes on; what was sealed
+                    // with the lost key stays unreadable either way.
+                    let m = master(st, secrets, true)?;
+                    let k: Key = random();
+                    write_private(&path, &seal(&cipher(&m), AGENT_KEY_AAD, &k))
+                        .map_err(|e| e.to_string())?;
+                    log::warn!(
+                        "agent {agent}: its transcript key no longer opens with this machine's key (keychain reset?); started a new one, older transcripts and log lines are unreadable"
+                    );
+                    k
+                }
+                None => return Err("the transcript key does not match this machine's key".into()),
+            }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             let m = master(st, secrets, true)?;
@@ -544,11 +585,13 @@ pub fn configure(d: &Daemon, spec: &AgentSpec) {
     );
 }
 
-/// Daemon start: read every agent's settings, prune, set the timer.
+/// Daemon start: read every agent's settings, move old plaintext logs
+/// in, prune, set the timer.
 pub fn boot(d: &Daemon) {
     for info in d.agents.list(true) {
         configure(d, &info.spec);
     }
+    migrate_plain_logs(d);
     prune_all(&d.transcripts.shared);
     schedule(&d.transcripts.shared);
 }
@@ -802,6 +845,13 @@ fn remove_agent(d: &Daemon, name: &str) {
     {
         let mut st = t.lock();
         st.open.remove(name);
+        st.logs.remove(name);
+        st.log_failed.remove(name);
+        if st.unmigrated.remove(name) {
+            for p in plain_logs(&d.paths.logs_dir().join("agents"), name) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         st.agent_keys.remove(name);
         st.settings.remove(name);
     }
@@ -817,6 +867,15 @@ fn remove_agent(d: &Daemon, name: &str) {
 pub fn rename(d: &Daemon, from: &str, to: &str) {
     let t = &d.transcripts;
     let mut st = t.lock();
+    st.logs.remove(from);
+    st.logs.remove(to);
+    if st.unmigrated.remove(from) {
+        let plain = d.paths.logs_dir().join("agents");
+        for (a, b) in plain_logs(&plain, from).iter().zip(plain_logs(&plain, to)) {
+            let _ = std::fs::rename(a, b);
+        }
+        st.unmigrated.insert(to.to_string());
+    }
     if let Some(k) = st.agent_keys.remove(from) {
         st.agent_keys.insert(to.to_string(), k);
     }
@@ -836,11 +895,304 @@ pub fn disable(d: &Daemon) {
     let mut st = d.transcripts.lock();
     st.disabled = true;
     st.open.clear();
+    st.logs.clear();
     st.master = None;
     st.agent_keys.clear();
     if let Some(t) = st.timer.take() {
         t.abort();
     }
+}
+
+// Session log.
+
+/// Session log header: "CDLG", format version 1, then a random 16-byte
+/// file id.
+const LOG_MAGIC: &[u8; 8] = b"CDLG\0\0\0\x01";
+const LOG_FILE: &str = "session.log";
+
+struct LogWriter {
+    file: File,
+    cipher: XChaCha20Poly1305,
+    id: [u8; 16],
+    seq: u64,
+    /// Bytes the lines would take as plain text, so the log rotates at
+    /// the same line the plaintext log did.
+    size: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LogLine {
+    at: u64,
+    stream: OutputStream,
+    text: String,
+}
+
+fn log_aad(id: &[u8; 16], seq: u64) -> Vec<u8> {
+    let mut a = b"log/".to_vec();
+    a.extend_from_slice(id);
+    a.extend_from_slice(format!("/{seq}").as_bytes());
+    a
+}
+
+/// A session log file: its id, its sealed frames, and the length of the
+/// whole frames (a torn last one is not counted).
+fn read_log(path: &Path) -> std::io::Result<([u8; 16], Vec<Vec<u8>>, u64)> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut head = [0u8; 24];
+    r.read_exact(&mut head)?;
+    if &head[..8] != LOG_MAGIC {
+        return Err(std::io::Error::other("not a session log"));
+    }
+    let id: [u8; 16] = head[8..].try_into().expect("16 bytes");
+    let mut len = head.len() as u64;
+    let mut out = Vec::new();
+    for f in (Frames { r }) {
+        len += 4 + f.len() as u64;
+        out.push(f);
+    }
+    Ok((id, out, len))
+}
+
+/// The readable lines of a session log file.
+fn open_frames<'a>(
+    c: &'a XChaCha20Poly1305,
+    id: [u8; 16],
+    frames: &'a [Vec<u8>],
+) -> impl Iterator<Item = LogLine> + 'a {
+    frames.iter().enumerate().filter_map(move |(seq, f)| {
+        unseal(c, &log_aad(&id, seq as u64), f)
+            .and_then(|b| serde_json::from_slice::<LogLine>(&b).ok())
+    })
+}
+
+/// One sealed frame for `text`.
+fn log_frame(
+    c: &XChaCha20Poly1305,
+    id: &[u8; 16],
+    seq: u64,
+    stream: OutputStream,
+    text: &str,
+) -> Vec<u8> {
+    let plain = serde_json::to_vec(&LogLine {
+        at: now_ms(),
+        stream,
+        text: text.to_string(),
+    })
+    .unwrap_or_default();
+    let sealed = seal(c, &log_aad(id, seq), &plain);
+    let mut frame = Vec::with_capacity(4 + sealed.len());
+    frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&sealed);
+    frame
+}
+
+/// Open (or start) the agent's session log for appending.
+fn open_log(dir: &Path, cipher: XChaCha20Poly1305) -> std::io::Result<LogWriter> {
+    let path = dir.join(LOG_FILE);
+    if let Ok((id, frames, len)) = read_log(&path) {
+        // Not `append`: Windows refuses `set_len` on such a handle.
+        let mut file = OpenOptions::new().write(true).open(&path)?;
+        // Drop a torn last frame so new lines stay readable.
+        file.set_len(len)?;
+        file.seek(SeekFrom::Start(len))?;
+        let size = open_frames(&cipher, id, &frames)
+            .map(|l| l.text.len() as u64 + 1)
+            .sum();
+        return Ok(LogWriter {
+            file,
+            cipher,
+            id,
+            seq: frames.len() as u64,
+            size,
+        });
+    }
+    let id: [u8; 16] = random();
+    let mut file = open_private(&path, false)?;
+    file.write_all(LOG_MAGIC)?;
+    file.write_all(&id)?;
+    Ok(LogWriter {
+        file,
+        cipher,
+        id,
+        seq: 0,
+        size: 0,
+    })
+}
+
+/// Append a (redacted) line to the agent's encrypted session log.
+pub fn log_line(d: &Daemon, name: &str, stream: OutputStream, text: &str) {
+    let t = &d.transcripts;
+    let mut st = t.lock();
+    if st.disabled {
+        return;
+    }
+    let dir = t.agent_dir(name);
+    if !st.logs.contains_key(name) {
+        let moved = if st.unmigrated.contains(name) {
+            let plain = d.paths.logs_dir().join("agents");
+            let old = plain_logs(&plain, name);
+            migrate_plain_log(d, &mut st, name, &old).map(|()| {
+                st.unmigrated.remove(name);
+                for p in &old {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_dir(&plain);
+            })
+        } else {
+            Ok(())
+        };
+        let w = moved
+            .and_then(|()| agent_cipher(t, &mut st, d.secrets.as_ref(), name, true))
+            .and_then(|c| open_log(&dir, c).map_err(|e| e.to_string()));
+        match w {
+            Ok(w) => {
+                st.log_failed.remove(name);
+                st.logs.insert(name.to_string(), w);
+            }
+            Err(e) => {
+                if st.log_failed.insert(name.to_string()) {
+                    log::warn!("agent {name}: no session log: {e}");
+                }
+                return;
+            }
+        }
+    }
+    let len = text.len() as u64 + 1;
+    let rotate = st
+        .logs
+        .get(name)
+        .is_some_and(|w| w.size > 0 && w.size + len > d.config.agent_log_max_bytes);
+    if rotate {
+        let w = st.logs.remove(name).expect("checked");
+        let cipher = w.cipher.clone();
+        drop(w);
+        let path = dir.join(LOG_FILE);
+        match std::fs::rename(&path, crate::logging::numbered(&path, 1))
+            .and_then(|()| open_log(&dir, cipher))
+        {
+            Ok(w) => {
+                st.logs.insert(name.to_string(), w);
+            }
+            Err(e) => {
+                log::warn!("agent {name}: session log: {e}");
+                return;
+            }
+        }
+    }
+    let w = st.logs.get_mut(name).expect("opened above");
+    let frame = log_frame(&w.cipher, &w.id, w.seq, stream, text);
+    match w.file.write_all(&frame) {
+        Ok(()) => {
+            w.seq += 1;
+            w.size += len;
+        }
+        Err(e) => {
+            log::warn!("agent {name}: session log: {e}");
+            // Reopening drops whatever part of the frame was written.
+            st.logs.remove(name);
+        }
+    }
+}
+
+/// The agent's session log since its last rotation, oldest line first
+/// (empty without a key).
+pub fn log_lines(d: &Daemon, name: &str) -> Vec<String> {
+    let t = &d.transcripts;
+    let (cipher, (id, frames, _)) = {
+        // Under the lock, so no half-written frame is read.
+        let mut st = t.lock();
+        let Ok(c) = agent_cipher(t, &mut st, d.secrets.as_ref(), name, false) else {
+            return Vec::new();
+        };
+        let Ok(log) = read_log(&t.agent_dir(name).join(LOG_FILE)) else {
+            return Vec::new();
+        };
+        (c, log)
+    };
+    // Split as the plaintext log was: each entry ended in a newline, so
+    // an empty entry is one empty line.
+    let mut text = String::new();
+    for l in open_frames(&cipher, id, &frames) {
+        text.push_str(&l.text);
+        text.push('\n');
+    }
+    text.lines().map(str::to_string).collect()
+}
+
+/// Move the old plaintext agent logs (`logs/agents/<name>.log` and its
+/// `.1`) into the encrypted session logs, then delete them. A log that
+/// could not be moved (no keychain, say) stays until it can be.
+fn migrate_plain_logs(d: &Daemon) {
+    let plain = d.paths.logs_dir().join("agents");
+    let Ok(rd) = std::fs::read_dir(&plain) else {
+        return;
+    };
+    let mut kept = Vec::new();
+    for info in d.agents.list(true) {
+        let name = &info.spec.name;
+        let old = plain_logs(&plain, name);
+        if !old.iter().any(|p| p.exists()) {
+            continue;
+        }
+        let mut st = d.transcripts.lock();
+        if let Err(e) = migrate_plain_log(d, &mut st, name, &old) {
+            log::warn!("agent {name}: plaintext log not moved yet: {e}");
+            st.unmigrated.insert(name.clone());
+            kept.extend(old);
+        }
+    }
+    let removed = if kept.is_empty() {
+        std::fs::remove_dir_all(&plain)
+    } else {
+        rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| !kept.contains(p))
+            .try_for_each(std::fs::remove_file)
+    };
+    match removed {
+        Ok(()) if kept.is_empty() => {
+            log::info!("moved plaintext agent logs into the encrypted session logs")
+        }
+        Ok(()) => {}
+        Err(e) => log::warn!("removing plaintext agent logs: {e}"),
+    }
+}
+
+fn plain_logs(dir: &Path, name: &str) -> [PathBuf; 2] {
+    let base = dir.join(format!("{name}.log"));
+    [crate::logging::numbered(&base, 1), base]
+}
+
+/// Seal one agent's plaintext logs (`[rotated, current]`) as they are.
+fn migrate_plain_log(
+    d: &Daemon,
+    st: &mut State,
+    name: &str,
+    old: &[PathBuf; 2],
+) -> Result<(), String> {
+    let t = &d.transcripts;
+    let path = t.agent_dir(name).join(LOG_FILE);
+    if path.exists() {
+        return Ok(());
+    }
+    let c = agent_cipher(t, st, d.secrets.as_ref(), name, true)?;
+    // The current file goes last: its presence marks the move as done.
+    for (from, to) in old.iter().zip([crate::logging::numbered(&path, 1), path]) {
+        let bytes = match std::fs::read(from) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", from.display())),
+        };
+        let id: [u8; 16] = random();
+        let mut out = LOG_MAGIC.to_vec();
+        out.extend_from_slice(&id);
+        for (seq, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            let line = d.redact.apply(line);
+            out.extend(log_frame(&c, &id, seq as u64, OutputStream::Daemon, &line));
+        }
+        write_private(&to, &out).map_err(|e| format!("{}: {e}", to.display()))?;
+    }
+    Ok(())
 }
 
 // Retention.
@@ -1688,5 +2040,116 @@ mod tests {
         let t = &d.transcripts;
         assert!(agent_cipher(t, &mut t.lock(), d.secrets.as_ref(), "a", false).is_err());
         assert!(data_path(&t.agent_dir("a"), &id).exists());
+    }
+
+    fn restart(d: &mut Daemon) {
+        d.transcripts = Transcripts::new(d.paths.transcripts_dir(), Arc::new(ServerSink));
+        d.agents = crate::agents::Agents::load(&d.paths, &d.machine);
+        boot(d);
+    }
+
+    fn add_agent(d: &mut Daemon, name: &str) {
+        std::fs::create_dir_all(d.paths.agents_dir()).unwrap();
+        let toml = toml::to_string(&spec(name)).unwrap();
+        std::fs::write(d.paths.agents_dir().join(format!("{name}.toml")), toml).unwrap();
+        restart(d);
+    }
+
+    fn plain_log(d: &Daemon, file: &str, text: &str) -> PathBuf {
+        let dir = d.paths.logs_dir().join("agents");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(file), text).unwrap();
+        dir.join(file)
+    }
+
+    #[test]
+    fn session_log_reads_back_like_the_plaintext_log() {
+        let (mut d, t, _) = daemon();
+        add_agent(&mut d, "a");
+        d.config.agent_log_max_bytes = 200;
+        let mut old = crate::logging::RotatingFile::open(t.0.join("old.log"), 200, 1).unwrap();
+        let entries = [
+            "plain",
+            "",
+            "> two\nlines",
+            "> ends in a newline\n",
+            "carriage\r",
+            "crlf\r\ninside",
+        ];
+        for i in 0..60 {
+            let e = entries[i % entries.len()];
+            old.write_line(e.as_bytes()).unwrap();
+            crate::agents::session_log(&d, "a", None, OutputStream::Agent, e);
+            if i % 7 == 0 {
+                restart(&mut d);
+            }
+            let want: Vec<String> = std::fs::read_to_string(t.0.join("old.log"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(crate::agents::logs(&d, "a", None).unwrap().lines, want);
+            let tail = crate::agents::logs(&d, "a", Some(3)).unwrap().lines;
+            assert_eq!(tail, want[want.len().saturating_sub(3)..]);
+        }
+        let dir = d.transcripts.agent_dir("a");
+        assert!(t.0.join("old.log.1").exists() && dir.join("session.log.1").exists());
+        assert!(!d.paths.logs_dir().join("agents").exists());
+    }
+
+    #[test]
+    fn session_log_survives_restart_torn_frame_and_rename() {
+        let (mut d, _t, _) = daemon();
+        add_agent(&mut d, "a");
+        log_line(&d, "a", OutputStream::Agent, "one");
+        let path = d.transcripts.agent_dir("a").join(LOG_FILE);
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&[100, 0, 0, 0, 1, 2]).unwrap();
+        restart(&mut d);
+        log_line(&d, "a", OutputStream::Agent, "two");
+        assert_eq!(log_lines(&d, "a"), ["one", "two"]);
+        rename(&d, "a", "b");
+        log_line(&d, "b", OutputStream::Agent, "three");
+        assert_eq!(log_lines(&d, "b"), ["one", "two", "three"]);
+        observe(&d, &Event::AgentRemoved { name: "b".into() });
+        assert!(!d.transcripts.agent_dir("b").exists());
+    }
+
+    #[test]
+    fn plaintext_log_waits_for_the_keychain() {
+        struct Locked;
+        impl SecretStore for Locked {
+            fn kind(&self) -> &'static str {
+                "locked"
+            }
+            fn get(&self, _: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+                Err(crate::secrets::SecretError("locked".into()))
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), crate::secrets::SecretError> {
+                Err(crate::secrets::SecretError("locked".into()))
+            }
+            fn delete(&self, _: &str) -> Result<(), crate::secrets::SecretError> {
+                Ok(())
+            }
+        }
+        let (mut d, _t, _) = daemon();
+        add_agent(&mut d, "a");
+        let kept = plain_log(&d, "a.log", "old\n\nhunter2-hunter2\n");
+        let rotated = plain_log(&d, "a.log.1", "older\n");
+        let orphan = plain_log(&d, "gone.log", "orphan\n");
+        let store = std::mem::replace(&mut d.secrets, Box::new(Locked));
+        restart(&mut d);
+        log_line(&d, "a", OutputStream::Agent, "lost");
+        assert!(kept.exists() && rotated.exists() && !orphan.exists());
+
+        d.secrets = store;
+        log_line(&d, "a", OutputStream::Agent, "new");
+        assert_eq!(log_lines(&d, "a"), ["old", "", "[redacted]", "new"]);
+        assert!(!d.paths.logs_dir().join("agents").exists());
+        let c = reader(&d, "a").unwrap();
+        let path = d.transcripts.agent_dir("a").join("session.log.1");
+        let (id, frames, _) = read_log(&path).unwrap();
+        let older: Vec<String> = open_frames(&c, id, &frames).map(|l| l.text).collect();
+        assert_eq!(older, ["older"]);
     }
 }

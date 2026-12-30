@@ -216,6 +216,153 @@ fn transcripts_end_to_end() {
     assert!(!tdir.exists());
 }
 
+fn logs(c: &mut Client, name: &str) -> Vec<String> {
+    c.call::<AgentLogs>(&LogsParams {
+        name: name.into(),
+        follow: false,
+        tail: None,
+    })
+    .unwrap()
+    .lines
+}
+
+/// `agent.logs` reads the encrypted session log; no plaintext log is
+/// written, and an old plaintext one is moved in on start and deleted.
+#[test]
+fn session_log_is_encrypted_and_migrated() {
+    let home = Home::new();
+    home.write("daemon.toml", &fake_config(""));
+    let d = TestDaemon::start_in(home);
+    let mut c = d.client();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    session(&d, &mut c, "a", &[&format!("say {SECRET} please")]);
+    let lines = logs(&mut c, "a");
+    let text = lines.join("\n");
+    assert!(text.contains("echo: say [redacted] please"), "{text}");
+    assert!(text.contains("> say [redacted] please"), "{text}");
+    assert!(!text.contains(SECRET));
+    let tail = c
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: false,
+            tail: Some(2),
+        })
+        .unwrap()
+        .lines;
+    assert_eq!(tail, lines[lines.len() - 2..]);
+    let tdir = d.home.0.join("transcripts/a");
+    assert!(tdir.join("session.log").exists());
+    for needle in ["echo: say", "-- turn ended", SECRET] {
+        assert!(!files_contain(&tdir, needle), "{needle} on disk");
+    }
+    assert!(!d.home.0.join("logs/agents").exists());
+
+    // An older daemon's plaintext log: moved in once, then deleted.
+    let (home, _) = d.stop();
+    std::fs::remove_dir_all(home.0.join("transcripts/a")).unwrap();
+    home.write("logs/agents/a.log.1", "old line one\n");
+    home.write("logs/agents/a.log", "old line two\nold line three\n");
+    home.write("logs/agents/gone.log", "an agent that no longer exists\n");
+    let d = TestDaemon::start_in(home);
+    let mut c = d.client();
+    // As before, the rotated file is kept but not shown.
+    assert_eq!(logs(&mut c, "a"), ["old line two", "old line three"]);
+    assert!(tdir.join("session.log.1").exists());
+    assert!(!d.home.0.join("logs/agents").exists());
+    assert!(!files_contain(&d.home.0.join("transcripts"), "old line"));
+}
+
+/// Every complete line a follower got until the session exited, as the
+/// plaintext log would have stored it.
+fn followed(f: &mut Client, sub: u64, text: &mut String) {
+    loop {
+        let n = f.next_notification().expect("event");
+        let e: EventNotification = serde_json::from_value(n.params).unwrap();
+        assert_eq!(e.subscription, sub);
+        match e.event {
+            Event::SessionOutput {
+                line,
+                partial: false,
+                ..
+            } => {
+                text.push_str(&line);
+                text.push('\n');
+            }
+            Event::SessionExited { .. } => return,
+            _ => {}
+        }
+    }
+}
+
+/// Follow streams the published lines, and reading back (whole or tail)
+/// gives exactly those lines.
+#[test]
+fn followed_lines_are_the_lines_read_back() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    let mut f = d.client();
+    let r = f
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: true,
+            tail: None,
+        })
+        .unwrap();
+    assert!(r.lines.is_empty());
+    let sub = r.subscription.unwrap();
+
+    // A line outside any session.
+    c.call::<AgentExec>(&cortadis_daemon_protocol::exec::ExecParams {
+        name: "a".into(),
+        command: vec!["/bin/echo".into()],
+        ..Default::default()
+    })
+    .unwrap();
+    session(
+        &d,
+        &mut c,
+        "a",
+        &[
+            r#"chunks ["first half, ", "second half\n\nafter a blank line\n", null, "done"]"#,
+            "two\nlines\n",
+        ],
+    );
+    let mut text = String::new();
+    followed(&mut f, sub, &mut text);
+    let want: Vec<String> = text.lines().map(str::to_string).collect();
+    for line in ["first half, second half", "", "after a blank line", "done"] {
+        assert!(want.iter().any(|l| l == line), "{line:?} in {want:#?}");
+    }
+    assert!(text.contains("-- owner ran: "), "{text}");
+    assert_eq!(logs(&mut c, "a"), want);
+
+    // Following again starts from the tail of what is stored.
+    let mut g = d.client();
+    let r = g
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: true,
+            tail: Some(4),
+        })
+        .unwrap();
+    assert_eq!(r.lines, want[want.len() - 4..]);
+    session(&d, &mut c, "a", &["again"]);
+    followed(&mut g, r.subscription.unwrap(), &mut text);
+    let want: Vec<String> = text.lines().map(str::to_string).collect();
+    assert!(text.contains("echo: again"), "{text}");
+    assert_eq!(logs(&mut c, "a"), want);
+    assert!(!files_contain(&d.home.0.join("logs"), "after a blank line"));
+}
+
 #[test]
 fn uninstall_wipe_deletes_all_daemon_data() {
     let home = Home::new();

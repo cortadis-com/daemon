@@ -4,7 +4,7 @@
 //! All state sits behind one std mutex that is never held across an await.
 //! Each running session has a supervisor task that owns the harness process.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,13 +21,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::daemon::Daemon;
 use crate::harness;
-use crate::logging::{RotatingFile, numbered};
 use crate::sandbox;
 use crate::session;
 
 pub struct Agents {
     inner: Mutex<Inner>,
-    logs: Mutex<HashMap<String, RotatingFile>>,
 }
 
 #[derive(Default)]
@@ -230,7 +228,6 @@ impl Agents {
         }
         Self {
             inner: Mutex::new(inner),
-            logs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -318,13 +315,6 @@ fn spec_path(d: &Daemon, name: &str) -> PathBuf {
     d.paths.agents_dir().join(format!("{name}.toml"))
 }
 
-fn log_path(d: &Daemon, name: &str) -> PathBuf {
-    d.paths
-        .logs_dir()
-        .join("agents")
-        .join(format!("{name}.log"))
-}
-
 /// Write via a temp file and rename, user-only (env values may be private).
 fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -372,25 +362,10 @@ fn persist(d: &Daemon, g: &Inner) {
     }
 }
 
-/// Append a line to the agent's session log and publish it.
+/// Append a line to the agent's (encrypted) session log and publish it.
 pub fn session_log(d: &Daemon, name: &str, session: Option<u64>, stream: OutputStream, line: &str) {
     let line = &*d.redact.apply(line);
-    {
-        let mut logs = d.agents.logs.lock().unwrap_or_else(|e| e.into_inner());
-        if !logs.contains_key(name) {
-            let path = log_path(d, name);
-            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-            match RotatingFile::open(path, d.config.agent_log_max_bytes, 1) {
-                Ok(f) => {
-                    logs.insert(name.to_string(), f);
-                }
-                Err(e) => log::error!("agent log for {name}: {e}"),
-            }
-        }
-        if let Some(f) = logs.get_mut(name) {
-            let _ = f.write_line(line.as_bytes());
-        }
-    }
+    crate::transcript::log_line(d, name, stream, line);
     d.emit(Event::SessionOutput {
         name: name.to_string(),
         session,
@@ -664,12 +639,6 @@ pub fn update(d: &Arc<Daemon>, name: &str, patch: &AgentPatch) -> Result<AgentIn
         if new.name != name {
             let _ = std::fs::remove_file(spec_path(d, name));
             crate::gitguard::forget(d, name);
-            d.agents
-                .logs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(name);
-            let _ = std::fs::rename(log_path(d, name), log_path(d, &new.name));
             crate::transcript::rename(d, name, &new.name);
         }
         e.notes = spec_notes(&new);
@@ -978,14 +947,6 @@ fn remove_now(d: &Arc<Daemon>, name: &str) -> Result<(), RpcError> {
         crate::remote::forget(d, c, !gone.remote_done, gone.retire_on_rm);
     }
     let _ = std::fs::remove_file(spec_path(d, name));
-    d.agents
-        .logs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(name);
-    let lp = log_path(d, name);
-    let _ = std::fs::remove_file(numbered(&lp, 1));
-    let _ = std::fs::remove_file(lp);
     d.attach.forget(name);
     log::info!("agent {name} removed");
     d.emit(Event::AgentRemoved {
@@ -1065,8 +1026,7 @@ pub fn same_rooms(a: &[String], b: &[String]) -> bool {
 
 pub fn logs(d: &Daemon, name: &str, tail: Option<u32>) -> Result<LogsResult, RpcError> {
     d.agents.info(name)?;
-    let text = std::fs::read_to_string(log_path(d, name)).unwrap_or_default();
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut lines = crate::transcript::log_lines(d, name);
     if let Some(n) = tail {
         let n = n as usize;
         if lines.len() > n {

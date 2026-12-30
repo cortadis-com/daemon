@@ -677,7 +677,9 @@ fn next_run_resumes_the_harness_session() {
     let s = get(&mut c, "a").session.unwrap();
     assert!(s.resumed);
     assert_eq!(s.harness_session.as_deref(), Some(first.as_str()));
-    // History replayed by session/load is not logged twice.
+    // History replayed by session/load is not logged again. (The test
+    // keychain lives in memory, so the log from before the restart is
+    // unreadable now, like its transcripts.)
     let lines = c
         .call::<AgentLogs>(&LogsParams {
             name: "a".into(),
@@ -688,7 +690,7 @@ fn next_run_resumes_the_harness_session() {
         .lines;
     assert_eq!(
         lines.iter().filter(|l| *l == "echo: one").count(),
-        1,
+        0,
         "{lines:#?}"
     );
     assert!(
