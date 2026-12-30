@@ -66,6 +66,9 @@ struct Fake {
     retired: bool,
     /// Creating an agent fails with a server error.
     fail_create: bool,
+    /// The agent is the only agent in its rooms (otherwise `@zed/bot` is
+    /// there too).
+    alone: bool,
 }
 
 impl Fake {
@@ -274,6 +277,17 @@ fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> 
                 f.tell(inbox);
             }
             (200, json!({}))
+        }
+        ("GET", ["rooms", _, "members"]) if agent => {
+            let (id, handle) = f.agent.clone().unwrap();
+            let mut members = vec![
+                json!({"principal_id": f.person_id, "handle": "@ada", "kind": "person", "role": "owner"}),
+                json!({"principal_id": id, "handle": handle, "kind": "agent", "role": "member"}),
+            ];
+            if !f.alone {
+                members.push(json!({"principal_id": AgentId::new().to_string(), "handle": "@zed/bot", "kind": "agent", "role": "member"}));
+            }
+            (200, json!({"members": members}))
         }
         ("POST", ["requests", _]) if agent => (200, json!({"ok": true})),
         // Cortadis's `pass` in a leads room: there is no thread to give up.
@@ -1142,15 +1156,7 @@ fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
         &[],
         "owner",
     );
-    say(
-        &shared,
-        &agent,
-        None,
-        "@bob",
-        "anyone know why CI is red",
-        &[],
-        "org",
-    );
+    say(&shared, &agent, None, "@bob", "CI is red again", &[], "org");
     let reply = wait_for(30, || {
         posts(&shared).into_iter().find(|t| t.starts_with("echo: "))
     });
@@ -1162,10 +1168,10 @@ fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
         log.contains("New messages in #eng, not addressed to you:"),
         "{log}"
     );
-    assert!(log.contains("@bob: anyone know why CI is red"), "{log}");
+    assert!(log.contains("@bob: CI is red again"), "{log}");
     assert!(log.contains("call the cortadis `pass` tool"), "{log}");
     assert!(log.contains("reply with exactly PASS"), "{log}");
-    assert!(reply.contains("anyone know why CI is red"), "{reply}");
+    assert!(reply.contains("CI is red again"), "{reply}");
     // No working status for a heard message.
     assert!(frames(&shared, "typing").is_empty());
 
@@ -1178,7 +1184,9 @@ fn a_plain_room_message_is_heard_and_a_relevant_reply_posts() {
         "{log}"
     );
     assert!(
-        log.contains("Earlier in #eng, oldest first:\n@ada: first, some context\n@bob: anyone know why CI is red"),
+        log.contains(
+            "Earlier in #eng, oldest first:\n@ada: first, some context\n@bob: CI is red again"
+        ),
         "{log}"
     );
 }
@@ -1223,6 +1231,260 @@ fn a_pass_posts_nothing() {
     );
     settle();
     assert!(posts(&shared).is_empty(), "{:?}", posts(&shared));
+}
+
+/// Wait for post number `n` (0-based) in #eng.
+fn post_no(shared: &Shared, n: usize) -> String {
+    wait_for(30, || posts(shared).get(n).cloned())
+}
+
+/// The bug from the field: after one pass, the link's own "-- passed in
+/// #room" line was taken for the next turn's pass, so every reply after it
+/// (heard or mentioned) was dropped as a pass and nothing was posted.
+#[test]
+fn replies_post_after_a_pass_mentions_and_plain_messages_alike() {
+    let (shared, d, agent) = listening(|_| {});
+    // A legitimate pass on a plain message: nothing posted.
+    say(&shared, &agent, None, "@ada", "reply PASS", &[], "owner");
+    turns_ended(&d, 1);
+    passed_lines(&d, 1);
+
+    // A plain message that gets a text reply posts it.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reply Yes, I'm here. Your messages reach me as text.",
+        &[],
+        "owner",
+    );
+    assert_eq!(
+        post_no(&shared, 0),
+        "Yes, I'm here. Your messages reach me as text."
+    );
+
+    // Pass again, then a mention that gets a text reply posts it.
+    say(&shared, &agent, None, "@ada", "reply PASS", &[], "owner");
+    turns_ended(&d, 3);
+    passed_lines(&d, 2);
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reply on it",
+        &[&agent],
+        "owner",
+    );
+    assert_eq!(post_no(&shared, 1), "on it");
+
+    // A reply after a tool call posts only the text after it.
+    assert_eq!(
+        streamed_reply(
+            &shared,
+            &agent,
+            &[Some("Let me check.\n"), None, Some("Found it.")]
+        ),
+        "Found it."
+    );
+
+    // The pass tool, then a plain reply: posted.
+    say(&shared, &agent, None, "@ada", "pass now", &[], "owner");
+    passed_lines(&d, 3);
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reply still here",
+        &[],
+        "owner",
+    );
+    assert_eq!(post_no(&shared, 3), "still here");
+    let log = agent_log(&d);
+    assert_eq!(
+        log.matches("-- passed in #eng: nothing posted").count(),
+        3,
+        "{log}"
+    );
+    settle();
+    assert_eq!(posts(&shared).len(), 4, "{:?}", posts(&shared));
+}
+
+/// A session stopped mid-turn and started again posts its next reply, and
+/// only that reply: nothing left over from the turn that never ended.
+#[test]
+fn a_restarted_session_still_posts_its_reply() {
+    use cortadis_daemon_protocol::methods::AgentStop;
+    let (shared, d, agent) = listening(|_| {});
+    say(&shared, &agent, None, "@ada", "slow", &[&agent], "owner");
+    // Mid-turn: "working" is said, the turn has not ended.
+    wait_for(30, || {
+        info(&d, "rev")
+            .session
+            .is_some_and(|s| s.busy)
+            .then_some(())
+    });
+    d.client()
+        .call::<AgentStop>(&NameParams { name: "rev".into() })
+        .unwrap();
+    wait_for(30, || (state(&d) != AgentState::Running).then_some(()));
+    d.client()
+        .call::<AgentRun>(&RunParams {
+            name: "rev".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for(30, || (state(&d) == AgentState::Running).then_some(()));
+    let before = posts(&shared).len();
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reply back again",
+        &[&agent],
+        "owner",
+    );
+    assert_eq!(post_no(&shared, before), "back again");
+    // A plain message in the restarted session posts too.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reply and heard",
+        &[],
+        "owner",
+    );
+    assert_eq!(post_no(&shared, before + 1), "and heard");
+}
+
+/// Words said to whoever is listening may be answered; the agent's name or
+/// harness in them is a mention; chatter between others is still not
+/// addressed.
+#[test]
+fn messages_to_whoever_is_listening_may_be_answered() {
+    let (shared, d, agent) = listening(|_| {});
+    let bob = PersonId::new().to_string();
+    // A greeting or a question to the room.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "Hello, can you hear me?",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 1);
+    assert!(
+        log.contains(
+            "Hello, can you hear me?\n\n(@ada said this in #eng, to whoever is listening.)"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("so you may answer. Keep it brief"), "{log}");
+    assert!(!log.contains("You are the only agent"), "{log}");
+    assert!(log.contains("reply with exactly PASS"), "{log}");
+
+    // Said to someone else: not addressed, even as a question.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "@bob did you push?",
+        &[&bob],
+        "owner",
+    );
+    let log = turns_ended(&d, 2);
+    assert!(
+        log.contains("@bob did you push?\n\n(@ada said this in #eng, not addressed to you.)"),
+        "{log}"
+    );
+    assert!(log.contains("but nobody asked you"), "{log}");
+
+    // Its name or harness in the words is a mention.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "Rev, can you look",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 3);
+    assert!(
+        log.contains("Rev, can you look\n\n(@ada mentioned you in #eng."),
+        "{log}"
+    );
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "the Fake agent should answer",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 4);
+    assert!(
+        log.contains("the Fake agent should answer\n\n(@ada mentioned you in #eng."),
+        "{log}"
+    );
+    // ...but a word that only contains it is not.
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "reviewing the logs now",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 5);
+    assert!(
+        log.contains("reviewing the logs now\n\n(@ada said this in #eng, not addressed to you.)"),
+        "{log}"
+    );
+
+    // The only agent in the room: whatever is not aimed at someone else is
+    // said to it, and it is told so.
+    shared.lock().unwrap().alone = true;
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "the build is green now",
+        &[],
+        "owner",
+    );
+    let log = turns_ended(&d, 6);
+    assert!(
+        log.contains(
+            "the build is green now\n\n(@ada said this in #eng, to whoever is listening.)"
+        ),
+        "{log}"
+    );
+    assert!(log.contains("You are the only agent in #eng."), "{log}");
+    say(
+        &shared,
+        &agent,
+        None,
+        "@ada",
+        "@bob lunch",
+        &[&bob],
+        "owner",
+    );
+    let log = turns_ended(&d, 7);
+    assert!(
+        log.contains("@bob lunch\n\n(@ada said this in #eng, not addressed to you.)"),
+        "{log}"
+    );
 }
 
 #[test]
