@@ -405,7 +405,7 @@ impl Live {
     }
 }
 
-/// Follow `name`'s session log on `c` after `agent.logs` with `follow: true`, until the
+/// Follow `name`'s transcript lines on `c` after `agent.logs` with `follow: true`, until the
 /// daemon closes the connection or shuts down.
 fn follow(ctx: &Ctx, c: &mut Conn, name: &str) -> Result<(), Failure> {
     let mut live = Live::default();
@@ -462,7 +462,7 @@ fn follow(ctx: &Ctx, c: &mut Conn, name: &str) -> Result<(), Failure> {
     }
 }
 
-/// `cortadis logs NAME [-f] [-n N]`.
+/// `cortadis logs NAME [-f] [-n N]`. Lines come from the daemon's transcript store.
 pub fn logs(
     ctx: &Ctx,
     socket: &Path,

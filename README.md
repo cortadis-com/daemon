@@ -29,7 +29,7 @@ Files, all under `~/.config/cortadis/` (`CORTADIS_HOME` overrides):
 
 - `agents/<name>.toml`: one file per agent spec (mode 0600).
 - `state/agents.json`: machine binding and whether each agent was running (for restart policies).
-- `transcripts/<name>/session.log`: each agent's session log (what `agent.logs` shows), encrypted with the agent's transcript key and size-capped. Older daemons kept it in plain text under `logs/agents/`; the daemon moves those in on start and deletes them.
+- `transcripts/<name>/`: each agent's history (session `.tr` files plus `history.tr` between sessions), encrypted with the agent's transcript key. `agent.logs`, attach replay and the dashboard read this store. Older daemons kept a plaintext `logs/agents/<name>.log` or an encrypted `session.log`; the daemon copies those lines in once and leaves the old files on disk.
 - `worktrees/<name>`: the agent's git worktree with `worktree = "auto"`. The worktree is of the whole repository that holds `dir`; when `dir` is not its top, `agent.get` has a note saying so and the session log a warning.
 
 Tokens only ever go to the OS keychain.
@@ -96,7 +96,7 @@ Questions and plans are decisions too:
 
 ## Session transcripts
 
-Every session gets a transcript under `transcripts/<agent>/`: the session start, each prompt with its origin (owner, org, outside, and who asked), complete output lines per stream (agent, thought, plan, usage, stderr, daemon), tool calls, decisions and their answers, turn ends with usage, and the session end. `agent.logs` reads the session log (`session.log` in the same folder, every line the daemon published for the agent, encrypted the same way); transcripts are the structured, durable record.
+Every session gets a transcript under `transcripts/<agent>/`: the session start, each prompt with its origin (owner, org, outside, and who asked), complete output lines per stream (agent, thought, plan, usage, stderr, daemon), tool calls, decisions and their answers, turn ends with usage, the session end, and the ACP updates used to replay an attach. Lines published between sessions go in `history.tr` in the same folder. `agent.logs`, `cortadis logs -f`, attach replay and the dashboard all read this store; decryption stays in the daemon.
 
 - `transcript.list {agent}`: sessions, newest first, with start, end, size, turns, records, `active` and `synced`.
 - `transcript.get {agent, session, from?, limit?}`: decrypted records, at most 1000 per page; `next` is the next `from`. `session` is a transcript id (`<start unix secs>-<session>`), a session number (its newest transcript) or `last`.

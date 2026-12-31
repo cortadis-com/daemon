@@ -31,7 +31,8 @@ pub struct Daemon {
     pub mcp: crate::mcp::Mcp,
     /// Session transcripts (records follow [`Daemon::emit`]).
     pub transcripts: crate::transcript::Transcripts,
-    /// Driver locks and replay for attached clients (`agent.attach`).
+    /// Driver locks for attached clients (`agent.attach`). Replay is read
+    /// from the transcript store.
     pub attach: crate::attach::Attach,
     /// Runs launchctl / systemctl for `service.*`; tests swap it out.
     pub service_runner: Box<dyn Runner>,

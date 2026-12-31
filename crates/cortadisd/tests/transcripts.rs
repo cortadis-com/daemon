@@ -226,8 +226,8 @@ fn logs(c: &mut Client, name: &str) -> Vec<String> {
     .lines
 }
 
-/// `agent.logs` reads the encrypted session log; no plaintext log is
-/// written, and an old plaintext one is moved in on start and deleted.
+/// `agent.logs` reads the transcript store; no plaintext log is written,
+/// and an old plaintext one is copied in on start and left on disk.
 #[test]
 fn session_log_is_encrypted_and_migrated() {
     let home = Home::new();
@@ -255,13 +255,13 @@ fn session_log_is_encrypted_and_migrated() {
         .lines;
     assert_eq!(tail, lines[lines.len() - 2..]);
     let tdir = d.home.0.join("transcripts/a");
-    assert!(tdir.join("session.log").exists());
+    assert!(tdir.join("history.tr").exists());
     for needle in ["echo: say", "-- turn ended", SECRET] {
         assert!(!files_contain(&tdir, needle), "{needle} on disk");
     }
-    assert!(!d.home.0.join("logs/agents").exists());
+    assert!(!tdir.join("session.log").exists());
 
-    // An older daemon's plaintext log: moved in once, then deleted.
+    // An older daemon's plaintext log: copied in once, files left readable.
     let (home, _) = d.stop();
     std::fs::remove_dir_all(home.0.join("transcripts/a")).unwrap();
     home.write("logs/agents/a.log.1", "old line one\n");
@@ -269,10 +269,13 @@ fn session_log_is_encrypted_and_migrated() {
     home.write("logs/agents/gone.log", "an agent that no longer exists\n");
     let d = TestDaemon::start_in(home);
     let mut c = d.client();
-    // As before, the rotated file is kept but not shown.
-    assert_eq!(logs(&mut c, "a"), ["old line two", "old line three"]);
-    assert!(tdir.join("session.log.1").exists());
-    assert!(!d.home.0.join("logs/agents").exists());
+    assert_eq!(
+        logs(&mut c, "a"),
+        ["old line one", "old line two", "old line three"]
+    );
+    assert!(d.home.0.join("logs/agents/a.log").exists());
+    assert!(d.home.0.join("logs/agents/a.log.1").exists());
+    assert!(d.home.0.join("logs/agents/gone.log").exists());
     assert!(!files_contain(&d.home.0.join("transcripts"), "old line"));
 }
 
@@ -399,4 +402,52 @@ fn uninstall_wipe_deletes_all_daemon_data() {
     }
     // Other things in the folder stay.
     assert!(user_home.exists());
+}
+
+/// Dashboard history is `agent.logs` with a tail; those lines come from
+/// the transcript store after a live session.
+#[test]
+fn dashboard_history_reads_transcripts() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "a"),
+        move_here: false,
+    })
+    .unwrap();
+    session(&d, &mut c, "a", &["hello dashboard"]);
+    let lines = c
+        .call::<AgentLogs>(&LogsParams {
+            name: "a".into(),
+            follow: false,
+            tail: Some(200),
+        })
+        .unwrap()
+        .lines;
+    let text = lines.join("\n");
+    assert!(text.contains("echo: hello dashboard"), "{text}");
+    assert!(text.contains("-- session"), "{text}");
+    assert!(!d.home.0.join("transcripts/a/session.log").exists());
+}
+
+/// Transcripts stay under the agent's size cap after several sessions.
+#[test]
+fn transcript_size_cap_prunes_old_sessions() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut s = spec(&d, "a");
+    s.transcript_max_mb = 1;
+    s.transcript_keep_days = 0;
+    c.call::<AgentCreate>(&CreateParams {
+        spec: s,
+        move_here: false,
+    })
+    .unwrap();
+    for i in 0..3 {
+        session(&d, &mut c, "a", &[&format!("cap {i}")]);
+    }
+    let listed = list(&mut c, "a");
+    assert!(!listed.is_empty());
+    let bytes: u64 = listed.iter().map(|t| t.size).sum();
+    assert!(bytes <= 1024 * 1024 + 64 * 1024, "{bytes} {listed:?}");
 }

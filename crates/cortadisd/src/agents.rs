@@ -361,7 +361,7 @@ fn persist(d: &Daemon, g: &Inner) {
     }
 }
 
-/// Append a line to the agent's (encrypted) session log and publish it.
+/// Append a line to the agent's transcript history and publish it.
 pub fn session_log(d: &Daemon, name: &str, session: Option<u64>, stream: OutputStream, line: &str) {
     let line = &*d.redact.apply(line);
     crate::transcript::log_line(d, name, stream, line);

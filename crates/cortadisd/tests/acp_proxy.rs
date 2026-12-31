@@ -660,6 +660,65 @@ fn old_subscriptions_do_not_get_attach_events() {
     assert!(!saw_attach);
 }
 
+/// A new attach after the first client disconnects still replays the last
+/// transcript entries (joined chunks).
+#[test]
+fn attach_replay_after_reconnect() {
+    let d = TestDaemon::with_fake("");
+    let mut c = d.client();
+    let mut ev = events(&d, "rev");
+    c.call::<AgentCreate>(&CreateParams {
+        spec: spec(&d, "rev"),
+        move_here: false,
+    })
+    .unwrap();
+    c.call::<AgentRun>(&RunParams {
+        name: "rev".into(),
+        prompt: Some("hello".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    wait_event(&mut ev, |e| {
+        matches!(e, Event::SessionTurnEnded { .. }).then_some(())
+    });
+
+    let mut first = d.client();
+    let a = first
+        .call::<AgentAttach>(&cortadis_daemon_protocol::attach::AttachParams {
+            name: "rev".into(),
+            client: "one".into(),
+            take_over: false,
+            history: true,
+        })
+        .unwrap();
+    let joined = a
+        .history
+        .iter()
+        .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .and_then(|u| u["content"]["text"].as_str())
+        .unwrap_or("");
+    assert_eq!(joined, "echo: hello", "{:?}", a.history);
+    drop(first);
+
+    let mut second = d.client();
+    let b = second
+        .call::<AgentAttach>(&cortadis_daemon_protocol::attach::AttachParams {
+            name: "rev".into(),
+            client: "two".into(),
+            take_over: true,
+            history: true,
+        })
+        .unwrap();
+    let joined = b
+        .history
+        .iter()
+        .find(|u| u["sessionUpdate"] == "agent_message_chunk")
+        .and_then(|u| u["content"]["text"].as_str())
+        .unwrap_or("");
+    assert_eq!(joined, "echo: hello", "{:?}", b.history);
+    assert!(!d.home.0.join("transcripts/rev/session.log").exists());
+}
+
 /// The names in the thread's latest `available_commands_update`.
 fn command_names(m: &Value, sid: &str) -> Option<Vec<String>> {
     if m["method"] != "session/update" || m["params"]["sessionId"] != sid {
