@@ -1,9 +1,9 @@
 //! The Decisions overlay (cortadis-com/daemon#15): everything agents are waiting on, one
 //! at a time, answered with the options as buttons. Permissions and trust gates are
 //! approve or deny; questions and plans have their own choices, a recommended one, and
-//! often a free-text answer.
+//! often a free-text answer. A plan's body (or any long detail) wraps and scrolls.
 
-use super::source::{Action, Decision};
+use super::source::{Action, Decision, DecisionKind};
 use super::theme::Theme;
 use super::widgets::{centered, fit, hints, modal};
 use crossterm::event::{KeyCode, KeyEvent};
@@ -27,6 +27,10 @@ pub struct Decide {
     pub choice: usize,
     /// Typing a free-text answer.
     pub text: Option<String>,
+    /// First shown line of the selected decision's detail (a plan scrolls).
+    pub scroll: usize,
+    /// Detail lines below the window at the last draw, so scrolling stops at the end.
+    more: usize,
     list_hits: Vec<(usize, Rect)>,
     choice_hits: Vec<(usize, Rect)>,
 }
@@ -52,6 +56,8 @@ impl Decide {
             sel: start,
             choice: 0,
             text: None,
+            scroll: 0,
+            more: 0,
             list_hits: Vec::new(),
             choice_hits: Vec::new(),
         };
@@ -71,6 +77,17 @@ impl Decide {
         self.sel = self.sel.min(shown.len().saturating_sub(1));
         self.choice = shown.get(self.sel).and_then(|d| d.recommended).unwrap_or(0);
         self.text = None;
+        self.scroll = 0;
+        self.more = 0;
+    }
+
+    /// Scroll the detail (a plan) by `delta` lines, within what there is.
+    pub fn scroll_by(&mut self, delta: isize) {
+        if delta > 0 {
+            self.scroll += (delta as usize).min(self.more);
+        } else {
+            self.scroll = self.scroll.saturating_sub(delta.unsigned_abs());
+        }
     }
 
     /// After an answer: stay on the same slot (now the next decision), or close when none
@@ -138,6 +155,16 @@ impl Decide {
             KeyCode::Char('n') if d.kind.is_yes_no() => {
                 return Outcome::Answer(Box::new(Action::Deny(d.id.clone())));
             }
+            // A plan's yes and no.
+            KeyCode::Char(c @ ('y' | 'n')) if d.kind == DecisionKind::Plan => {
+                let want = if c == 'y' { "yes" } else { "no" };
+                if let Some(i) = d.choices.iter().position(|x| x.value == want) {
+                    return action_for(d, i, None)
+                        .map_or(Outcome::Stay, |a| Outcome::Answer(Box::new(a)));
+                }
+            }
+            KeyCode::PageDown | KeyCode::Char('J') => self.scroll_by(5),
+            KeyCode::PageUp | KeyCode::Char('K') => self.scroll_by(-5),
             KeyCode::Enter | KeyCode::Char(' ') => return self.pick(d),
             _ => {}
         }
@@ -162,7 +189,17 @@ impl Decide {
 
     pub fn draw(&mut self, frame: &mut Frame, t: &Theme, area: Rect, all: &[Decision]) {
         let shown = self.shown(all);
-        let box_area = centered(area, 108, 24);
+        // A long detail (a plan) gets the screen's height to show more of it at once.
+        let long = shown.get(self.sel).is_some_and(|d| d.context.len() > 6);
+        let box_area = centered(
+            area,
+            108,
+            if long {
+                area.height.saturating_sub(4).max(24)
+            } else {
+                24
+            },
+        );
         frame.render_widget(Clear, box_area);
         let title = match &self.agent {
             None => format!("Decisions · {} waiting", shown.len()),
@@ -175,6 +212,7 @@ impl Decide {
                 ("↑↓", "decision"),
                 ("←→", "choice"),
                 ("1-9", "pick"),
+                ("pgup/pgdn", "scroll"),
                 ("enter", "answer"),
                 ("esc", "close"),
             ]
@@ -271,28 +309,28 @@ impl Decide {
                 ),
             ]),
             Line::default(),
-            Line::from(Span::styled(
-                d.prompt.clone(),
+        ];
+        for l in wrap(&d.prompt, w) {
+            lines.push(Line::from(Span::styled(
+                l,
                 Style::new().fg(t.text).add_modifier(Modifier::BOLD),
+            )));
+        }
+        lines.push(Line::default());
+
+        // Below the detail: who asked, the choices as buttons (wrapping onto new rows
+        // when they don't fit), the free-text input, and the same answer as a command.
+        let mut foot = vec![
+            Line::default(),
+            Line::from(Span::styled(
+                format!("asked by {} · {} ago · {}", d.asked_by, d.age, d.timeout),
+                Style::new().fg(t.faint),
             )),
             Line::default(),
         ];
-        for c in &d.context {
-            lines.push(Line::from(vec![
-                Span::styled("┃ ", Style::new().fg(t.line_focus)),
-                Span::styled(fit(c, w.saturating_sub(2)), Style::new().fg(t.text)),
-            ]));
-        }
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!("asked by {} · {} ago · {}", d.asked_by, d.age, d.timeout),
-            Style::new().fg(t.faint),
-        )));
-        lines.push(Line::default());
-        let choices_y = detail.y + lines.len() as u16;
-
-        // Choices as buttons, wrapping onto a new row when they don't fit.
+        let choices_at = foot.len();
         let mut rows: Vec<Vec<Span>> = vec![vec![]];
+        let mut hits = Vec::new();
         let mut x = 0usize;
         let mut row_i = 0u16;
         let n = Self::choices_len(d);
@@ -323,10 +361,7 @@ impl Decide {
             } else {
                 Style::new().fg(t.text).bg(t.selected)
             };
-            self.choice_hits.push((
-                i,
-                Rect::new(detail.x + x as u16, choices_y + row_i, tw as u16, 1),
-            ));
+            hits.push((i, x as u16, row_i, tw as u16));
             let last = rows.len() - 1;
             rows[last].push(Span::styled(text, style));
             rows[last].push(Span::raw("  "));
@@ -334,13 +369,13 @@ impl Decide {
         }
         for (i, r) in rows.into_iter().enumerate() {
             if i > 0 {
-                lines.push(Line::default());
+                foot.push(Line::default());
             }
-            lines.push(Line::from(r));
+            foot.push(Line::from(r));
         }
-        lines.push(Line::default());
+        foot.push(Line::default());
         if let Some(text) = &self.text {
-            lines.push(Line::from(vec![
+            foot.push(Line::from(vec![
                 Span::styled(
                     format!("{}  ", d.free_text.clone().unwrap_or_default()),
                     Style::new().fg(t.faint),
@@ -350,7 +385,7 @@ impl Decide {
                     Style::new().fg(t.text).bg(t.selected),
                 ),
             ]));
-            lines.push(Line::default());
+            foot.push(Line::default());
         }
         let preview = action_for(
             d,
@@ -359,12 +394,103 @@ impl Decide {
         )
         .map(|a| a.command())
         .unwrap_or_else(|| format!("{} decide {} --text '…'", super::spec::CLI, d.id));
-        lines.push(Line::from(vec![
+        foot.push(Line::from(vec![
             Span::styled("Same as  ", Style::new().fg(t.faint)),
             Span::styled(format!("$ {preview}"), Style::new().fg(t.accent)),
         ]));
+
+        // The detail (a command, a plan) wrapped, in the rows left over; it scrolls.
+        let body: Vec<String> = d
+            .context
+            .iter()
+            .flat_map(|c| wrap(c, w.saturating_sub(2)))
+            .collect();
+        let room = (detail.height as usize)
+            .saturating_sub(lines.len() + foot.len())
+            .max(1);
+        let fits = body.len() <= room;
+        let window = if fits {
+            room
+        } else {
+            room.saturating_sub(1).max(1)
+        };
+        self.scroll = self.scroll.min(body.len().saturating_sub(window));
+        let shown_body = &body[self.scroll.min(body.len())..(self.scroll + window).min(body.len())];
+        for c in shown_body {
+            lines.push(Line::from(vec![
+                Span::styled("┃ ", Style::new().fg(t.line_focus)),
+                Span::styled(c.clone(), Style::new().fg(t.text)),
+            ]));
+        }
+        self.more = body.len().saturating_sub(self.scroll + shown_body.len());
+        if !fits {
+            let above = if self.scroll > 0 {
+                format!("{} above · ", self.scroll)
+            } else {
+                String::new()
+            };
+            let below = if self.more > 0 {
+                format!("{} more lines below", self.more)
+            } else {
+                "end".to_owned()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  {above}{below} · pgup/pgdn"),
+                Style::new().fg(t.faint),
+            )));
+        }
+        let choices_y = detail.y + (lines.len() + choices_at) as u16;
+        for (i, x, row, tw) in hits {
+            self.choice_hits
+                .push((i, Rect::new(detail.x + x, choices_y + row, tw, 1)));
+        }
+        lines.extend(foot);
         frame.render_widget(Paragraph::new(lines), detail);
     }
+}
+
+/// `s` cut into lines of at most `width` columns, at spaces where it can.
+fn wrap(s: &str, width: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthStr;
+    if width == 0 {
+        return vec![String::new()];
+    }
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in s.split(' ') {
+        let sep = usize::from(!line.is_empty());
+        if line.width() + sep + word.width() <= width {
+            if sep == 1 {
+                line.push(' ');
+            }
+            line.push_str(word);
+            continue;
+        }
+        if !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        // A word longer than the line: cut it.
+        let mut rest = word;
+        while rest.width() > width {
+            let (mut used, mut cut) = (0, 0);
+            for (i, c) in rest.char_indices() {
+                let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                if used + cw > width {
+                    break;
+                }
+                used += cw;
+                cut = i + c.len_utf8();
+            }
+            if cut == 0 {
+                cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            out.push(rest[..cut].to_owned());
+            rest = &rest[cut..];
+        }
+        line.push_str(rest);
+    }
+    out.push(line);
+    out
 }
 
 #[cfg(test)]

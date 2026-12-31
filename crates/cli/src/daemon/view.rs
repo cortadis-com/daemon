@@ -5,7 +5,7 @@ use super::DAEMON;
 use crate::ui;
 use anstyle::Style;
 use cortadis_daemon_protocol::agent::{AgentInfo, AgentState, Directory, FIELDS, Limits};
-use cortadis_daemon_protocol::decision::Decision;
+use cortadis_daemon_protocol::decision::{Decision, DecisionKind};
 use cortadis_daemon_protocol::events::OutputStream;
 use cortadis_daemon_protocol::harness::{HarnessInfo, HarnessProtocol, VersionSupport};
 use cortadis_daemon_protocol::transcript::{Entry, Record, TranscriptInfo};
@@ -499,17 +499,32 @@ pub fn decisions(list: &[Decision]) {
         for l in d.prompt.lines() {
             crate::out!("  {l}");
         }
-        if let Some(detail) = &d.context.detail {
-            let one: String = detail
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(200)
-                .collect();
-            crate::out!("  {}", ui::muted(one));
+        match (&d.context.detail, d.kind) {
+            // A plan is what is being decided: all of it.
+            (Some(detail), DecisionKind::Plan) => {
+                for l in detail.lines() {
+                    crate::out!("  | {l}");
+                }
+            }
+            (Some(detail), _) => {
+                let one: String = detail
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
+                crate::out!("  {}", ui::muted(one));
+            }
+            (None, _) => {}
         }
-        let width = d.options.iter().map(|o| o.id.width()).max().unwrap_or(0);
+        let width = d
+            .options
+            .iter()
+            .map(|o| o.id.width())
+            .max()
+            .unwrap_or(0)
+            .max(if d.allow_text { "--text".len() } else { 0 });
         for o in &d.options {
             let rec = d.recommended.as_deref() == Some(o.id.as_str());
             let mut line = format!(
@@ -528,10 +543,15 @@ pub fn decisions(list: &[Decision]) {
             crate::out!("{line}");
         }
         if d.allow_text {
+            let what = if d.kind == DecisionKind::Plan {
+                "the changes to make (with changes, or alone)"
+            } else {
+                "or answer in your own words"
+            };
             crate::out!(
                 "  {}  {}",
                 ui::paint(ui::CMD, format!("{:<width$}", "--text")),
-                ui::muted("or answer in your own words")
+                ui::muted(what)
             );
         }
     }
