@@ -1199,10 +1199,13 @@ fn spawn_session(
         argv,
         &sandbox::Opts {
             // Forwarded by name into a tier 2 container.
+            // The MCP variable is only set once the reach is known below;
+            // forwarding an unset name passes nothing.
             env_keys: token
                 .iter()
                 .map(|(k, _)| k.clone())
                 .chain(mode_env.iter().map(|(k, _)| k.to_string()))
+                .chain((spec.harness == "codex").then(|| crate::mcp::CODEX_KEEP_OURS.to_string()))
                 .collect(),
             session: Some(session),
             ..Default::default()
@@ -1213,6 +1216,13 @@ fn spawn_session(
         cmd.env(var, value);
     }
     cmd.envs(mode_env.iter().copied());
+    // So the harness keeps the daemon's `cortadis` server over one of the
+    // same name in its own config. The spec's own `env` wins.
+    cmd.envs(
+        crate::mcp::harness_env(&spec.harness, &reach)
+            .into_iter()
+            .filter(|(k, _)| !spec.env.contains_key(*k)),
+    );
     cmd.env("CORTADIS_SESSION", session.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

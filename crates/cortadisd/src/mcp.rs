@@ -122,6 +122,24 @@ impl Reach {
     }
 }
 
+/// `codex-acp` skips a client's MCP server when the Codex config already
+/// defines one of the same name. `codex mcp add cortadis ...` (what the web
+/// app tells Codex users to run) would then hide the proxy and leave the
+/// session with the owner's own sign-in. This variable makes the client's
+/// server replace the config's entry instead.
+pub const CODEX_KEEP_OURS: &str = "DISABLE_MCP_CONFIG_FILTERING";
+
+/// Environment a harness needs so it keeps the daemon's `cortadis` server.
+/// Only for HTTP: with the stdio shim `codex-acp` merges our entry into a
+/// config entry of the same name, and refuses a `url` on a stdio server, so
+/// the session would fail instead of only missing the tools.
+pub fn harness_env(harness: &str, reach: &Reach) -> Vec<(&'static str, &'static str)> {
+    match (harness, reach) {
+        ("codex", Reach::Loopback | Reach::Http { .. }) => vec![(CODEX_KEEP_OURS, "true")],
+        _ => Vec::new(),
+    }
+}
+
 /// The folder holding an agent's session sockets.
 pub fn agent_dir(root: &Path, agent: &str) -> PathBuf {
     root.join("mcp").join(agent)
@@ -1084,6 +1102,25 @@ mod tests {
 
     fn tcp(a: &str) -> Peer {
         Peer::Tcp(a.parse().unwrap())
+    }
+
+    #[test]
+    fn codex_keeps_our_server_over_http_only() {
+        let ours = vec![(CODEX_KEEP_OURS, "true")];
+        assert_eq!(harness_env("codex", &Reach::Loopback), ours);
+        let http = Reach::Http {
+            url: "http://host.docker.internal:1/mcp".into(),
+        };
+        assert_eq!(harness_env("codex", &http), ours);
+        // codex-acp would refuse the merged stdio entry outright.
+        let socket = Reach::Socket {
+            inside: "/run/cortadis/mcp".into(),
+            shim: vec!["cortadisd".into(), "mcp-stdio".into()],
+        };
+        assert!(harness_env("codex", &socket).is_empty());
+        assert!(harness_env("codex", &Reach::Unavailable("none".into())).is_empty());
+        // Claude Code's shim already prefers the client's server.
+        assert!(harness_env("claude-code", &Reach::Loopback).is_empty());
     }
 
     #[test]
