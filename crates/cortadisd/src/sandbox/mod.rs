@@ -366,12 +366,13 @@ fn vm_prepare(
 /// How a session in the agent's container reaches the MCP proxy, and what
 /// the container needs for it. The container is shared by the agent's
 /// sessions and shells, so its mounts do not depend on the session:
-/// - Docker on Linux: the agent's socket folder and the daemon binary (for
-///   the stdio shim), bind-mounted; works in every network mode.
-/// - Docker on macOS (OrbStack, Docker Desktop): unix sockets do not cross
-///   into the VM, but `host.docker.internal` reaches the host's loopback:
-///   HTTP harnesses get the endpoint there (network full) or through the
-///   proxy sidecar (allowlist). Network none has no way out.
+/// - Docker on Linux: the agent's socket folder is bind-mounted; the
+///   harness runs the in-image shim. Works in every network mode.
+/// - Docker on macOS (OrbStack, Docker Desktop), and gVisor/Kata: host
+///   unix sockets do not cross into the VM, so the daemon bridges the
+///   shim over `docker exec -i`. HTTP harnesses still get
+///   `host.docker.internal` (network full) or the proxy sidecar
+///   (allowlist). Network none stays offline.
 fn vm_reach(
     d: &Daemon,
     spec: &AgentSpec,
@@ -384,48 +385,52 @@ fn vm_reach(
         return (Reach::Loopback, none);
     };
     let unavailable = |m: &str| (Reach::Unavailable(m.into()), vm::Mcp::default());
+    let shim = vec![vm::MCP_SHIM_IN_CONTAINER.into()];
+    let exec = |http: Option<String>, m: vm::Mcp| {
+        (
+            Reach::Exec {
+                inside: vm::MCP_BRIDGE_DIR.into(),
+                shim: shim.clone(),
+                docker: sel.cli.clone(),
+                container: container.into(),
+                http,
+            },
+            m,
+        )
+    };
     match (&sel.kind, os) {
         (vm::Kind::Docker { runtime: None }, vm::Os::Linux) => {
             let dir = crate::mcp::agent_dir(&d.paths.root, &spec.name);
             if let Err(e) = make_private_dir(&dir) {
                 return unavailable(&format!("{}: {e}", dir.display()));
             }
-            let Ok(exe) = std::env::current_exe() else {
-                return unavailable("the daemon binary was not found");
-            };
             let reach = Reach::Socket {
                 inside: vm::MCP_DIR_IN_CONTAINER.into(),
-                shim: vec![vm::MCP_EXE_IN_CONTAINER.into(), "mcp-stdio".into()],
+                shim,
             };
             let m = vm::Mcp {
                 dir: Some(dir),
-                exe: Some(exe),
                 bridge_port: None,
             };
             (reach, m)
         }
-        (vm::Kind::Docker { .. }, vm::Os::Linux) => {
-            unavailable("gVisor and Kata containers cannot reach a unix socket on the host")
-        }
+        (vm::Kind::Docker { runtime: Some(_) }, vm::Os::Linux) => exec(None, none),
         (vm::Kind::Docker { .. }, _) => match spec.network {
-            Network::Full => (
-                Reach::Http {
-                    url: format!("http://host.docker.internal:{port}/mcp"),
-                },
+            Network::Full => exec(
+                Some(format!("http://host.docker.internal:{port}/mcp")),
                 none,
             ),
-            Network::Allowlist => (
-                Reach::Http {
-                    url: format!("http://{container}-proxy:{}/mcp", vm::BRIDGE_MCP_PORT),
-                },
+            Network::Allowlist => exec(
+                Some(format!(
+                    "http://{container}-proxy:{}/mcp",
+                    vm::BRIDGE_MCP_PORT
+                )),
                 vm::Mcp {
                     bridge_port: Some(port),
                     ..vm::Mcp::default()
                 },
             ),
-            Network::None => unavailable(
-                "a container with network none on macOS has no way to the daemon (unix sockets do not cross into the VM)",
-            ),
+            Network::None => exec(None, none),
         },
         (vm::Kind::Apple, _) => {
             unavailable("Apple containers cannot reach the daemon on the host yet")
