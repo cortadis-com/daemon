@@ -1,0 +1,25 @@
+# Deliberately NOT a member of the root workspace (see its `[workspace]`
+# below): it depends on an OLD, already-published version of
+# cortadis-daemon-protocol (from crates.io) *and* this checkout's current
+# version (by path), under two different Rust names. The root workspace
+# resolves one version per crate name, so it can't express that; this crate
+# has its own Cargo.lock instead.
+#
+# PREV_VERSION is a placeholder: scripts/protocol-compat-check.sh copies this
+# directory to a scratch location and substitutes it with whatever version is
+# currently on crates.io before running `cargo test` there. Nothing here is
+# built by a plain `cargo build --workspace` / `cargo test --workspace`.
+[workspace]
+
+[package]
+name = "cortadis-protocol-compat"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# The last published protocol crate: stands in for an old client.
+protocol_old = { package = "cortadis-daemon-protocol", version = "=PREV_VERSION" }
+# This checkout's protocol crate: stands in for the current daemon.
+protocol_current = { package = "cortadis-daemon-protocol", path = "../protocol" }
+serde_json = "1"

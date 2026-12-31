@@ -1,11 +1,18 @@
 [package]
 name = "cortadis-daemon-protocol"
 description = "Local API types for the Cortadis daemon (JSON-RPC 2.0 over a Unix socket)"
-version.workspace = true
+# Independent of the workspace/daemon version: see README.md. The minor
+# version always equals PROTOCOL_VERSION (handshake.rs); patch releases are
+# additive wire changes, a new minor is a protocol version bump.
+version = "0.10.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+readme = "README.md"
+documentation = "https://docs.rs/cortadis-daemon-protocol"
+keywords = ["cortadis", "protocol", "jsonrpc", "daemon"]
+categories = ["api-bindings", "encoding"]
 
 [features]
 default = ["paths"]
