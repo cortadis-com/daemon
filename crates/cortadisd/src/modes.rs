@@ -25,14 +25,12 @@ use agent_client_protocol_schema::v1 as acp;
 use cortadis_daemon_protocol::agent::Permissions;
 use serde_json::Value;
 
-/// Mode ids for a permissions level, best first.
-pub fn candidates(p: Permissions) -> &'static [&'static str] {
-    match p {
-        Permissions::Ask => &["default", "read-only"],
-        Permissions::AutoEdits => &["acceptEdits", "workspace-write"],
-        // Bypass first; a harness whose policy turns bypass off still has
-        // its own reviewer, which asks no one either.
-        Permissions::Auto => &["bypassPermissions", "agent-full-access", "auto", "agent"],
+/// Mode ids for a permissions level, best first. Built-ins that publish a
+/// mapping use it; others (pi, configured commands) try every known id.
+pub fn candidates(harness: &str, p: Permissions) -> Vec<&'static str> {
+    match crate::harness::builtin(harness) {
+        Some(d) if d.modes.any() => d.modes.candidates(p).to_vec(),
+        _ => crate::harness::union_candidates(p),
     }
 }
 
@@ -40,16 +38,9 @@ pub fn candidates(p: Permissions) -> &'static [&'static str] {
 /// from the environment rather than as an ACP mode. The spec's own `env`
 /// wins.
 pub fn harness_env(harness: &str, p: Permissions) -> Vec<(&'static str, &'static str)> {
-    match harness {
-        "pi" => vec![(
-            "PI_ACPINATOR_APPROVAL",
-            match p {
-                Permissions::Ask => "all",
-                Permissions::AutoEdits => "mutating",
-                Permissions::Auto => "off",
-            },
-        )],
-        _ => Vec::new(),
+    match crate::harness::builtin(harness).and_then(|d| d.approval_env.as_ref()) {
+        Some(a) => vec![(a.var, a.value(p))],
+        None => Vec::new(),
     }
 }
 
@@ -131,10 +122,10 @@ pub fn offered(result: &Value) -> Option<Offer> {
 }
 
 /// The mode to use for `p`, or None if the harness offers none of ours.
-pub fn pick(offer: &Offer, p: Permissions) -> Option<String> {
-    candidates(p)
+pub fn pick(harness: &str, offer: &Offer, p: Permissions) -> Option<String> {
+    candidates(harness, p)
         .iter()
-        .find(|c| offer.values().iter().any(|v| v == *c))
+        .find(|c| offer.values().iter().any(|v| v == **c))
         .map(|c| c.to_string())
 }
 
@@ -158,13 +149,16 @@ mod tests {
         let o = offered(&claude_modes("auto")).unwrap();
         assert_eq!(o.current(), "auto");
         assert!(matches!(o, Offer::Modes { .. }));
-        assert_eq!(pick(&o, Permissions::Ask).as_deref(), Some("default"));
         assert_eq!(
-            pick(&o, Permissions::AutoEdits).as_deref(),
+            pick("claude-code", &o, Permissions::Ask).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            pick("claude-code", &o, Permissions::AutoEdits).as_deref(),
             Some("acceptEdits")
         );
         assert_eq!(
-            pick(&o, Permissions::Auto).as_deref(),
+            pick("claude-code", &o, Permissions::Auto).as_deref(),
             Some("bypassPermissions")
         );
     }
@@ -200,13 +194,16 @@ mod tests {
                 ],
             }
         );
-        assert_eq!(pick(&o, Permissions::Ask).as_deref(), Some("read-only"));
         assert_eq!(
-            pick(&o, Permissions::AutoEdits).as_deref(),
+            pick("codex", &o, Permissions::Ask).as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            pick("codex", &o, Permissions::AutoEdits).as_deref(),
             Some("workspace-write")
         );
         assert_eq!(
-            pick(&o, Permissions::Auto).as_deref(),
+            pick("codex", &o, Permissions::Auto).as_deref(),
             Some("agent-full-access")
         );
     }
@@ -216,7 +213,10 @@ mod tests {
         let v = json!({"modes": {"currentModeId": "default", "availableModes": [
             {"id": "default", "name": "Manual"}, {"id": "auto", "name": "Auto"}]}});
         let o = offered(&v).unwrap();
-        assert_eq!(pick(&o, Permissions::Auto).as_deref(), Some("auto"));
+        assert_eq!(
+            pick("claude-code", &o, Permissions::Auto).as_deref(),
+            Some("auto")
+        );
     }
 
     #[test]
@@ -224,6 +224,9 @@ mod tests {
         assert_eq!(offered(&json!({"sessionId": "s"})), None);
         let v =
             json!({"modes": {"currentModeId": "a", "availableModes": [{"id": "a", "name": "A"}]}});
-        assert_eq!(pick(&offered(&v).unwrap(), Permissions::Ask), None);
+        assert_eq!(
+            pick("claude-code", &offered(&v).unwrap(), Permissions::Ask),
+            None
+        );
     }
 }

@@ -10,6 +10,10 @@
 //! get adapters in #12; until then a harness can be
 //! run by pointing `[harnesses.<name>] command` in `daemon.toml` at any ACP
 //! agent command.
+//!
+//! Everything harness-specific lives on [`Descriptor`].
+
+mod descriptor;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -21,178 +25,21 @@ use cortadis_daemon_protocol::rpc::{RpcError, codes};
 
 use crate::config::Config;
 
-/// The ACP path for a built-in harness.
-pub struct Acp {
-    /// The session command (the shim).
-    pub command: &'static [&'static str],
-    pub install: &'static str,
-    pub install_url: &'static str,
-    /// The shim versions this daemon is tested with: `>=min, <max`; empty
-    /// for none (no version gate).
-    pub supported: &'static str,
-    /// Other adapter commands, tried in order when `command` is not on PATH.
-    pub fallbacks: &'static [&'static str],
-}
+pub use descriptor::{Acp, DESCRIPTORS, Descriptor, union_candidates};
 
-pub struct Known {
-    pub name: &'static str,
-    pub display: &'static str,
-    /// The harness's own CLI.
-    pub cli: &'static str,
-    pub install_url: &'static str,
-    pub acp: Option<Acp>,
-}
+/// Built-in descriptors, in #346 order. Same table as [`DESCRIPTORS`].
+pub const KNOWN: &[Descriptor] = DESCRIPTORS;
 
-const fn h(
-    name: &'static str,
-    display: &'static str,
-    cli: &'static str,
-    url: &'static str,
-) -> Known {
-    Known {
-        name,
-        display,
-        cli,
-        install_url: url,
-        acp: None,
-    }
-}
+/// Kept so callers that looked up a `Known` harness still compile.
+pub type Known = Descriptor;
 
-/// The 20 harnesses, in the order of #346. Commands and links for 3 to 20
-/// are confirmed per adapter in #12.
-pub const KNOWN: &[Known] = &[
-    Known {
-        name: "claude-code",
-        display: "Claude Code",
-        cli: "claude",
-        install_url: "https://docs.claude.com/en/docs/claude-code/setup",
-        acp: Some(Acp {
-            command: &["claude-agent-acp"],
-            install: "npm install -g @agentclientprotocol/claude-agent-acp",
-            install_url: "https://github.com/agentclientprotocol/claude-agent-acp",
-            supported: ">=0.100.0, <1.0.0",
-            fallbacks: &[],
-        }),
-    },
-    Known {
-        name: "codex",
-        display: "Codex CLI",
-        cli: "codex",
-        install_url: "https://github.com/openai/codex",
-        acp: Some(Acp {
-            command: &["codex-acp"],
-            install: "npm install -g @agentclientprotocol/codex-acp",
-            install_url: "https://github.com/agentclientprotocol/codex-acp",
-            supported: ">=2.0.0, <3.0.0",
-            fallbacks: &[],
-        }),
-    },
-    h(
-        "copilot",
-        "GitHub Copilot CLI",
-        "copilot",
-        "https://github.com/github/copilot-cli",
-    ),
-    h(
-        "hermes",
-        "Hermes Agent",
-        "hermes",
-        "https://github.com/NousResearch/hermes-agent",
-    ),
-    h(
-        "openclaw",
-        "OpenClaw",
-        "openclaw",
-        "https://github.com/openclaw/openclaw",
-    ),
-    Known {
-        name: "pi",
-        display: "pi",
-        cli: "pi",
-        install_url: "https://github.com/badlogic/pi-mono",
-        acp: Some(Acp {
-            // Both drive `pi --mode rpc`; two adapters with their own
-            // version lines, so no version gate.
-            command: &["pi-acp"],
-            install: "npm install -g pi-acp (or pi-acpinator)",
-            install_url: "https://github.com/svkozak/pi-acp",
-            supported: "",
-            fallbacks: &["pi-acpinator"],
-        }),
-    },
-    h(
-        "opencode",
-        "OpenCode",
-        "opencode",
-        "https://opencode.ai/docs/",
-    ),
-    h(
-        "cursor",
-        "Cursor CLI",
-        "cursor-agent",
-        "https://cursor.com/cli",
-    ),
-    h(
-        "gemini",
-        "Gemini CLI",
-        "gemini",
-        "https://github.com/google-gemini/gemini-cli",
-    ),
-    h("grok", "Grok Build", "grok", "https://x.ai"),
-    h("kilo", "Kilo Code CLI", "kilo", "https://kilo.ai/cli"),
-    h(
-        "openhands",
-        "OpenHands CLI",
-        "openhands",
-        "https://docs.all-hands.dev",
-    ),
-    h("cline", "Cline CLI", "cline", "https://cline.bot/cli"),
-    h(
-        "aider",
-        "Aider",
-        "aider",
-        "https://aider.chat/docs/install.html",
-    ),
-    h(
-        "qwen",
-        "Qwen Code",
-        "qwen",
-        "https://github.com/QwenLM/qwen-code",
-    ),
-    h(
-        "crush",
-        "Crush",
-        "crush",
-        "https://github.com/charmbracelet/crush",
-    ),
-    h(
-        "letta",
-        "Letta Code",
-        "letta",
-        "https://github.com/letta-ai/letta-code",
-    ),
-    h(
-        "auggie",
-        "Auggie",
-        "auggie",
-        "https://docs.augmentcode.com/cli/overview",
-    ),
-    h("amp", "Amp", "amp", "https://ampcode.com/manual"),
-    h(
-        "droid",
-        "Factory Droid",
-        "droid",
-        "https://docs.factory.ai/cli/getting-started/quickstart",
-    ),
-];
-
-pub fn builtin(name: &str) -> Option<&'static Known> {
-    KNOWN.iter().find(|k| k.name == name)
+pub fn builtin(name: &str) -> Option<&'static Descriptor> {
+    descriptor::get(name)
 }
 
 /// Every harness name: built in plus configured.
 pub fn known(config: &Config) -> Vec<String> {
-    let mut v: Vec<String> = KNOWN.iter().map(|k| k.name.to_string()).collect();
+    let mut v: Vec<String> = DESCRIPTORS.iter().map(|k| k.id.to_string()).collect();
     v.extend(config.harnesses.keys().cloned());
     v.sort();
     v.dedup();
@@ -252,17 +99,15 @@ pub fn launch(config: &Config, name: &str) -> Result<Launch, RpcError> {
     }
 }
 
-/// The adapter's command, or the first fallback on PATH when it is not.
+/// The first adapter command on PATH, or the first in preference order.
 fn adapter_command(a: &Acp) -> Vec<String> {
-    let primary = || a.command.iter().map(|s| s.to_string()).collect();
-    if a.fallbacks.is_empty() || a.command.first().is_some_and(|c| which(c).is_some()) {
-        return primary();
-    }
-    a.fallbacks
+    let owned = |cmd: &&[&str]| cmd.iter().map(|s| s.to_string()).collect();
+    a.commands
         .iter()
-        .find(|c| which(c).is_some())
-        .map(|c| vec![c.to_string()])
-        .unwrap_or_else(primary)
+        .find(|cmd| cmd.first().is_some_and(|c| which(c).is_some()))
+        .or(a.commands.first())
+        .map(owned)
+        .unwrap_or_default()
 }
 
 /// `cmd` on PATH (or as given, if it has a slash).
@@ -339,10 +184,11 @@ pub fn drift_message(name: &str, range: Option<&str>, version: &str) -> Option<S
     }
 }
 
-/// `<path> --version`, first version-looking token. Runs only on request.
-async fn version_of(path: &Path) -> Option<String> {
+/// Version probe (`--version` unless the descriptor says otherwise), first
+/// version-looking token. Runs only on request.
+async fn version_of(path: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = tokio::process::Command::new(path);
-    cmd.arg("--version")
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -352,6 +198,12 @@ async fn version_of(path: &Path) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     parse_version(&text).map(|(a, b, c)| format!("{a}.{b}.{c}"))
+}
+
+fn probe_args(name: &str) -> &'static [&'static str] {
+    builtin(name)
+        .map(|d| d.version_probe)
+        .unwrap_or(&["--version"])
 }
 
 // Detection.
@@ -401,10 +253,11 @@ fn base_info(config: &Config, name: &str) -> HarnessInfo {
 /// Detect one harness. `probe` also starts it to ask about sign-in.
 pub async fn detect(config: &Config, name: &str, probe: bool, cwd: &Path) -> HarnessInfo {
     let mut info = base_info(config, name);
+    let args = probe_args(name);
     if let Some(cli) = &info.cli
         && let Some(p) = which(cli)
     {
-        info.cli_version = version_of(&p).await;
+        info.cli_version = version_of(&p, args).await;
         info.cli_path = Some(p.display().to_string());
         info.installed = true;
     }
@@ -417,7 +270,7 @@ pub async fn detect(config: &Config, name: &str, probe: bool, cwd: &Path) -> Har
             }
             // Configured commands may not take --version; only ask shims.
             if !info.configured || info.command.len() == 1 {
-                info.version = version_of(&p).await;
+                info.version = version_of(&p, args).await;
             }
         } else {
             info.note = Some(match &info.install_hint {
@@ -513,7 +366,12 @@ pub async fn list(config: &Config, probe: bool, cwd: &Path) -> Vec<HarnessInfo> 
         }
     }
     // Built-ins in #346 order, then configured extras by name.
-    let order = |n: &str| KNOWN.iter().position(|k| k.name == n).unwrap_or(usize::MAX);
+    let order = |n: &str| {
+        DESCRIPTORS
+            .iter()
+            .position(|k| k.id == n)
+            .unwrap_or(usize::MAX)
+    };
     out.sort_by(|a, b| {
         order(&a.name)
             .cmp(&order(&b.name))
@@ -604,7 +462,7 @@ mod tests {
     fn twenty_known_with_links() {
         assert_eq!(KNOWN.len(), 20);
         for k in KNOWN {
-            assert!(k.install_url.starts_with("https://"), "{}", k.name);
+            assert!(k.install_url.starts_with("https://"), "{}", k.id);
         }
         let c = Config::default();
         assert_eq!(

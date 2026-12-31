@@ -17,46 +17,22 @@ use crate::daemon::Daemon;
 
 /// The variable a built-in harness reads its token from.
 fn builtin_env(harness: &str) -> Option<&'static str> {
-    match harness {
-        // A long-lived OAuth token from `claude setup-token`.
-        "claude-code" => Some("CLAUDE_CODE_OAUTH_TOKEN"),
-        // An OpenAI API key; codex-acp offers it as an auth method and
-        // `codex` reads it for non-interactive runs.
-        "codex" => Some("CODEX_API_KEY"),
-        // pi reads each provider's own key; Anthropic's is the one stored.
-        "pi" => Some("ANTHROPIC_API_KEY"),
-        _ => None,
-    }
+    crate::harness::builtin(harness).and_then(|d| d.token_env)
 }
 
 /// Other variables the harness signs in with. When the spec sets one of
 /// these (or the token variable) itself, the owner is passing their own
 /// credentials and no stored token is needed.
 fn alternatives(harness: &str) -> &'static [&'static str] {
-    match harness {
-        "claude-code" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-        "codex" => &["OPENAI_API_KEY"],
-        "pi" => &[
-            "OPENAI_API_KEY",
-            "GEMINI_API_KEY",
-            "OPENROUTER_API_KEY",
-            "MISTRAL_API_KEY",
-            "GROQ_API_KEY",
-            "XAI_API_KEY",
-            "DEEPSEEK_API_KEY",
-        ],
-        _ => &[],
-    }
+    crate::harness::builtin(harness)
+        .map(|d| d.token_alternatives)
+        .unwrap_or(&[])
 }
 
 /// A sign-in file the harness keeps in its own (sandbox-writable) state,
 /// relative to HOME: when it exists, no stored token is needed.
 fn state_sign_in(harness: &str) -> Option<&'static str> {
-    match harness {
-        // `pi /login` and saved API keys.
-        "pi" => Some(".pi/agent/auth.json"),
-        _ => None,
-    }
+    crate::harness::builtin(harness).and_then(|d| d.state_sign_in)
 }
 
 /// The variable the stored token goes in: `[harnesses.<name>] token_env`
@@ -72,12 +48,12 @@ pub fn token_env(config: &Config, harness: &str) -> Option<String> {
 /// Every token variable, so sandboxed processes never inherit one from the
 /// daemon's own environment.
 pub fn all_envs(config: &Config) -> Vec<String> {
-    let mut v: Vec<String> = ["claude-code", "codex", "pi"]
+    let mut v: Vec<String> = crate::harness::DESCRIPTORS
         .iter()
-        .flat_map(|h| {
-            builtin_env(h)
+        .flat_map(|d| {
+            d.token_env
                 .into_iter()
-                .chain(alternatives(h).iter().copied())
+                .chain(d.token_alternatives.iter().copied())
         })
         .map(str::to_string)
         .collect();
@@ -94,12 +70,10 @@ pub fn all_envs(config: &Config) -> Vec<String> {
 
 /// What to run to store a token.
 pub fn hint(harness: &str) -> String {
-    match harness {
-        "claude-code" => "run `claude setup-token`, then `cortadis harness login claude-code` and paste the token".into(),
-        "codex" => "create an API key at https://platform.openai.com/api-keys, then run `cortadis harness login codex` and paste it".into(),
-        "pi" => "sign in with `pi` (`/login`, kept in ~/.pi/agent/auth.json), or run `cortadis harness login pi` and paste an Anthropic API key".into(),
-        other => format!("run `cortadis harness login {other}` and paste the token"),
-    }
+    crate::harness::builtin(harness)
+        .and_then(|d| d.login_hint)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("run `cortadis harness login {harness}` and paste the token"))
 }
 
 fn key(harness: &str) -> String {

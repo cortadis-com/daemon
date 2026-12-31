@@ -656,12 +656,12 @@ fn set_mode(
         return None;
     };
     let current = offer.current().to_string();
-    let Some(want) = modes::pick(&offer, s.permissions) else {
+    let Some(want) = modes::pick(&s.harness, &offer, s.permissions) else {
         log(&format!(
             "{} offers none of the modes for permissions {} ({}); staying in {current}",
             s.harness,
             s.permissions,
-            modes::candidates(s.permissions).join(", ")
+            modes::candidates(&s.harness, s.permissions).join(", ")
         ));
         agents::with_session(d, &s.name, s.session, |si| si.mode = Some(current.clone()));
         ready(d, s, phase, sid, resumed);
