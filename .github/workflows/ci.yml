@@ -92,6 +92,24 @@ jobs:
       - run: scripts/budget.sh target/release/cortadisd
       - run: scripts/check-production.sh target/release/cortadisd
 
+  # Daemon issue #49 item 6 ("Protocol stability"): an old client (built
+  # against the last published cortadis-daemon-protocol) must still be able
+  # to parse what the current daemon's types produce. Looks up crates.io
+  # itself, independent of the main workspace build, and passes with a skip
+  # message until the first version is published.
+  protocol-compat:
+    name: protocol compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: protocol-compat
+      - run: scripts/protocol-compat-check.sh
+
   # The CLI is Unix only (Unix sockets, termios, `exec`), so on Windows its
   # modules are excluded with `#[cfg(unix)]` in crates/cli/src/main.rs and
   # crates/cli/tests/daemon_cli.rs, and the binary is a stub.

@@ -6,6 +6,10 @@ The local daemon (`cortadisd`, `crates/cortadisd`) runs agent harnesses on your 
 
 The CLI speaks daemon protocol 10 (minimum 2). A daemon that only speaks 1 (or a CLI that only speaks 1) fails the handshake with exit 10 and says which side to upgrade.
 
+## Protocol and versioning
+
+`cortadis-daemon-protocol` (`crates/protocol`) is published to crates.io on its own semver, independent of the daemon's and CLI's own version: a client (the desktop app, a third-party tool) can depend on it without pulling in the rest of this repo. CI's `protocol compatibility` job (`scripts/protocol-compat-check.sh`) checks each change against the last published version, so a client built against it keeps working against the current daemon. See [crates/protocol/README.md](../crates/protocol/README.md) for the versioning rule (`0.N.x` tracks the wire protocol version `N`) and what counts as additive.
+
 ## Finding the daemon
 
 The socket is `daemon.sock` in the daemon's folder: `$CORTADIS_HOME`, else `$XDG_CONFIG_HOME/cortadis`, else `~/.config/cortadis`. Override it with `--daemon-socket PATH` or `CORTADIS_DAEMON_SOCKET`. `CORTADIS_SOCKET` (the daemon's own override) is honored too, unless it holds a URL (the CLI uses it for the WebSocket URL). The full tree, both flavors, precedence, secrets and migrations are in [config-layout.md](config-layout.md).

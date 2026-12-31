@@ -188,4 +188,25 @@ mod tests {
         assert!(!e.daemon_too_old());
         assert!(e.message().contains("upgrade the client"));
     }
+
+    /// The crate's version is `0.N.x` where `N` is [`PROTOCOL_VERSION`] (see
+    /// the crate README). This fails the build if someone bumps
+    /// `PROTOCOL_VERSION` without also bumping the crate's minor version in
+    /// `Cargo.toml` (a new `0.(N+1).0`), or vice versa.
+    #[test]
+    fn crate_version_matches_protocol_version() {
+        let major: u32 = env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap();
+        let minor: u32 = env!("CARGO_PKG_VERSION_MINOR").parse().unwrap();
+        assert_eq!(
+            major, 0,
+            "cortadis-daemon-protocol is still pre-1.0: version must be 0.N.x"
+        );
+        assert_eq!(
+            minor, PROTOCOL_VERSION,
+            "crate version is 0.{minor}.x but PROTOCOL_VERSION is {PROTOCOL_VERSION}: \
+             bump the crate's minor version in crates/protocol/Cargo.toml (and the workspace \
+             dependency line in the root Cargo.toml) to 0.{PROTOCOL_VERSION}.0, or revert the \
+             PROTOCOL_VERSION change"
+        );
+    }
 }
