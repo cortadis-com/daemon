@@ -16,8 +16,8 @@ use super::source::{
 use super::spec;
 use crate::daemon::fail::{self, Failure};
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, AgentState, CreateParams, Directory, ExitReason, NameParams, OnTimeout, RmParams,
-    RoomParams, RunParams, UpdateParams,
+    AgentInfo, AgentState, CreateParams, Directory, ExitReason, GitDiff, NameParams, OnTimeout,
+    RmParams, RoomParams, RunParams, UpdateParams,
 };
 use cortadis_daemon_protocol::base64;
 use cortadis_daemon_protocol::client::ClientError;
@@ -878,6 +878,14 @@ impl DaemonSource {
                 )?;
                 self.upsert_harness(info);
             }
+            Action::TrustGit(n) => {
+                c.call::<methods::AgentTrustGit>(&name(n), Some(n))?;
+                self.log(
+                    n,
+                    LogKind::System,
+                    "accepted the current git settings as the baseline",
+                );
+            }
             Action::Approve(id)
             | Action::Deny(id)
             | Action::Decide(id, _)
@@ -1207,6 +1215,17 @@ impl Source for DaemonSource {
                 signal: None,
             });
         }
+    }
+
+    fn git_diff(&mut self, agent: &str) -> Result<GitDiff, String> {
+        let c = self.conn()?;
+        c.call::<methods::AgentGitDiff>(
+            &NameParams {
+                name: agent.to_owned(),
+            },
+            Some(agent),
+        )
+        .map_err(say)
     }
 }
 

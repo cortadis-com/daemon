@@ -44,6 +44,7 @@ Every command has `--help` with an example.
 | `cortadis agent rm NAME... [--retire]` | Stop and remove from this machine. The Cortadis agent stays, with its rooms and history, bound to no machine; `--retire` deletes it too. |
 | `cortadis agent join NAME ROOM` / `leave NAME ROOM` | Add to or take out of a room. |
 | `cortadis agent move NAME --to MACHINE` | Bind the agent to another machine; it then refuses to run here. |
+| `cortadis agent trust-git NAME [--yes]` | Show git settings that changed since the agent's last sandboxed session (keys with old and new values, hooks added or changed with a short diff), ask for confirmation, then accept them as the new baseline. `--yes` skips the question (required with `--json` or when stdin is not a terminal). |
 
 ### Sessions
 
@@ -126,7 +127,7 @@ Human tables and lines by default, in the CLI's usual colors (off when piped or 
 | 11 | `HARNESS_ERROR` | The harness broke the ACP contract (failed handshake, bad reply); `cortadis logs NAME` shows what it said |
 | 12 | `SERVICE_FAILED` | launchctl or systemctl refused to install or remove the login service |
 | 13 | `HARNESS_NOT_SIGNED_IN` | A sandboxed agent's harness has no sign-in token; store one with `cortadis harness login HARNESS` |
-| 14 | `GIT_CONFIG_CHANGED` | The git settings that run code outside the sandbox (hooks, `core.hooksPath`, includes, ...) changed in the agent's folder since its last sandboxed session; review them, and if the change is yours delete the record the message names |
+| 14 | `GIT_CONFIG_CHANGED` | The git settings that run code outside the sandbox (hooks, `core.hooksPath`, includes, ...) changed in the agent's folder since its last sandboxed session; review them, and if the change is yours run `cortadis agent trust-git NAME` |
 | 15 | `NOT_SIGNED_IN` | Not signed in to Cortadis; every agent is a Cortadis agent, so `agent create` needs `cortadis login` |
 | 16 | `REMOTE_FAILED` | Cortadis refused or could not be reached; nothing changed on this machine |
 

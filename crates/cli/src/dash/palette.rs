@@ -33,6 +33,8 @@ pub enum Cmd {
     Login(String),
     /// Run one of your other Cortadis agents on this machine, after asking.
     RunHere(String),
+    /// Review and accept changed git settings, after asking.
+    TrustGit(String),
 }
 
 #[derive(Clone, Debug)]

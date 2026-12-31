@@ -1,0 +1,13 @@
+{
+  "accepted": true,
+  "agent": "gitchanged",
+  "changes": [
+    {
+      "key": "core.hookspath",
+      "kind": "key",
+      "new": "/tmp/hooks",
+      "path": "/work/app/.git/config"
+    }
+  ],
+  "workdir": "/work/app"
+}

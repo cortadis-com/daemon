@@ -670,7 +670,7 @@ fn sandbox_refusals_have_exit_codes_and_hints() {
             "gitchanged",
             14,
             "GIT_CONFIG_CHANGED",
-            "cortadis run gitchanged",
+            "cortadis agent trust-git gitchanged",
         ),
     ] {
         f.json(&[
@@ -701,6 +701,32 @@ fn sandbox_refusals_have_exit_codes_and_hints() {
             "{e}"
         );
     }
+}
+
+#[test]
+fn trust_git_json() {
+    let f = Fake::start();
+    f.json(&[
+        "agent",
+        "create",
+        "gitchanged",
+        "--harness",
+        "claude-code",
+        "--dir",
+        "/work/app",
+    ]);
+    let refused = f.run(&["--json", "agent", "trust-git", "gitchanged"]);
+    assert_eq!(refused.status.code(), Some(2));
+    snapshot(
+        "trust_git",
+        &f.json(&["agent", "trust-git", "gitchanged", "--yes"]),
+    );
+    let text = human(&f.run(&["agent", "trust-git", "gitchanged", "--yes"]));
+    assert!(
+        text.contains("unchanged") || text.contains("Accepted"),
+        "{text}"
+    );
+    f.json(&["run", "gitchanged"]);
 }
 
 #[test]

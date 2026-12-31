@@ -1262,6 +1262,36 @@ pub struct NameParams {
     pub name: String,
 }
 
+/// One git-guard change: a risky config key, a hook file, or a whole config
+/// file when git cannot parse it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GitChange {
+    /// `key`, `hook`, or `file`.
+    pub kind: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<String>,
+    /// Short unified-style diff for a hook that was added or changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+}
+
+/// `agent.git_diff` and `agent.trust_git`: what changed since the last
+/// accepted git-guard baseline.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GitDiff {
+    pub agent: String,
+    pub workdir: String,
+    pub changes: Vec<GitChange>,
+    /// Set by `agent.trust_git` after the baseline is rewritten.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct ListParams {
     /// Include agents that are not running or queued (`ps -a`).

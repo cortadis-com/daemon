@@ -248,7 +248,7 @@ pub fn from_client(e: ClientError, socket: &str, agent: Option<&str>) -> Failure
                     ))
                 }
                 codes::GIT_CONFIG_CHANGED => Failure::new("GIT_CONFIG_CHANGED", exit::GIT_CONFIG_CHANGED, msg).hint(format!(
-                    "review the change before running git there (`git config --list --show-origin` and `.git/hooks`); if it is yours, delete the record the message names, then `{CLI} run {name}`"
+                    "review the change before running git there (`git config --list --show-origin` and `.git/hooks`); if it is yours, `{CLI} agent trust-git {name}`, then `{CLI} run {name}`"
                 )),
                 codes::HARNESS_ERROR => Failure::new("HARNESS_ERROR", exit::HARNESS, msg).hint(format!(
                     "see what the harness said with `{CLI} logs {name}`; `{CLI} harness ls --probe` checks the harness, and `{CLI} daemon report <harness>` reports it"
@@ -394,7 +394,11 @@ mod tests {
             (f.kind, f.exit),
             ("GIT_CONFIG_CHANGED", exit::GIT_CONFIG_CHANGED)
         );
-        assert!(f.hint.unwrap().contains(&format!("{CLI} run rev")));
+        assert!(
+            f.hint
+                .unwrap()
+                .contains(&format!("{CLI} agent trust-git rev"))
+        );
         let f = rpc(codes::HARNESS_ERROR, "initialize: bad reply");
         assert_eq!((f.kind, f.exit), ("HARNESS_ERROR", exit::HARNESS));
         assert!(f.hint.unwrap().contains(&format!("{CLI} logs rev")));

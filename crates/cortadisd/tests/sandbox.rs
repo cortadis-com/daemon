@@ -8,7 +8,7 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use common::*;
 use cortadis_daemon_protocol::agent::*;
@@ -589,16 +589,103 @@ fn changed_git_config_refuses_the_next_session() {
     let msg = e.to_string();
     assert!(msg.contains("core.hookspath"), "{msg}");
     assert!(!msg.contains("/tmp/elsewhere"), "{msg}");
-    // Accepting is deleting the record the message names.
-    let record = msg
-        .rsplit("delete ")
-        .next()
-        .unwrap()
-        .split(" to accept")
-        .next()
+    assert!(msg.contains("trust-git"), "{msg}");
+    assert!(!msg.contains("delete "), "{msg}");
+    let diff = c
+        .call::<AgentGitDiff>(&NameParams { name: "g".into() })
         .unwrap();
-    std::fs::remove_file(record).unwrap();
+    assert!(
+        diff.changes.iter().any(|ch| {
+            ch.key.as_deref() == Some("core.hookspath")
+                && ch.new.as_deref() == Some("/tmp/elsewhere")
+        }),
+        "{diff:?}"
+    );
+    let accepted = c
+        .call::<AgentTrustGit>(&NameParams { name: "g".into() })
+        .unwrap();
+    assert!(accepted.accepted, "{accepted:?}");
     run(&mut c).unwrap();
+}
+
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| {
+        (h ^ *x as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn write_old_record(home: &Path, agent: &str) {
+    let path = home.join("gitguard").join(agent);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let workdir = saved
+        .lines()
+        .find_map(|l| l.strip_prefix("workdir "))
+        .expect("workdir");
+    // Prefer the config path the daemon recorded, so the hash line matches.
+    let cfg = saved
+        .lines()
+        .find_map(|l| l.split_once(": ").map(|(p, _)| p.to_string()))
+        .filter(|p| p.ends_with("/config") || p.ends_with("\\config"))
+        .unwrap_or_else(|| format!("{workdir}/.git/config"));
+    let hash = fnv(&std::fs::read(&cfg).unwrap());
+    let body = format!("workdir {workdir}\n{cfg}: contents {hash:016x}\n");
+    std::fs::write(&path, body).unwrap();
+}
+
+#[test]
+fn old_format_record_unchanged_starts_the_session() {
+    let env = daemon();
+    let mut c = env.d.client();
+    let repo = PathBuf::from(env.d.project("repo"));
+    git(&repo, &["init", "-q"]);
+    create(
+        &mut c,
+        AgentSpec::new("g", "fake", repo.display().to_string()),
+    );
+    let run = |c: &mut Client| {
+        c.call::<AgentRun>(&RunParams {
+            name: "g".into(),
+            ..Default::default()
+        })
+    };
+    run(&mut c).unwrap();
+    c.call::<AgentStop>(&NameParams { name: "g".into() })
+        .unwrap();
+    write_old_record(&env.d.home.0, "g");
+    run(&mut c).unwrap();
+}
+
+#[test]
+fn old_format_record_real_change_refuses() {
+    let env = daemon();
+    let mut c = env.d.client();
+    let repo = PathBuf::from(env.d.project("repo"));
+    git(&repo, &["init", "-q"]);
+    create(
+        &mut c,
+        AgentSpec::new("g", "fake", repo.display().to_string()),
+    );
+    let run = |c: &mut Client| {
+        c.call::<AgentRun>(&RunParams {
+            name: "g".into(),
+            ..Default::default()
+        })
+    };
+    run(&mut c).unwrap();
+    c.call::<AgentStop>(&NameParams { name: "g".into() })
+        .unwrap();
+    write_old_record(&env.d.home.0, "g");
+    git(&repo, &["config", "core.hooksPath", "/tmp/elsewhere"]);
+    let e = run(&mut c).unwrap_err();
+    assert_eq!(e.code(), Some(codes::GIT_CONFIG_CHANGED), "{e}");
+    let msg = e.to_string();
+    assert!(msg.contains("trust-git"), "{msg}");
+    let cfg = repo.join(".git/config").display().to_string();
+    // The old bug named the file once bare and once with a key.
+    assert!(
+        !msg.contains(&format!("({cfg},")) && !msg.contains(&format!(", {cfg},")),
+        "bare path listed beside a key: {msg}"
+    );
 }
 
 #[test]
