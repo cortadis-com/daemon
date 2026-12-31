@@ -247,9 +247,7 @@ pub fn docker_ok() -> bool {
         if !have {
             let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("runner-image");
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("Dockerfile"), cortadisd::sandbox::vm::DOCKERFILE).unwrap();
-            std::fs::write(dir.join("bridge.js"), cortadisd::sandbox::vm::BRIDGE_JS).unwrap();
-            std::fs::write(dir.join("init.sh"), cortadisd::sandbox::vm::INIT_SH).unwrap();
+            cortadisd::sandbox::vm::write_image_dir(&dir).unwrap();
             let st = Command::new("docker")
                 .args(["build", "-q", "-t", &tag])
                 .arg(&dir)

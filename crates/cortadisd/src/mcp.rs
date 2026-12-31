@@ -20,6 +20,12 @@
 //! --socket PATH`; the sandbox lets it reach exactly that socket. The socket
 //! and its folder go when the session ends.
 //!
+//! A tier 2 container runs the static `cortadis-mcp-shim` from the runner
+//! image. On Linux the session socket folder is bind-mounted in. On macOS
+//! host unix sockets do not cross into the VM, so the daemon holds a
+//! `docker exec -i` of `cortadis-mcp-shim --bridge` and frames the HTTP
+//! bytes on that stdio; network none stays offline.
+//!
 //! Upstream, every call shares one `ureq::Agent` for the daemon's lifetime,
 //! so calls reuse kept-alive connections to the Cortadis API (no new TCP and
 //! TLS handshake per tool call); each call's upstream time is in the debug
@@ -106,6 +112,16 @@ pub enum Reach {
     /// The session's unix socket. Inside the sandbox the session folders
     /// are under `inside` and the shim is `shim` (`--socket PATH` added).
     Socket { inside: PathBuf, shim: Vec<String> },
+    /// The in-image shim, reached through `docker exec -i` because host
+    /// unix sockets do not cross into the VM (macOS, gVisor, Kata).
+    /// `http` is the HTTP fallback for harnesses that take HTTP servers.
+    Exec {
+        inside: PathBuf,
+        shim: Vec<String>,
+        docker: String,
+        container: String,
+        http: Option<String>,
+    },
     /// No way in from this sandbox, and why.
     Unavailable(String),
 }
@@ -117,6 +133,10 @@ impl Reach {
             Reach::Loopback => None,
             Reach::Http { url } => Some(format!("Cortadis tools over {url}")),
             Reach::Socket { .. } => Some("Cortadis tools over the session's unix socket".into()),
+            Reach::Exec {
+                http: Some(url), ..
+            } => Some(format!("Cortadis tools over {url} or the in-image shim")),
+            Reach::Exec { .. } => Some("Cortadis tools through the in-image shim".into()),
             Reach::Unavailable(why) => Some(format!("no Cortadis tools: {why}")),
         }
     }
@@ -137,6 +157,7 @@ pub fn harness_env(harness: &str, reach: &Reach) -> Vec<(&'static str, &'static 
     let keep = crate::harness::builtin(harness).is_some_and(|d| d.mcp_keep_ours_http);
     match (keep, reach) {
         (true, Reach::Loopback | Reach::Http { .. }) => vec![(CODEX_KEEP_OURS, "true")],
+        (true, Reach::Exec { http: Some(_), .. }) => vec![(CODEX_KEEP_OURS, "true")],
         _ => Vec::new(),
     }
 }
@@ -169,6 +190,7 @@ pub struct Registration {
     session: u64,
     reach: Reach,
     _socket: Option<SocketGuard>,
+    _exec: Option<ExecGuard>,
 }
 
 impl Drop for Registration {
@@ -200,6 +222,194 @@ impl Drop for SocketGuard {
     }
 }
 
+/// Stops the `docker exec` bridge when the session ends.
+struct ExecGuard {
+    _stop: tokio::sync::watch::Sender<()>,
+}
+
+/// Bridge the session's HTTP unix socket in the container to this process
+/// through `docker exec -i cortadis-mcp-shim --bridge`.
+fn start_exec(
+    d: &Arc<Daemon>,
+    secret: &str,
+    docker: String,
+    container: String,
+    sock: PathBuf,
+) -> ExecGuard {
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let d = d.clone();
+    let secret = secret.to_string();
+    tokio::spawn(run_exec(d, secret, docker, container, sock, stopped));
+    ExecGuard { _stop: stop }
+}
+
+async fn run_exec(
+    d: Arc<Daemon>,
+    secret: String,
+    docker: String,
+    container: String,
+    sock: PathBuf,
+    mut stopped: tokio::sync::watch::Receiver<()>,
+) {
+    if !wait_container(&docker, &container, &mut stopped).await {
+        log::warn!("mcp proxy: container {container} did not start");
+        return;
+    }
+    let Some(http) = d.mcp.http.get().cloned() else {
+        return;
+    };
+    let mut child = match tokio::process::Command::new(&docker)
+        .args([
+            "exec",
+            "-i",
+            &container,
+            crate::sandbox::vm::MCP_SHIM_IN_CONTAINER,
+            "--bridge",
+            &sock.display().to_string(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("mcp proxy: docker exec bridge: {e}");
+            return;
+        }
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        return;
+    };
+    let Some(stdin) = child.stdin.take() else {
+        return;
+    };
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut r = tokio::io::BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match tokio::io::AsyncBufReadExt::read_line(&mut r, &mut line).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => log::debug!("mcp bridge: {}", line.trim_end()),
+                }
+            }
+        });
+    }
+    let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
+    let mut to_serve: Option<tokio::io::WriteHalf<tokio::io::DuplexStream>> = None;
+    loop {
+        tokio::select! {
+            _ = stopped.changed() => break,
+            frame = read_frame_async(&mut stdout) => {
+                match frame {
+                    Ok(Some((cortadis_mcp_shim::DATA, payload))) => {
+                        if to_serve.is_none() {
+                            let (a, b) = tokio::io::duplex(64 * 1024);
+                            let (a_read, a_write) = tokio::io::split(a);
+                            to_serve = Some(a_write);
+                            let d = d.clone();
+                            let http = http.clone();
+                            let peer = Peer::Unix(secret.clone().into());
+                            tokio::spawn(serve(d, http, b, peer));
+                            let stdin = stdin.clone();
+                            tokio::spawn(async move {
+                                let mut a_read = a_read;
+                                let mut buf = [0u8; 8192];
+                                loop {
+                                    match a_read.read(&mut buf).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            let mut w = stdin.lock().await;
+                                            if write_frame_async(
+                                                &mut *w,
+                                                cortadis_mcp_shim::DATA,
+                                                &buf[..n],
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(w) = to_serve.as_mut()
+                            && w.write_all(&payload).await.is_err()
+                        {
+                            to_serve = None;
+                        }
+                    }
+                    Ok(Some((cortadis_mcp_shim::CLOSE, _))) => {
+                        if let Some(mut w) = to_serve.take() {
+                            let _ = w.shutdown().await;
+                        }
+                    }
+                    Ok(Some(_)) | Ok(None) | Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+}
+
+async fn wait_container(
+    docker: &str,
+    container: &str,
+    stopped: &mut tokio::sync::watch::Receiver<()>,
+) -> bool {
+    for _ in 0..1500 {
+        let out = tokio::process::Command::new(docker)
+            .args(["inspect", "--format", "{{.State.Running}}", container])
+            .output()
+            .await;
+        if matches!(out, Ok(o) if String::from_utf8_lossy(&o.stdout).trim() == "true") {
+            return true;
+        }
+        tokio::select! {
+            _ = stopped.changed() => return false,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+    false
+}
+
+async fn read_frame_async(
+    r: &mut (impl AsyncRead + Unpin),
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut head = [0u8; 5];
+    match r.read_exact(&mut head).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let kind = head[0];
+    let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+    if len > 4 * 1024 * 1024 + 16 * 1024 {
+        return Err(std::io::Error::other("frame too large"));
+    }
+    let mut payload = vec![0; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some((kind, payload)))
+}
+
+async fn write_frame_async(
+    w: &mut (impl AsyncWrite + Unpin),
+    kind: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut head = [0u8; 5];
+    head[0] = kind;
+    head[1..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    w.write_all(&head).await?;
+    w.write_all(payload).await?;
+    w.flush().await
+}
+
 impl Registration {
     /// The `mcpServers` entry for the harness (`http`: it takes HTTP
     /// servers), or None when its sandbox has no way to the proxy.
@@ -228,7 +438,12 @@ impl Registration {
             Reach::Http { url } => http.then(|| {
                 acp::McpServer::Http(acp::McpServerHttp::new(SERVER_NAME, url).headers(bearer()))
             }),
-            Reach::Socket { inside, shim } => {
+            Reach::Exec {
+                http: Some(url), ..
+            } if http => Some(acp::McpServer::Http(
+                acp::McpServerHttp::new(SERVER_NAME, url).headers(bearer()),
+            )),
+            Reach::Socket { inside, shim } | Reach::Exec { inside, shim, .. } => {
                 let (cmd, rest) = shim.split_first()?;
                 let path = inside.join(self.session.to_string()).join(SOCKET_NAME);
                 let mut args = rest.to_vec();
@@ -252,6 +467,7 @@ pub fn register(d: &Arc<Daemon>, agent: &str, session: u64, reach: Reach) -> Opt
     let secret = new_secret()?;
     let mut reach = reach;
     let mut socket = None;
+    let mut exec = None;
     if let Reach::Socket { .. } = reach {
         match listen(d, agent, session, &secret) {
             Ok(g) => socket = Some(g),
@@ -260,6 +476,22 @@ pub fn register(d: &Arc<Daemon>, agent: &str, session: u64, reach: Reach) -> Opt
                 reach = Reach::Unavailable(format!("the session socket failed: {e}"));
             }
         }
+    }
+    if let Reach::Exec {
+        inside,
+        docker,
+        container,
+        ..
+    } = &reach
+    {
+        let path = inside.join(session.to_string()).join(SOCKET_NAME);
+        exec = Some(start_exec(
+            d,
+            &secret,
+            docker.clone(),
+            container.clone(),
+            path,
+        ));
     }
     d.mcp
         .sessions
@@ -273,6 +505,7 @@ pub fn register(d: &Arc<Daemon>, agent: &str, session: u64, reach: Reach) -> Opt
         session,
         reach,
         _socket: socket,
+        _exec: exec,
     })
 }
 
@@ -1113,12 +1346,28 @@ mod tests {
             url: "http://host.docker.internal:1/mcp".into(),
         };
         assert_eq!(harness_env("codex", &http), ours);
+        let exec_http = Reach::Exec {
+            inside: "/tmp/cortadis-mcp".into(),
+            shim: vec!["/usr/local/bin/cortadis-mcp-shim".into()],
+            docker: "docker".into(),
+            container: "c".into(),
+            http: Some("http://host.docker.internal:1/mcp".into()),
+        };
+        assert_eq!(harness_env("codex", &exec_http), ours);
         // codex-acp would refuse the merged stdio entry outright.
         let socket = Reach::Socket {
             inside: "/run/cortadis/mcp".into(),
-            shim: vec!["cortadisd".into(), "mcp-stdio".into()],
+            shim: vec!["/usr/local/bin/cortadis-mcp-shim".into()],
         };
         assert!(harness_env("codex", &socket).is_empty());
+        let exec_none = Reach::Exec {
+            inside: "/tmp/cortadis-mcp".into(),
+            shim: vec!["/usr/local/bin/cortadis-mcp-shim".into()],
+            docker: "docker".into(),
+            container: "c".into(),
+            http: None,
+        };
+        assert!(harness_env("codex", &exec_none).is_empty());
         assert!(harness_env("codex", &Reach::Unavailable("none".into())).is_empty());
         // Claude Code's shim already prefers the client's server.
         assert!(harness_env("claude-code", &Reach::Loopback).is_empty());

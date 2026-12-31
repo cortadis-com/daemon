@@ -2054,9 +2054,8 @@ fn a_network_none_session_calls_tools_over_its_own_socket() {
     assert!(raw_post(&sock, "x").is_err());
 }
 
-/// cortadis-com/daemon#31: a tier 2 session (Docker on Linux) calls Cortadis
-/// tools through the stdio shim in its container, over the bind-mounted
-/// session socket, with network none.
+/// A tier 2 session (Docker on Linux) calls Cortadis tools through the
+/// in-image shim, over the bind-mounted session socket, with network none.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_tier_2_session_calls_tools_over_its_socket() {
@@ -2147,6 +2146,72 @@ fn a_tier_2_session_on_a_mac_calls_tools_over_http() {
             Some(agent_log_of(&d, name)).filter(|l| l.contains("mcp: "))
         });
         assert!(log.contains("mcp: http 200 "), "{log}");
+        assert!(
+            log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
+            "{log}"
+        );
+        assert_eq!(calls(&shared, "POST", "/mcp").len(), 1);
+        d.client()
+            .call::<AgentStop>(&NameParams { name: name.into() })
+            .unwrap();
+    }
+}
+
+/// Docker on macOS (OrbStack): network none cannot use host unix sockets
+/// or host.docker.internal, so a stdio harness reaches Cortadis tools
+/// through the in-image shim and a `docker exec` bridge. Full and
+/// allowlist take the same stdio path. The fake harness must be a Linux
+/// build: set CORTADIS_TEST_LINUX_FAKE_AGENT.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tier_2_session_on_a_mac_calls_tools_through_the_shim() {
+    use cortadis_daemon_protocol::agent::{Isolation, Mount, Network, VmBackend};
+    use cortadis_daemon_protocol::methods::AgentStop;
+    let Ok(linux_agent) = std::env::var("CORTADIS_TEST_LINUX_FAKE_AGENT") else {
+        eprintln!("CORTADIS_TEST_LINUX_FAKE_AGENT is not set: skipping");
+        return;
+    };
+    if !docker_ok() {
+        return;
+    }
+    for (name, network) in [
+        ("macnone", Network::None),
+        ("macfullstdio", Network::Full),
+        ("macallowstdio", Network::Allowlist),
+    ] {
+        let (shared, http_port, ws_port) = start_fake();
+        let (home, creds) = fake_home(http_port, ws_port, true);
+        let config = std::fs::read_to_string(home.0.join("daemon.toml"))
+            .unwrap()
+            .replace(fake_agent(), &linux_agent);
+        home.write("daemon.toml", &config);
+        let d = start_linked(home, &creds);
+        let mut spec = AgentSpec::new(name, "fake", d.project(name));
+        spec.isolation = Isolation::Vm;
+        spec.vm_backend = VmBackend::Docker;
+        spec.network = network;
+        spec.mounts.push(Mount {
+            path: linux_agent.clone(),
+            read_only: true,
+        });
+        d.client()
+            .call::<AgentCreate>(&CreateParams {
+                spec,
+                move_here: false,
+            })
+            .unwrap();
+        d.client()
+            .call::<AgentPrompt>(&PromptParams {
+                name: name.into(),
+                text: "mcp tools/list".into(),
+                queue: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let log = wait_for(300, || {
+            Some(agent_log_of(&d, name)).filter(|l| l.contains("mcp: "))
+        });
+        assert!(log.contains("mcp: stdio "), "{log}");
         assert!(
             log.contains(r#""result":{"as":"agent","method":"tools/list"}"#),
             "{log}"
