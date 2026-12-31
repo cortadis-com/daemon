@@ -1,0 +1,19 @@
+# Self-contained (no workspace inheritance, no dependencies): the runner
+# image copies this crate into its build context and builds it there as a
+# static musl binary, offline (crates/cortadisd/runner/Dockerfile).
+[package]
+name = "cortadis-mcp-shim"
+description = "Cortadis tools over stdio: the MCP shim harnesses run inside a tier 2 container"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/cortadis-com/daemon"
+rust-version = "1.89"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cortadis-mcp-shim"
+path = "src/main.rs"

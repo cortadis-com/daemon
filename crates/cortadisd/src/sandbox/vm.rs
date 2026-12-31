@@ -44,6 +44,39 @@ pub const HELPER_ARG: &str = "__vm";
 pub const DOCKERFILE: &str = include_str!("../../runner/Dockerfile");
 pub const BRIDGE_JS: &str = include_str!("../../runner/bridge.js");
 pub const INIT_SH: &str = include_str!("../../runner/init.sh");
+const SHIM_CARGO: &str = include_str!("../../../mcp-shim/Cargo.toml");
+const SHIM_MAIN: &str = include_str!("../../../mcp-shim/src/main.rs");
+const SHIM_LIB: &str = include_str!("../../../mcp-shim/src/lib.rs");
+const SHIM_JSON: &str = include_str!("../../../mcp-shim/src/json.rs");
+const SHIM_FRAME: &str = include_str!("../../../mcp-shim/src/frame.rs");
+
+/// Files written into the image build context, including the shim crate
+/// the Dockerfile's first stage compiles.
+pub fn image_files() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("Dockerfile", DOCKERFILE),
+        ("bridge.js", BRIDGE_JS),
+        ("init.sh", INIT_SH),
+        ("mcp-shim/Cargo.toml", SHIM_CARGO),
+        ("mcp-shim/src/main.rs", SHIM_MAIN),
+        ("mcp-shim/src/lib.rs", SHIM_LIB),
+        ("mcp-shim/src/json.rs", SHIM_JSON),
+        ("mcp-shim/src/frame.rs", SHIM_FRAME),
+    ]
+}
+
+/// Write [`image_files`] under `dir`.
+pub fn write_image_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for (name, body) in image_files() {
+        let p = dir.join(name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(p, body)?;
+    }
+    Ok(())
+}
 
 /// Port the proxy sidecar listens on inside the agent's network.
 pub const BRIDGE_PORT: u16 = 3128;
@@ -54,17 +87,16 @@ const SOCK_IN_CONTAINER: &str = "/run/cortadis/proxy.sock";
 pub const BRIDGE_MCP_PORT: u16 = 3129;
 /// Where the agent container sees its session sockets (Linux).
 pub const MCP_DIR_IN_CONTAINER: &str = "/run/cortadis/mcp";
-/// Where the agent container sees the daemon binary, for the stdio shim
-/// (Linux).
-pub const MCP_EXE_IN_CONTAINER: &str = "/run/cortadis/bin/cortadisd";
+/// The static shim in the runner image.
+pub const MCP_SHIM_IN_CONTAINER: &str = "/usr/local/bin/cortadis-mcp-shim";
+/// Writable sockets for the docker-exec bridge (macOS, gVisor, Kata).
+pub const MCP_BRIDGE_DIR: &str = "/tmp/cortadis-mcp";
 
 /// What the container needs for Cortadis tools (the local MCP proxy).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mcp {
     /// The agent's session socket folder, mounted at [`MCP_DIR_IN_CONTAINER`].
     pub dir: Option<PathBuf>,
-    /// The daemon binary, mounted read-only at [`MCP_EXE_IN_CONTAINER`].
-    pub exe: Option<PathBuf>,
     /// The MCP endpoint's port on the host, which the proxy sidecar
     /// forwards from [`BRIDGE_MCP_PORT`] (macOS, network allowlist).
     pub bridge_port: Option<u16>,
@@ -74,10 +106,7 @@ pub struct Mcp {
 /// builds a new image, the old one stays until pruned.
 pub fn image_tag() -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in [DOCKERFILE, BRIDGE_JS, INIT_SH]
-        .iter()
-        .flat_map(|s| s.bytes().chain([0]))
-    {
+    for b in image_files().iter().flat_map(|(_, s)| s.bytes().chain([0])) {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -642,16 +671,6 @@ fn docker_plan(sel: &Selected, c: &Ctx) -> Result<Plan, String> {
         run.extend([
             s("--mount"),
             format!("type=bind,src={},dst={MCP_DIR_IN_CONTAINER}", dir.display()),
-        ]);
-    }
-    if let Some(exe) = &c.mcp.exe {
-        mountable(exe)?;
-        run.extend([
-            s("--mount"),
-            format!(
-                "type=bind,src={},dst={MCP_EXE_IN_CONTAINER},readonly",
-                exe.display()
-            ),
         ]);
     }
     let (pw, gr) = passwd(c);
@@ -1227,13 +1246,7 @@ fn run_step(step: &Step) -> Result<(), String> {
                 return Ok(());
             }
             eprintln!("cortadis: building the runner image {tag} (first use; takes a few minutes)");
-            let w = |name: &str, body: &str| {
-                std::fs::write(dir.join(name), body).map_err(|e| format!("{}: {e}", dir.display()))
-            };
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            w("Dockerfile", DOCKERFILE)?;
-            w("bridge.js", BRIDGE_JS)?;
-            w("init.sh", INIT_SH)?;
+            write_image_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let log = dir.join("build.log");
             let out = output(build).map_err(|e| format!("{}: {e}", build[0]))?;
             let mut text = out.stdout.clone();
@@ -1534,23 +1547,22 @@ mod tests {
         let e = exec_argv(&docker(None), &c, &args(&["/bin/bash"]), true, &[]);
         assert!(joined(&e).starts_with("/usr/bin/docker exec -i -t -w"));
 
-        // Cortadis tools: the agent's socket folder and the daemon binary.
+        // Cortadis tools: the agent's socket folder. The shim is in the image.
         let mut c = ctx(&spec, &root, Os::Linux, None);
         c.mcp = Mcp {
             dir: Some(root.join("state/mcp/a")),
-            exe: Some("/usr/local/bin/cortadisd".into()),
             bridge_port: None,
         };
         let run = joined(ensure_run(&plan(&docker(None), &c).unwrap(), "container"));
-        for want in [
-            &format!(
-                "--mount type=bind,src={}/state/mcp/a,dst=/run/cortadis/mcp ",
-                root.display()
-            ),
-            "--mount type=bind,src=/usr/local/bin/cortadisd,dst=/run/cortadis/bin/cortadisd,readonly",
-        ] {
-            assert!(run.contains(want), "missing {want:?} in {run}");
-        }
+        let want = format!(
+            "--mount type=bind,src={}/state/mcp/a,dst=/run/cortadis/mcp ",
+            root.display()
+        );
+        assert!(run.contains(&want), "missing {want:?} in {run}");
+        assert!(
+            !run.contains("/run/cortadis/bin/cortadisd"),
+            "host daemon binary must not be mounted: {run}"
+        );
 
         // Full network: Docker's default bridge, no network flag.
         spec.network = Network::Full;

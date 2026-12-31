@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/cortadisd", "crates/fake-acp-agent", "crates/cli"]
+members = ["crates/protocol", "crates/cortadisd", "crates/fake-acp-agent", "crates/cli", "crates/mcp-shim"]
 
 [workspace.package]
 version = "0.1.0"
