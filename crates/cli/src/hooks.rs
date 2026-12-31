@@ -73,8 +73,8 @@ const MAX_COMMAND: usize = 64 * 1024;
 /// The server's answer when this agent has no live grant for the command. Anything
 /// else (paused, not a member, a body we cannot read) denies without asking.
 const NO_GRANT: &str = "this command has no unused approval";
-/// The headless runner sets this on the `claude` process for one room. The hook
-/// posts there when the session has not engaged a room of its own.
+/// When set on the harness process, the hook posts a grant ask in this room if the
+/// session has not engaged a room of its own.
 pub const ROOM_ENV: &str = "CORTADIS_ROOM";
 
 /// What one Claude Code session remembers between hook runs.
@@ -634,8 +634,8 @@ fn empty_reason(tool: &str) -> &'static str {
     }
 }
 
-/// The room an ask is posted in: the session's newest `room_` id, else the headless
-/// worker's room. A `#name` cannot take a message by id.
+/// The room an ask is posted in: the session's newest `room_` id, else the room named
+/// in `CORTADIS_ROOM`. A `#name` cannot take a message by id.
 fn ask_room(rooms: &[String], worker: Option<&str>) -> Option<String> {
     rooms
         .iter()

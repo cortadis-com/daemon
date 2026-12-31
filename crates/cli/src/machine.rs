@@ -54,31 +54,6 @@ pub async fn touch(person: &Api, machine: &str) -> anyhow::Result<()> {
         .map(|_| ())
 }
 
-/// Touch `machine` every `TOUCH_EVERY` until the task is aborted. Failures are skipped:
-/// the next touch tries again.
-pub fn heartbeat(person: Api, machine: String) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut every = tokio::time::interval(TOUCH_EVERY);
-        loop {
-            every.tick().await;
-            let _ = touch(&person, &machine).await;
-        }
-    })
-}
-
-/// `cortadis agent up`: the agent is always-on, with a runner on this machine. Returns the
-/// machine's ID, for the heartbeat.
-pub async fn start_always_on(person: &Api, agent: &str) -> anyhow::Result<String> {
-    let machine = register(person).await?;
-    person
-        .post(
-            &format!("/agents/{agent}/up"),
-            json!({ "machine": machine }),
-        )
-        .await?;
-    Ok(machine)
-}
-
 /// A session `cortadis claude` launched: an attached runner on this machine. Returns the
 /// machine's ID, for the heartbeat.
 pub async fn start_attached(person: &Api, agent: &str) -> anyhow::Result<String> {

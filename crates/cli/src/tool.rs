@@ -1,6 +1,6 @@
 //! One call to a Cortadis MCP tool, as an agent, over plain JSON-RPC.
 //!
-//! The hooks and the always-on runner hand Claude inbound messages through this, so the
+//! The hooks hand Claude inbound messages through this, so the
 //! text arrives exactly as the server wraps it: labeled trusted or untrusted by the same
 //! rule every MCP client sees, and JSON-escaped so it can't pose as anything else.
 //!

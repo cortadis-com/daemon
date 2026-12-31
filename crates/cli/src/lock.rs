@@ -1,4 +1,4 @@
-//! One running copy of an agent per machine. `cortadis agent up` and `cortadis claude`
+//! One running copy of an agent per machine. `cortadis claude` and `cortadis codex`
 //! each hold an exclusive lock on the agent's lock file while they run, so two of them
 //! never answer the same messages. The lock goes away with the process, even on a crash.
 
@@ -11,8 +11,8 @@ use std::path::Path;
 /// Held for as long as the agent runs here.
 pub struct AgentLock(File);
 
-/// Take the agent's lock, saying what holds it (`"agent up"`, `"cortadis claude"`), or
-/// fail naming the copy that already runs.
+/// Take the agent's lock, saying what holds it (`"cortadis claude"`, `"cortadis codex"`),
+/// or fail naming the copy that already runs.
 pub fn acquire(handle: &str, what: &str) -> anyhow::Result<AgentLock> {
     acquire_in(&creds::config_dir()?.join("locks"), handle, what)
 }
@@ -70,16 +70,16 @@ mod tests {
     #[test]
     fn a_second_copy_is_refused_until_the_first_ends() {
         let dir = std::env::temp_dir().join(format!("cortadis-lock-{}", std::process::id()));
-        let first = acquire_in(&dir, "@me/cc", "agent up").unwrap();
-        let err = acquire_in(&dir, "@me/cc", "cortadis claude")
+        let first = acquire_in(&dir, "@me/cc", "cortadis claude").unwrap();
+        let err = acquire_in(&dir, "@me/cc", "cortadis codex")
             .err()
             .unwrap()
             .to_string();
         assert!(
-            err.contains("already running") && err.contains("agent up, pid"),
+            err.contains("already running") && err.contains("cortadis claude, pid"),
             "{err}"
         );
-        assert!(acquire_in(&dir, "@me/other", "agent up").is_ok());
+        assert!(acquire_in(&dir, "@me/other", "cortadis claude").is_ok());
         drop(first);
         assert!(acquire_in(&dir, "@me/cc", "cortadis claude").is_ok());
         let _ = std::fs::remove_dir_all(dir);

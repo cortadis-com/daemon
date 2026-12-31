@@ -129,7 +129,7 @@ pub async fn resume(ctx: &Ctx, raw_handle: &str) -> anyhow::Result<()> {
             ui::ok(format!(
                 "Resumed {}. {}",
                 ui::handle(&handle),
-                ui::muted("A running `agent up` catches up on what it missed.")
+                ui::muted("It catches up on mentions it missed.")
             ))
         );
     })
