@@ -8,16 +8,22 @@
 //! `docker exec -i` and keep serving the session with network none.
 
 mod frame;
+#[cfg(unix)]
 mod json;
 
 use std::io::{BufRead, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
 pub use frame::{CLOSE, DATA};
 
 const ENV_SECRET: &str = "CORTADIS_MCP_SECRET";
+#[cfg(unix)]
 const MAX_HEAD: usize = 16 * 1024;
+#[cfg(unix)]
 const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// CLI: `--socket PATH` (harness) or `--bridge PATH` (docker exec relay).
@@ -89,6 +95,7 @@ pub fn stdio(
     Err("unix sockets are not supported here".into())
 }
 
+#[cfg(unix)]
 fn rpc_error(id: &str, message: &str) -> String {
     format!(
         r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32001,"message":{}}}}}"#,
@@ -96,6 +103,7 @@ fn rpc_error(id: &str, message: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 fn replies_of(status: u16, sse: bool, body: &str, id: Option<&str>) -> Vec<String> {
     let msgs: Vec<String> = if sse {
         body.lines()
@@ -119,6 +127,7 @@ fn replies_of(status: u16, sse: bool, body: &str, id: Option<&str>) -> Vec<Strin
     }
 }
 
+#[cfg(unix)]
 struct Reply {
     status: u16,
     sse: bool,
@@ -196,6 +205,7 @@ fn connect(path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
     Ok(s)
 }
 
+#[cfg(unix)]
 fn read_reply(conn: &mut impl BufRead, status_line: &str) -> std::io::Result<Reply> {
     let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
     let status: u16 = status_line
