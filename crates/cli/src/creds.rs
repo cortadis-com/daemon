@@ -12,13 +12,6 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-/// The folder name under the OS config dir. Unchanged for production.
-#[cfg(not(feature = "dev"))]
-const DIR: &str = "dev.cortadis";
-#[cfg(feature = "dev")]
-const DIR: &str = "dev.cortadis-dev";
-const FILE: &str = "credentials.toml";
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     /// The person's session token from `cortadis login`.
@@ -44,11 +37,7 @@ pub struct AgentCredential {
 /// `~/Library/Application Support/dev.cortadis` on macOS (`dev.cortadis-dev` for
 /// `cortadis-dev`). Credentials inside are per server either way (see [`path_for`]).
 pub fn config_dir() -> anyhow::Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("CORTADIS_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir));
-    }
-    let base = dirs::config_dir().context("no config directory for this user")?;
-    Ok(base.join(DIR))
+    cortadis_daemon_protocol::paths::cli_config_dir().context("no config directory for this user")
 }
 
 /// The credentials for one server. Tokens only work on the server that issued them, so
@@ -56,27 +45,11 @@ pub fn config_dir() -> anyhow::Result<PathBuf> {
 /// any other one `servers/<host>.toml`.
 pub fn path_for(api_url: &str) -> anyhow::Result<PathBuf> {
     let dir = config_dir()?;
-    if crate::status::is_dev(api_url) {
-        return Ok(dir.join(FILE));
-    }
-    Ok(dir
-        .join("servers")
-        .join(format!("{}.toml", server_key(api_url))))
-}
-
-/// `https://api.cortadis.com` -> `api.cortadis.com`; a port stays, as `host_8443`.
-fn server_key(api_url: &str) -> String {
-    let host = api_url.split("://").nth(1).unwrap_or(api_url);
-    let host = host.split(['/', '?']).next().unwrap_or_default();
-    host.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    Ok(cortadis_daemon_protocol::paths::credentials_file(
+        &dir,
+        api_url,
+        crate::status::is_dev(api_url),
+    ))
 }
 
 impl Credentials {
@@ -125,7 +98,7 @@ mod tests {
 
     #[test]
     fn saved_file_is_owner_only_and_round_trips() {
-        let path = scratch(FILE);
+        let path = scratch("credentials.toml");
         let mut creds = Credentials {
             token: Some("ses-token".into()),
             handle: Some("ada".into()),
@@ -154,7 +127,7 @@ mod tests {
 
     #[test]
     fn saving_tightens_an_existing_wide_open_file() {
-        let path = scratch(FILE);
+        let path = scratch("credentials.toml");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -167,7 +140,7 @@ mod tests {
 
     #[test]
     fn missing_file_loads_empty() {
-        let path = scratch(FILE);
+        let path = scratch("credentials.toml");
         assert_eq!(Credentials::load(&path).unwrap(), Credentials::default());
     }
 
@@ -180,7 +153,7 @@ mod tests {
         } else {
             "dev.cortadis"
         };
-        assert_eq!(DIR, want);
+        assert_eq!(cortadis_daemon_protocol::paths::cli_dir_name(), want);
         if std::env::var_os("CORTADIS_CONFIG_DIR").is_none() {
             assert_eq!(config_dir().unwrap().file_name().unwrap(), want);
         }
@@ -202,13 +175,16 @@ mod tests {
     #[test]
     fn each_server_keeps_its_own_file() {
         assert_eq!(
-            super::server_key("https://api.cortadis.com"),
+            cortadis_daemon_protocol::paths::server_key("https://api.cortadis.com"),
             "api.cortadis.com"
         );
         assert_eq!(
-            super::server_key("https://api.cortadis.dev/"),
+            cortadis_daemon_protocol::paths::server_key("https://api.cortadis.dev/"),
             "api.cortadis.dev"
         );
-        assert_eq!(super::server_key("http://10.0.0.5:8443"), "10.0.0.5_8443");
+        assert_eq!(
+            cortadis_daemon_protocol::paths::server_key("http://10.0.0.5:8443"),
+            "10.0.0.5_8443"
+        );
     }
 }

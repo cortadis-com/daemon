@@ -41,7 +41,7 @@ impl Identity {
 const KEEP_HANDLED: usize = 2000;
 
 pub fn token_key(api: &str, agent: &str) -> String {
-    format!("agent-token:{}:{agent}", host_of(api))
+    cortadis_daemon_protocol::paths::keychain_agent_token(host_of(api), agent)
 }
 
 /// The API URL and token for a linked local agent (for the MCP proxy), if the
@@ -86,7 +86,7 @@ pub(super) struct Linked {
 
 /// Keychain entries of the agent tokens the link stored, for a wipe.
 pub fn keychain_entries(paths: &cortadis_daemon_protocol::paths::Paths) -> Vec<String> {
-    let st: State = std::fs::read_to_string(paths.state_dir().join("link.json"))
+    let st: State = std::fs::read_to_string(paths.link_state())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -97,7 +97,7 @@ pub fn keychain_entries(paths: &cortadis_daemon_protocol::paths::Paths) -> Vec<S
 }
 
 pub(super) fn state_path(d: &Daemon) -> std::path::PathBuf {
-    d.paths.state_dir().join("link.json")
+    d.paths.link_state()
 }
 
 pub(super) fn load_state(d: &Daemon, api: &str) -> State {

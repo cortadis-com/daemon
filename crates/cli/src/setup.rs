@@ -151,12 +151,13 @@ fn tilde(path: &Path, home: &Path) -> String {
 }
 
 pub fn home() -> anyhow::Result<PathBuf> {
-    dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory for this user"))
+    cortadis_daemon_protocol::paths::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("no home directory for this user"))
 }
 
 /// With `--link`, the one copy every tool's skills folder points to.
 pub fn shared_dir(home: &Path) -> PathBuf {
-    home.join(".cortadis").join("skills")
+    cortadis_daemon_protocol::paths::shared_skills_dir(home)
 }
 
 /// Every skill in `skills_dir` is a symlink to the shared copy.

@@ -16,20 +16,10 @@ pub fn client_name() -> String {
 /// `CORTADIS_SOCKET`). `CORTADIS_SOCKET` is also the CLI's WebSocket URL, so a value
 /// that looks like a URL is not taken as a socket path.
 pub fn paths(explicit: Option<&PathBuf>) -> Result<Paths, Failure> {
-    let root = Paths::from_env()
-        .ok_or_else(|| {
-            Failure::new("NO_HOME", fail::exit::ERROR, "cannot find a home directory")
-                .hint("set CORTADIS_HOME")
-        })?
-        .root;
-    let mut p = Paths::at(root);
-    let env_socket = std::env::var_os("CORTADIS_SOCKET")
-        .filter(|s| !s.is_empty() && !s.to_string_lossy().contains("://"))
-        .map(PathBuf::from);
-    if let Some(s) = explicit.cloned().or(env_socket) {
-        p.socket = s;
-    }
-    Ok(p)
+    Paths::from_cli(explicit.map(PathBuf::as_path)).ok_or_else(|| {
+        Failure::new("NO_HOME", fail::exit::ERROR, "cannot find a home directory")
+            .hint("set CORTADIS_HOME")
+    })
 }
 
 /// One connection, after the handshake.

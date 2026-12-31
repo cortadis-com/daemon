@@ -224,29 +224,17 @@ fn api_of(config: &Config) -> String {
 
 /// CLI credentials folder: `CORTADIS_CONFIG_DIR`, else `dev.cortadis`.
 pub fn credentials_dir() -> Option<PathBuf> {
-    match std::env::var_os("CORTADIS_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(d) => Some(PathBuf::from(d)),
-        None => dirs::config_dir().map(|d| d.join(format!("dev.{}", FLAVOR.dir_name))),
-    }
+    cortadis_daemon_protocol::paths::cli_config_dir()
 }
 
 /// The credentials file for this API, matching the CLI.
 pub fn credentials_file(api: &str) -> Option<PathBuf> {
     let dir = credentials_dir()?;
-    if is_dev(api) {
-        return Some(dir.join("credentials.toml"));
-    }
-    let key: String = host_of(api)
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    Some(dir.join("servers").join(format!("{key}.toml")))
+    Some(cortadis_daemon_protocol::paths::credentials_file(
+        &dir,
+        api,
+        is_dev(api),
+    ))
 }
 
 /// Token and handle from the CLI credentials file.

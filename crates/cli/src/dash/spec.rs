@@ -175,7 +175,7 @@ pub fn fmt_cpus(c: f64) -> String {
 
 /// `/Users/me/code` as `~/code`, the way people type it.
 pub fn tilde(path: &str) -> String {
-    match dirs::home_dir().map(|h| h.display().to_string()) {
+    match cortadis_daemon_protocol::paths::home_dir().map(|h| h.display().to_string()) {
         Some(home) if path == home => "~".into(),
         Some(home) if path.starts_with(&format!("{home}/")) => format!("~{}", &path[home.len()..]),
         _ => path.to_owned(),

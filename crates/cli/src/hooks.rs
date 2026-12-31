@@ -99,10 +99,10 @@ struct Session {
 
 impl Session {
     fn path(id: &str) -> anyhow::Result<PathBuf> {
-        Ok(creds::config_dir()?
-            .join("claude")
-            .join("sessions")
-            .join(format!("{}.json", id.replace(['/', '.'], "_"))))
+        Ok(
+            cortadis_daemon_protocol::paths::cli_claude_sessions(&creds::config_dir()?)
+                .join(format!("{}.json", id.replace(['/', '.'], "_"))),
+        )
     }
 
     fn load(id: &str) -> Self {

@@ -17,9 +17,11 @@ pub enum LockError {
 }
 
 pub fn lock_path(socket: &Path) -> PathBuf {
-    let mut s = socket.as_os_str().to_owned();
-    s.push(".lock");
-    PathBuf::from(s)
+    let mut paths = cortadis_daemon_protocol::paths::Paths::at(
+        socket.parent().unwrap_or_else(|| Path::new(".")),
+    );
+    paths.socket = socket.to_path_buf();
+    paths.lock_file()
 }
 
 impl InstanceLock {

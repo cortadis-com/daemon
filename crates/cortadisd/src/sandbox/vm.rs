@@ -1097,7 +1097,7 @@ pub fn lease(root: &Path, agent: &str, start_proxy: ProxyStart) -> std::io::Resu
     }
     let gen_ = GEN.fetch_add(1, Ordering::Relaxed);
     let container = format!("cortadis-{agent}-{}-{:x}", label(root), gen_ % 0xff_ffff);
-    let state_dir = root.join("vm").join(&container);
+    let state_dir = cortadis_daemon_protocol::paths::Paths::at(root).vm_state_dir(&container);
     std::fs::create_dir_all(&state_dir)?;
     let (proxy, upstream, proxy_port) = match start_proxy(&state_dir)? {
         Some((p, u, port)) => (Some(p), Some(u), port),

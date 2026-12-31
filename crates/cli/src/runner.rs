@@ -74,10 +74,7 @@ fn mcp_config(api_url: &str, token: &str) -> Value {
 
 /// Write the agent's MCP config, readable only by its owner, and return its path.
 pub fn write_mcp_config(api_url: &str, handle: &str, token: &str) -> anyhow::Result<PathBuf> {
-    let path = creds::config_dir()?.join("mcp").join(format!(
-        "{}.json",
-        handle.trim_start_matches('@').replace('/', "-")
-    ));
+    let path = cortadis_daemon_protocol::paths::cli_mcp_config(&creds::config_dir()?, handle);
     creds::write_private(
         &path,
         &serde_json::to_vec_pretty(&mcp_config(api_url, token))?,

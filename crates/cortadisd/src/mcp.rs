@@ -164,12 +164,12 @@ pub fn harness_env(harness: &str, reach: &Reach) -> Vec<(&'static str, &'static 
 
 /// The folder holding an agent's session sockets.
 pub fn agent_dir(root: &Path, agent: &str) -> PathBuf {
-    root.join("mcp").join(agent)
+    cortadis_daemon_protocol::paths::Paths::at(root).mcp_agent_dir(agent)
 }
 
 /// A session's socket folder.
 pub fn session_dir(root: &Path, agent: &str, session: u64) -> PathBuf {
-    agent_dir(root, agent).join(session.to_string())
+    cortadis_daemon_protocol::paths::Paths::at(root).mcp_session_dir(agent, session)
 }
 
 /// A socket path the platform can bind.
@@ -537,7 +537,7 @@ fn listen(
         .mode(0o700)
         .create(&dir)?;
     // Folders made earlier keep their mode; make sure.
-    for p in [d.paths.root.join("mcp"), agent_dir(&d.paths.root, agent)] {
+    for p in [d.paths.mcp_dir(), d.paths.mcp_agent_dir(agent)] {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
     }
     let guard_dir = dir.clone();
