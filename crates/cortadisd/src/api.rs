@@ -158,6 +158,16 @@ pub async fn dispatch(
             remote::unlink(d, &p.name, p.retire).await?;
             ok(agents::rm_done_remotely(d, &p.name).await?)
         }
+        methods::AgentGitDiff::NAME => {
+            let p: at::NameParams = params(p)?;
+            let workdir = crate::gitguard::workdir_of(d, &p.name)?;
+            ok(crate::gitguard::git_diff(d, &p.name, &workdir))
+        }
+        methods::AgentTrustGit::NAME => {
+            let p: at::NameParams = params(p)?;
+            let workdir = crate::gitguard::workdir_of(d, &p.name)?;
+            ok(crate::gitguard::trust(d, &p.name, &workdir)?)
+        }
         methods::AgentDirectory::NAME => ok(remote::directory(d).await),
         methods::AgentRun::NAME => {
             let p: at::RunParams = params(p)?;

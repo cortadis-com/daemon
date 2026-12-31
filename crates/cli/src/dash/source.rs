@@ -7,7 +7,7 @@
 
 use super::spec::{AgentSpec, CLI, quote};
 use cortadis_daemon_protocol::agent::{
-    Isolation, Network, RestartPolicy, TrustAction, WorktreeMode,
+    GitDiff, Isolation, Network, RestartPolicy, TrustAction, WorktreeMode,
 };
 use std::time::Duration;
 
@@ -276,6 +276,8 @@ pub enum Action {
     Remove(String),
     /// Stores a harness's sign-in token for sandboxed sessions.
     Login(String, String),
+    /// Accept the agent's current git settings as the git-guard baseline.
+    TrustGit(String),
 }
 
 impl Action {
@@ -305,6 +307,7 @@ impl Action {
             Action::Cancel(a) => format!("{CLI} cancel {}", quote(a)),
             Action::Remove(a) => format!("{CLI} agent rm {}", quote(a)),
             Action::Login(h, _) => format!("{CLI} harness login {}", quote(h)),
+            Action::TrustGit(a) => format!("{CLI} agent trust-git {} --yes", quote(a)),
         }
     }
 }
@@ -360,6 +363,10 @@ pub trait Source {
     fn pty_input(&mut self, _bytes: &[u8]) {}
     fn pty_resize(&mut self, _rows: u16, _cols: u16) {}
     fn pty_close(&mut self) {}
+    /// Git settings that changed since the last accepted baseline.
+    fn git_diff(&mut self, _agent: &str) -> Result<GitDiff, String> {
+        Err("git diff is not available".into())
+    }
 }
 // ---------------------------------------------------------------------------------
 // Demo data.
@@ -991,6 +998,14 @@ impl Source for DemoSource {
                 }
                 h.token_stored = true;
             }
+            Action::TrustGit(name) => {
+                self.agent_mut(name)?;
+                self.log(
+                    name,
+                    LogKind::System,
+                    "accepted the current git settings as the baseline",
+                );
+            }
             Action::Approve(id)
             | Action::Deny(id)
             | Action::Decide(id, _)
@@ -1107,5 +1122,25 @@ impl Source for DemoSource {
 
     fn is_demo(&self) -> bool {
         true
+    }
+
+    fn git_diff(&mut self, agent: &str) -> Result<GitDiff, String> {
+        let a = self
+            .snap
+            .agent(agent)
+            .ok_or_else(|| format!("no agent {agent}"))?;
+        Ok(GitDiff {
+            agent: agent.into(),
+            workdir: a.spec.dir.clone(),
+            changes: vec![cortadis_daemon_protocol::agent::GitChange {
+                kind: "key".into(),
+                path: format!("{}/.git/config", a.spec.dir),
+                key: Some("core.hookspath".into()),
+                old: None,
+                new: Some("/tmp/hooks".into()),
+                diff: None,
+            }],
+            accepted: false,
+        })
     }
 }

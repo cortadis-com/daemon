@@ -8,8 +8,8 @@
 
 use cortadis_daemon_protocol::agent::{
     AgentInfo, AgentSpec, AgentState, CortadisAgent, CreateParams, Directory, DirectoryEntry,
-    ExitInfo, ExitReason, ListParams, LogsParams, LogsResult, MoveParams, NameParams, PromptParams,
-    RmParams, RoomParams, RunParams, SessionInfo, UpdateParams,
+    ExitInfo, ExitReason, GitChange, GitDiff, ListParams, LogsParams, LogsResult, MoveParams,
+    NameParams, PromptParams, RmParams, RoomParams, RunParams, SessionInfo, UpdateParams,
 };
 use cortadis_daemon_protocol::base64;
 use cortadis_daemon_protocol::daemon::DaemonStatus;
@@ -70,6 +70,8 @@ pub struct State {
     pub retired: Vec<String>,
     /// The owner is not signed in: `agent.create` is refused.
     pub signed_out: bool,
+    /// Agents whose git-guard change was accepted with `agent.trust_git`.
+    pub git_trusted: Vec<String>,
 }
 
 /// A Cortadis agent of the owner's that is not on this machine.
@@ -227,7 +229,33 @@ fn spec_err(e: cortadis_daemon_protocol::agent::SpecError) -> RpcError {
     err(codes::INVALID_SPEC, &e.to_string()).with_data(serde_json::to_value(&e).unwrap())
 }
 
-fn start(a: &mut AgentInfo, disabled: &[String], fresh: bool) -> Result<(), RpcError> {
+fn git_diff_of(a: &AgentInfo, trusted: bool) -> GitDiff {
+    let changes = if a.spec.name == "gitchanged" && !trusted {
+        vec![GitChange {
+            kind: "key".into(),
+            path: "/work/app/.git/config".into(),
+            key: Some("core.hookspath".into()),
+            old: None,
+            new: Some("/tmp/hooks".into()),
+            diff: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    GitDiff {
+        agent: a.spec.name.clone(),
+        workdir: a.spec.dir.clone(),
+        changes,
+        accepted: false,
+    }
+}
+
+fn start(
+    a: &mut AgentInfo,
+    disabled: &[String],
+    trusted: &[String],
+    fresh: bool,
+) -> Result<(), RpcError> {
     if a.spec.harness == "missing" {
         return Err(err(
             codes::HARNESS_NOT_INSTALLED,
@@ -255,10 +283,10 @@ fn start(a: &mut AgentInfo, disabled: &[String], fresh: bool) -> Result<(), RpcE
             "harness claude-code has no sign-in token for sandboxed sessions (the sandbox hides the Keychain): run `claude setup-token`, then `cortadis harness login claude-code` and paste the token",
         ));
     }
-    if a.spec.name == "gitchanged" {
+    if a.spec.name == "gitchanged" && !trusted.iter().any(|n| n == "gitchanged") {
         return Err(err(
             codes::GIT_CONFIG_CHANGED,
-            "the git settings in /work/app changed since agent gitchanged last ran sandboxed (/work/app/.git/config: core.hookspath); delete /fake/gitguard/gitchanged to accept it",
+            "the git settings in /work/app changed since agent gitchanged last ran sandboxed (/work/app/.git/config: core.hookspath); review them; if the change is yours, run `cortadis agent trust-git gitchanged` to accept it",
         ));
     }
     if a.spec.name == "busy" {
@@ -411,6 +439,25 @@ fn handle(
                 .cloned()
                 .collect::<Vec<_>>())
         }
+        methods::AgentGitDiff::NAME => {
+            let n: NameParams = p(params)?;
+            let trusted = s.git_trusted.iter().any(|t| t == &n.name);
+            let a = agent(&mut s, &n.name)?;
+            ok(git_diff_of(a, trusted))
+        }
+        methods::AgentTrustGit::NAME => {
+            let n: NameParams = p(params)?;
+            let a = agent(&mut s, &n.name)?.clone();
+            if !s.git_trusted.iter().any(|t| t == &n.name) {
+                s.git_trusted.push(n.name.clone());
+            }
+            let mut d = git_diff_of(&a, false);
+            d.accepted = true;
+            if a.spec.name != "gitchanged" {
+                d.changes.clear();
+            }
+            ok(d)
+        }
         methods::AgentRm::NAME => {
             let n: RmParams = p(params)?;
             agent(&mut s, &n.name)?;
@@ -450,6 +497,7 @@ fn handle(
                 s.agents.insert(spec.name.clone(), info(spec));
             }
             let disabled = s.disabled.clone();
+            let trusted = s.git_trusted.clone();
             let a = agent(&mut s, &r.name)?;
             if a.state == AgentState::Running {
                 return Err(err(
@@ -457,7 +505,7 @@ fn handle(
                     &format!("{} is already running", r.name),
                 ));
             }
-            start(a, &disabled, r.fresh)?;
+            start(a, &disabled, &trusted, r.fresh)?;
             events.push(Event::AgentUpdated { agent: a.clone() });
             ok(a.clone())
         }
@@ -472,17 +520,19 @@ fn handle(
         methods::AgentRestart::NAME => {
             let n: NameParams = p(params)?;
             let disabled = s.disabled.clone();
+            let trusted = s.git_trusted.clone();
             let a = agent(&mut s, &n.name)?;
-            start(a, &disabled, false)?;
+            start(a, &disabled, &trusted, false)?;
             events.push(Event::AgentUpdated { agent: a.clone() });
             ok(a.clone())
         }
         methods::AgentPrompt::NAME => {
             let pp: PromptParams = p(params)?;
             let disabled = s.disabled.clone();
+            let trusted = s.git_trusted.clone();
             let a = agent(&mut s, &pp.name)?;
             if a.state != AgentState::Running {
-                start(a, &disabled, false)?;
+                start(a, &disabled, &trusted, false)?;
             }
             ok(a.clone())
         }

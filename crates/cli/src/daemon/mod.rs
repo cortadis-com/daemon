@@ -1,5 +1,5 @@
 //! The CLI as a client of the local daemon (cortadis-com/daemon): `daemon ...`,
-//! `agent create|update|ls|inspect|rm|join|leave|move`, `run|stop|restart|cancel|ps|logs|prompt|exec|attach`,
+//! `agent create|update|ls|inspect|rm|join|leave|move|trust-git`, `run|stop|restart|cancel|ps|logs|prompt|exec|attach`,
 //! `decisions|decide|deny`, `harness ls|enable|disable|login|logout`, `transcripts|transcript`,
 //! plus `completions` and `man`.
 //!
@@ -17,8 +17,8 @@ use crate::{Ctx, ui};
 use clap::{Args, Subcommand};
 use conn::Conn;
 use cortadis_daemon_protocol::agent::{
-    AgentInfo, CreateParams, ListParams, MoveParams, NameParams, PromptParams, RmParams,
-    RoomParams, RunParams, UpdateParams,
+    AgentInfo, CreateParams, GitChange, GitDiff, ListParams, MoveParams, NameParams, PromptParams,
+    RmParams, RoomParams, RunParams, UpdateParams,
 };
 use cortadis_daemon_protocol::decision::{Decision, DecisionAnswerParams, DecisionListParams};
 use cortadis_daemon_protocol::harness::{
@@ -33,7 +33,7 @@ pub const DAEMON: &str = cortadis_daemon_protocol::FLAVOR.daemon_bin;
 use serde::Serialize;
 use serde_json::json;
 use spec::{CreateSpec, UpdateSpec};
-use std::io::{IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -354,6 +354,17 @@ pub enum AgentLocal {
         #[arg(long, value_name = "MACHINE")]
         to: String,
     },
+    /// Show git settings that changed since the last sandboxed session and, after
+    /// confirmation, accept them as the new baseline.
+    #[command(
+        after_help = "Examples:\n  cortadis agent trust-git reviewer\n  cortadis agent trust-git reviewer --yes"
+    )]
+    TrustGit {
+        name: String,
+        /// Accept without asking (for scripts).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -586,6 +597,7 @@ fn agent(ctx: &Ctx, cmd: AgentLocal) -> Result<()> {
             done(ctx, &info, &format!("Left {room}:"));
             Ok(())
         }
+        AgentLocal::TrustGit { name, yes } => trust_git(ctx, &name, yes),
         AgentLocal::Move { name, to } => {
             let info = open(ctx)?.call::<methods::AgentMove>(
                 &MoveParams {
@@ -596,6 +608,121 @@ fn agent(ctx: &Ctx, cmd: AgentLocal) -> Result<()> {
             )?;
             done(ctx, &info, &format!("Moved to {to}:"));
             Ok(())
+        }
+    }
+}
+
+fn trust_git(ctx: &Ctx, name: &str, yes: bool) -> Result<()> {
+    let mut c = open(ctx)?;
+    let diff = c.call::<methods::AgentGitDiff>(
+        &NameParams {
+            name: name.to_string(),
+        },
+        Some(name),
+    )?;
+    if !ctx.json {
+        print_git_diff(&diff);
+    }
+    if diff.changes.is_empty() {
+        let accepted = c.call::<methods::AgentTrustGit>(
+            &NameParams {
+                name: name.to_string(),
+            },
+            Some(name),
+        )?;
+        if ctx.json {
+            print_json(&accepted);
+        } else {
+            crate::out!(
+                "{}",
+                ui::ok(format!(
+                    "Git settings for {} are unchanged; baseline refreshed",
+                    ui::paint(ui::STRONG, name)
+                ))
+            );
+        }
+        return Ok(());
+    }
+    if !yes {
+        if ctx.json || !std::io::stdin().is_terminal() {
+            return Err(Failure::usage(
+                "trust-git asks before accepting; pass --yes for scripts",
+            ));
+        }
+        eprint!("Accept these git settings for {name}? [y/N] ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let mut answer = String::new();
+        std::io::stdin()
+            .lock()
+            .read_line(&mut answer)
+            .map_err(|e| Failure::usage(format!("reading the answer: {e}")))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            crate::out!("{}", ui::info("Left as it was."));
+            return Ok(());
+        }
+    }
+    let accepted = c.call::<methods::AgentTrustGit>(
+        &NameParams {
+            name: name.to_string(),
+        },
+        Some(name),
+    )?;
+    if ctx.json {
+        print_json(&accepted);
+    } else {
+        crate::out!(
+            "{}",
+            ui::ok(format!(
+                "Accepted the git settings for {}; the next sandboxed session can start",
+                ui::paint(ui::STRONG, name)
+            ))
+        );
+    }
+    Ok(())
+}
+
+fn print_git_diff(diff: &GitDiff) {
+    if diff.changes.is_empty() {
+        crate::out!(
+            "No git setting that runs code outside the sandbox changed in {}.",
+            diff.workdir
+        );
+        return;
+    }
+    crate::out!(
+        "Git settings in {} changed since {} last ran sandboxed:",
+        diff.workdir,
+        diff.agent
+    );
+    for c in &diff.changes {
+        print_git_change(c);
+    }
+}
+
+fn print_git_change(c: &GitChange) {
+    match c.kind.as_str() {
+        "key" => {
+            let key = c.key.as_deref().unwrap_or("?");
+            let old = c.old.as_deref().unwrap_or("(unset)");
+            let new = c.new.as_deref().unwrap_or("(unset)");
+            crate::out!("  {key}: {old} -> {new}");
+            crate::out!("    {}", c.path);
+        }
+        "hook" => {
+            let what = match (&c.old, &c.new) {
+                (None, Some(_)) => "added",
+                (Some(_), None) => "removed",
+                _ => "changed",
+            };
+            crate::out!("  hook {what}: {}", c.path);
+            if let Some(d) = &c.diff {
+                for line in d.lines() {
+                    crate::out!("    {line}");
+                }
+            }
+        }
+        _ => {
+            crate::out!("  file {}: {:?} -> {:?}", c.path, c.old, c.new);
         }
     }
 }
@@ -1244,7 +1371,15 @@ mod tests {
             paths.push(vec!["daemon", c]);
         }
         for c in [
-            "create", "update", "ls", "inspect", "rm", "join", "leave", "move",
+            "create",
+            "update",
+            "ls",
+            "inspect",
+            "rm",
+            "join",
+            "leave",
+            "move",
+            "trust-git",
         ] {
             paths.push(vec!["agent", c]);
         }

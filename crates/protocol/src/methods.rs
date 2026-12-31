@@ -87,6 +87,22 @@ method!(
     ()
 );
 method!(
+    /// Risky git settings in the agent's folder that changed since the last
+    /// accepted baseline (keys, old and new values, hook diffs).
+    AgentGitDiff,
+    "agent.git_diff",
+    agent::NameParams,
+    agent::GitDiff
+);
+method!(
+    /// Accept the current git settings as the new baseline, after the owner
+    /// has reviewed `agent.git_diff`.
+    AgentTrustGit,
+    "agent.trust_git",
+    agent::NameParams,
+    agent::GitDiff
+);
+method!(
     /// Every Cortadis agent of the owner, marked here, elsewhere or cloud.
     AgentDirectory,
     "agent.directory",
@@ -277,6 +293,8 @@ pub const ALL: &[&str] = &[
     AgentGet::NAME,
     AgentList::NAME,
     AgentRm::NAME,
+    AgentGitDiff::NAME,
+    AgentTrustGit::NAME,
     AgentDirectory::NAME,
     AgentRun::NAME,
     AgentStop::NAME,
