@@ -118,6 +118,8 @@ pub struct App {
     pub shell: Option<Shell>,
     pub note: Option<Note>,
     pub quit: bool,
+    /// Leave the dashboard and run `cortadis login`.
+    pub start_login: bool,
     areas: Areas,
 }
 
@@ -153,6 +155,7 @@ impl App {
             shell: None,
             note: None,
             quit: false,
+            start_login: false,
             areas: Areas::default(),
         }
     }
@@ -767,6 +770,9 @@ impl App {
             KeyCode::Char('t') => self.theme = self.theme.toggled(),
             KeyCode::Char('n') => self.run(Cmd::New),
             KeyCode::Char('d') => self.open_decisions(None, 0),
+            KeyCode::Char('L') if self.src.snapshot().machine.signed_out.is_some() => {
+                self.start_login = true;
+            }
             KeyCode::Esc if self.shell.is_some() => {
                 self.close_shell();
                 self.focus = Focus::Agents;
@@ -1119,6 +1125,27 @@ impl App {
             return draw_down(frame, &t, area, &reason, retry_in);
         }
         let header = Rect::new(area.x, area.y, area.width, 1);
+        let snap = self.src.snapshot();
+        if let Some(text) = &snap.machine.signed_out {
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(
+                        format!(" {text} "),
+                        Style::new().fg(t.bg).bg(t.err).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("  L login", Style::new().fg(t.err)),
+                ]),
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+        } else {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    format!(" {}", account_line(&snap.machine)),
+                    Style::new().fg(t.muted),
+                )),
+                Rect::new(area.x, area.y + 1, area.width, 1),
+            );
+        }
         let body = Rect::new(
             area.x,
             area.y + 2,
@@ -2257,6 +2284,29 @@ impl App {
         if area.width > right_w + 12 {
             frame.render_widget(right.right_aligned(), area);
         }
+    }
+}
+
+/// Who the daemon is signed in as, and whether the Cortadis link is up.
+fn account_line(m: &super::source::Machine) -> String {
+    if let Some(msg) = &m.signed_out {
+        return msg.clone();
+    }
+    let who = if m.signed_in_as.is_empty() {
+        "not signed in".into()
+    } else if m.signed_in_as.starts_with('@') || m.signed_in_as == "signed in" {
+        if m.server.is_empty() {
+            m.signed_in_as.clone()
+        } else {
+            format!("signed in as {} on {}", m.signed_in_as, m.server)
+        }
+    } else {
+        m.signed_in_as.clone()
+    };
+    if m.link.is_empty() {
+        who
+    } else {
+        format!("{who} · {}", m.link)
     }
 }
 

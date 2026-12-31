@@ -40,6 +40,7 @@
 //! often than every 30 s) and the reconnect timer (exponential backoff with
 //! full jitter). REST calls run on the blocking pool.
 
+pub mod account;
 mod cards;
 mod connection;
 mod identity;
@@ -59,6 +60,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::daemon::Daemon;
 
+use account::{is_unauthorized, sign_in, sign_out_reason, watch_credentials};
 use cards::Cards;
 use connection::{NOT_SIGNED_IN, STABLE, Ws, next_ws};
 use identity::{Identity, load_state};
@@ -118,13 +120,39 @@ impl Link {
         let mut attempt = 0u32;
         let mut connected_at = Instant::now();
         let mut ping_at: Option<Instant> = None;
+        let (creds_tx, mut creds_rx) = tokio::sync::mpsc::unbounded_channel();
+        let api = self.s.api_url.clone();
+        std::thread::Builder::new()
+            .name("cortadis-creds".into())
+            .spawn(move || watch_credentials(api, creds_tx))
+            .ok();
+        if self.d.account.signed_out() {
+            retry_at = None;
+        }
         loop {
+            if self.d.account.signed_out() && ws.is_some() {
+                ws = None;
+                ping_at = None;
+                self.clear_socket_agents();
+                retry_at = None;
+            }
             tokio::select! {
                 ev = events.recv() => match ev {
                     Ok(e) => self.on_event(&mut ws, e).await,
                     Err(broadcast::error::RecvError::Lagged(n)) => log::warn!("cortadis link: missed {n} daemon events"),
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
+                Some(()) = creds_rx.recv() => {
+                    while creds_rx.try_recv().is_ok() {}
+                    if self.d.account.credentials_changed(&self.d, &self.s.api_url) {
+                        log::info!("cortadis link: credentials changed; reconnecting");
+                        ws = None;
+                        ping_at = None;
+                        self.clear_socket_agents();
+                        attempt = 0;
+                        retry_at = Some(Instant::now());
+                    }
+                }
                 msg = next_ws(&mut ws) => {
                     let gone = match msg {
                         Some(Ok(Message::Text(t))) => {
@@ -146,33 +174,63 @@ impl Link {
                         ws = None;
                         ping_at = None;
                         self.clear_socket_agents();
-                        if connected_at.elapsed() >= STABLE { attempt = 0; }
-                        let wait = backoff(self.s.backoff_min, self.s.backoff_max, attempt);
-                        attempt = attempt.saturating_add(1);
-                        log::info!("cortadis link: reconnecting in {} ms", wait.as_millis());
-                        retry_at = Some(Instant::now() + wait);
+                        if self.d.account.signed_out() {
+                            retry_at = None;
+                        } else {
+                            self.d.account.set_reconnecting(&self.d, "socket closed");
+                            if connected_at.elapsed() >= STABLE { attempt = 0; }
+                            let wait = backoff(self.s.backoff_min, self.s.backoff_max, attempt);
+                            attempt = attempt.saturating_add(1);
+                            log::info!("cortadis link: reconnecting in {} ms", wait.as_millis());
+                            retry_at = Some(Instant::now() + wait);
+                        }
                     }
                 }
                 _ = sleep_opt(retry_at) => {
                     retry_at = None;
+                    if self.d.account.signed_out() {
+                        continue;
+                    }
                     match self.connect().await {
                         Ok(w) => {
                             ws = Some(w);
                             connected_at = Instant::now();
                             ping_at = Some(Instant::now() + self.s.heartbeat);
+                            self.d.account.set_connected(&self.d, &self.s.api_url);
                             self.attach_all(&mut ws).await;
+                            if self.d.account.signed_out() {
+                                ws = None;
+                                ping_at = None;
+                                retry_at = None;
+                            }
                         }
                         Err(e) => {
-                            // Signed out: nothing changes until `cortadis login`, so
-                            // look again rarely instead of waking up.
-                            let wait = if e.starts_with(NOT_SIGNED_IN) {
-                                self.s.backoff_max
+                            if e.starts_with(NOT_SIGNED_IN) {
+                                self.d.account.set_signed_out(
+                                    &self.d,
+                                    None,
+                                    e.clone(),
+                                    None,
+                                );
+                                log::info!("cortadis link: {e}");
+                                retry_at = None;
+                            } else if is_unauthorized(&e) {
+                                let token = sign_in(&self.s.api_url).map(|s| s.token);
+                                self.d.account.set_signed_out(
+                                    &self.d,
+                                    Some(sign_out_reason(&e)),
+                                    e.clone(),
+                                    token,
+                                );
+                                log::info!("cortadis link: {e}; signed out");
+                                retry_at = None;
                             } else {
-                                backoff(self.s.backoff_min, self.s.backoff_max, attempt)
-                            };
-                            attempt = attempt.saturating_add(1);
-                            log::info!("cortadis link: {e}; retrying in {} ms", wait.as_millis());
-                            retry_at = Some(Instant::now() + wait);
+                                self.d.account.set_reconnecting(&self.d, e.clone());
+                                let wait = backoff(self.s.backoff_min, self.s.backoff_max, attempt);
+                                attempt = attempt.saturating_add(1);
+                                log::info!("cortadis link: {e}; retrying in {} ms", wait.as_millis());
+                                retry_at = Some(Instant::now() + wait);
+                            }
                         }
                     }
                 }

@@ -4,7 +4,7 @@ The local daemon (`cortadisd`, `crates/cortadisd`) runs agent harnesses on your 
 
 `cortadis daemon install` sets the daemon up as a login service (launchd on macOS, a systemd user unit on Linux) and starts it. To run it by hand instead, start `cortadisd` (add `&` to keep it in the background).
 
-The CLI speaks daemon protocol 2. A daemon that only speaks 1 (or a CLI that only speaks 1) fails the handshake with exit 10 and says which side to upgrade.
+The CLI speaks daemon protocol 10 (minimum 2). A daemon that only speaks 1 (or a CLI that only speaks 1) fails the handshake with exit 10 and says which side to upgrade.
 
 ## Finding the daemon
 
@@ -18,7 +18,7 @@ Every command has `--help` with an example.
 
 | Command | What it does |
 | --- | --- |
-| `cortadis daemon status` | Version, pid, uptime, machine name, agent counts, socket and keychain. Exits 3 when the daemon is not running. |
+| `cortadis daemon status` | Version, pid, uptime, machine name, agent counts, socket and keychain, plus who the daemon is signed in as (`signed in as @handle on <server>`) and the Cortadis link (`connected`, `reconnecting`, `offline`, `signed out`). `--json` includes `account` and `link`. Exits 3 when the daemon is not running, and 15 when the sign-in expired or was revoked (`your sign-in expired, run cortadis login`). |
 | `cortadis daemon logs [-f] [-n N]` | The daemon's own log (`logs/daemon.log`), last 100 lines by default; `-f` follows it across rotations. |
 | `cortadis daemon restart` | Stops the daemon (SIGTERM, then waits), starts `cortadisd` in the background and waits until it answers. Starts it if it was not running. |
 | `cortadis daemon doctor` | Checks `cortadisd` on PATH, the folder's permissions, the socket and protocol, the keychain, the harness each agent needs, and recent log errors. Prints a fix for each problem; exits 1 on a failure. |
@@ -53,7 +53,7 @@ Every command has `--help` with an example.
 | `cortadis run NAME [--rm] [--queue] [--fresh] [-p TEXT]` | Start a session. With spec flags (or `-f`) it creates the agent first. `--rm` removes it when the session ends; `--queue` waits for a free slot instead of failing at the cap. A session resumes the agent's last harness session when the harness can; `--fresh` starts a new one. |
 | `cortadis stop NAME...` / `restart NAME...` | Stop, or stop and start. |
 | `cortadis cancel NAME` | Interrupt the turn the agent is working on (ACP `session/cancel`). The session keeps running and takes the next prompt; decisions it was waiting on are cancelled. |
-| `cortadis ps [-a]` | Name, state, harness, isolation, limits, status, rooms and folder. Status is the uptime (with `busy` while a turn runs and queued prompts), the last exit, or for a `paused` agent why it is paused (its harness version is outside the supported range; `cortadis run` checks again). |
+| `cortadis ps [-a]` | A header with who the daemon is signed in as and the link state, then name, state, harness, isolation, limits, status, rooms and folder. Status is the uptime (with `busy` while a turn runs and queued prompts), the last exit, or for a `paused` agent why it is paused (its harness version is outside the supported range; `cortadis run` checks again). |
 | `cortadis logs NAME [-f] [-n N]` | The session log; `-f` keeps streaming. Live output is styled by stream: agent text plain and printed as it streams in, thoughts dim and italic, tool calls and plan steps indented, the daemon's own lines and usage dim. |
 | `cortadis prompt NAME TEXT...` | Send a prompt, starting the session if needed. Reads stdin without TEXT. |
 | `cortadis exec [-i] [-t] NAME [-- CMD...]` | Run a command in the agent's sandbox, or a shell without CMD. `-it` gives it a terminal: raw mode, stdin forwarded, window resizes forwarded, terminal restored on exit. Exits with the command's code (128 + signal when killed). `--env K=V` adds variables. |
@@ -128,7 +128,7 @@ Human tables and lines by default, in the CLI's usual colors (off when piped or 
 | 12 | `SERVICE_FAILED` | launchctl or systemctl refused to install or remove the login service |
 | 13 | `HARNESS_NOT_SIGNED_IN` | A sandboxed agent's harness has no sign-in token; store one with `cortadis harness login HARNESS` |
 | 14 | `GIT_CONFIG_CHANGED` | The git settings that run code outside the sandbox (hooks, `core.hooksPath`, includes, ...) changed in the agent's folder since its last sandboxed session; review them, and if the change is yours run `cortadis agent trust-git NAME` |
-| 15 | `NOT_SIGNED_IN` | Not signed in to Cortadis; every agent is a Cortadis agent, so `agent create` needs `cortadis login` |
+| 15 | `NOT_SIGNED_IN` | Not signed in to Cortadis, or the sign-in expired or was revoked; `agent create`, `agent join` and `run` of a room agent fail with `your sign-in expired, run cortadis login` until you sign in again |
 | 16 | `REMOTE_FAILED` | Cortadis refused or could not be reached; nothing changed on this machine |
 
 `exec` exits with the remote command's code once it has started.

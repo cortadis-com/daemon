@@ -172,6 +172,14 @@ pub async fn dispatch(
         methods::AgentRun::NAME => {
             let p: at::RunParams = params(p)?;
             let name = p.name.clone();
+            if p.spec.is_none()
+                && d.agents
+                    .info(&name)
+                    .ok()
+                    .is_some_and(|a| !a.spec.rooms.is_empty())
+            {
+                remote::need_signed_in(d)?;
+            }
             let link = match &p.spec {
                 Some(spec) => {
                     agents::check_new(d, spec)?;
@@ -690,6 +698,8 @@ fn status(d: &Daemon, protocol: u32) -> dtypes::DaemonStatus {
         agents_queued: queued,
         max_running: d.config.max_running(),
         keychain: d.secrets.kind().into(),
+        account: d.account.snapshot().0,
+        link: d.account.snapshot().1,
     }
 }
 

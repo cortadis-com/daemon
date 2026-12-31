@@ -62,6 +62,12 @@ pub struct EventNotification {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     DaemonShuttingDown,
+    /// Account or Cortadis link state changed (`daemon.status`).
+    LinkChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<crate::daemon::Account>,
+        link: crate::daemon::LinkStatus,
+    },
     AgentCreated {
         agent: AgentInfo,
     },
@@ -173,7 +179,7 @@ pub enum OutputStream {
 impl Event {
     pub fn topic(&self) -> Topic {
         match self {
-            Event::DaemonShuttingDown => Topic::Daemon,
+            Event::DaemonShuttingDown | Event::LinkChanged { .. } => Topic::Daemon,
             Event::AgentCreated { .. }
             | Event::AgentUpdated { .. }
             | Event::AgentRemoved { .. } => Topic::Agent,
@@ -191,7 +197,7 @@ impl Event {
     /// The agent this event is about, if any.
     pub fn agent(&self) -> Option<&str> {
         match self {
-            Event::DaemonShuttingDown => None,
+            Event::DaemonShuttingDown | Event::LinkChanged { .. } => None,
             Event::AgentCreated { agent } | Event::AgentUpdated { agent } => Some(&agent.spec.name),
             Event::AgentRemoved { name }
             | Event::SessionStarted { name, .. }

@@ -179,6 +179,9 @@ impl Link {
         for a in self.linkable() {
             if let Err(e) = self.attach(ws, &a).await {
                 log::warn!("cortadis link: agent {}: {e}", a.spec.name);
+                if self.d.account.signed_out() {
+                    break;
+                }
             }
         }
     }

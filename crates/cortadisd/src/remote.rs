@@ -141,11 +141,41 @@ pub fn not_signed_in(api: &str) -> RpcError {
     )
 }
 
-fn failed(what: &str, e: Fail) -> RpcError {
+/// Fail fast when the link is signed out, with the same message every surface shows.
+pub fn need_signed_in(d: &Daemon) -> Result<(), RpcError> {
+    if crate::link::Settings::from_config(&d.config).is_none() {
+        return Ok(());
+    }
+    if d.account.signed_out() {
+        return Err(RpcError::new(
+            codes::NOT_SIGNED_IN,
+            d.account.signed_out_message(),
+        ));
+    }
+    Ok(())
+}
+
+fn failed(d: &Daemon, what: &str, e: Fail) -> RpcError {
+    if e.status == 401 {
+        let token = link::person_token(&e_api(d));
+        d.account.set_signed_out(
+            d,
+            Some(crate::link::account::sign_out_reason(&e.msg)),
+            e.msg.clone(),
+            token,
+        );
+        return RpcError::new(codes::NOT_SIGNED_IN, d.account.signed_out_message());
+    }
     RpcError::new(
         codes::REMOTE_FAILED,
         format!("{what}: {e}; nothing changed on this machine"),
     )
+}
+
+fn e_api(d: &Daemon) -> String {
+    Settings::from_config(&d.config)
+        .map(|s| s.api_url)
+        .unwrap_or_default()
 }
 
 impl Remote {
@@ -154,6 +184,7 @@ impl Remote {
         let Some(s) = Settings::from_config(&d.config) else {
             return Ok(None);
         };
+        need_signed_in(d)?;
         let person = link::person_token(&s.api_url).ok_or_else(|| not_signed_in(&s.api_url))?;
         Ok(Some(Self {
             api: s.api_url,
@@ -229,7 +260,7 @@ impl Remote {
                 Some(json!({"label": format!("cortadis daemon on {}", d.machine)})),
             )
             .await
-            .map_err(|e| failed("minting the agent's token", e))?;
+            .map_err(|e| failed(d, "minting the agent's token", e))?;
         let token = str_of(&minted, "token").to_string();
         if token.is_empty() {
             return Err(RpcError::new(
@@ -285,7 +316,7 @@ pub async fn link_new(
         let mine = r
             .rooms()
             .await
-            .map_err(|e| failed("listing your rooms", e))?;
+            .map_err(|e| failed(d, "listing your rooms", e))?;
         for want in &spec.rooms {
             let hit = find_room(&mine, want).cloned().ok_or_else(|| {
                 RpcError::new(
@@ -299,7 +330,7 @@ pub async fn link_new(
     let existing = r
         .find(&spec.name)
         .await
-        .map_err(|e| failed("looking up the Cortadis agent", e))?;
+        .map_err(|e| failed(d, "looking up the Cortadis agent", e))?;
     if let Some(v) = &existing
         && let Some(m) = bound_to(v)
         && m != d.machine
@@ -320,7 +351,7 @@ pub async fn link_new(
         None => (
             r.call("POST", "/agents", Some(json!({"name": spec.name})))
                 .await
-                .map_err(|e| failed("creating the Cortadis agent", e))?,
+                .map_err(|e| failed(d, "creating the Cortadis agent", e))?,
             true,
         ),
     };
@@ -338,7 +369,7 @@ pub async fn link_new(
         Some(json!({"to": d.machine})),
     )
     .await
-    .map_err(|e| failed("binding the agent to this machine", e))?;
+    .map_err(|e| failed(d, "binding the agent to this machine", e))?;
     for (id, name) in rooms {
         match r
             .call(
@@ -350,7 +381,7 @@ pub async fn link_new(
         {
             Ok(_) => {}
             Err(e) if e.status == 409 => {}
-            Err(e) => return Err(failed(&format!("adding {} to #{name}", agent.handle), e)),
+            Err(e) => return Err(failed(d, &format!("adding {} to #{name}", agent.handle), e)),
         }
     }
     log::info!(
@@ -383,7 +414,7 @@ pub async fn rooms_change(
     let mine = r
         .rooms()
         .await
-        .map_err(|e| failed("listing your rooms", e))?;
+        .map_err(|e| failed(d, "listing your rooms", e))?;
     for want in add {
         let (id, room) = find_room(&mine, want).cloned().ok_or_else(|| {
             RpcError::new(
@@ -401,7 +432,7 @@ pub async fn rooms_change(
         {
             Ok(_) => {}
             Err(e) if e.status == 409 => {}
-            Err(e) => return Err(failed(&format!("adding {} to #{room}", c.handle), e)),
+            Err(e) => return Err(failed(d, &format!("adding {} to #{room}", c.handle), e)),
         }
     }
     for want in remove {
@@ -414,7 +445,7 @@ pub async fn rooms_change(
         {
             Ok(_) => {}
             Err(e) if e.status == 404 => {}
-            Err(e) => return Err(failed(&format!("taking {} out of #{room}", c.handle), e)),
+            Err(e) => return Err(failed(d, &format!("taking {} out of #{room}", c.handle), e)),
         }
     }
     Ok(())
@@ -444,7 +475,7 @@ pub async fn rename(d: &Daemon, name: &str, new: &str) -> Result<Option<Cortadis
                 ),
             ));
         }
-        Err(e) => return Err(failed(&format!("renaming {}", c.handle), e)),
+        Err(e) => return Err(failed(d, &format!("renaming {}", c.handle), e)),
     };
     let handle = match str_of(&v, "handle") {
         "" => format!("{}/{new}", c.handle.split('/').next().unwrap_or_default()),
@@ -471,7 +502,7 @@ pub async fn unlink(d: &Daemon, name: &str, retire: bool) -> Result<(), RpcError
         Ok(_) => {}
         // Gone already, or a server without unbinding: nothing to undo.
         Err(e) if e.status == 404 || (!retire && e.status == 405) => {}
-        Err(e) => return Err(failed(&format!("{what} {}", c.handle), e)),
+        Err(e) => return Err(failed(d, &format!("{what} {}", c.handle), e)),
     }
     let _ = d.secrets.delete(&link::token_key(&r.api, &c.id));
     log::info!(
@@ -496,7 +527,7 @@ pub async fn move_to(d: &Daemon, name: &str, to: &str) -> Result<(), RpcError> {
         Some(json!({"to": to})),
     )
     .await
-    .map_err(|e| failed(&format!("moving {}", c.handle), e))?;
+    .map_err(|e| failed(d, &format!("moving {}", c.handle), e))?;
     Ok(())
 }
 

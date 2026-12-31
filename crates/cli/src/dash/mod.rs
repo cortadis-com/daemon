@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 pub use theme::Mode;
 
+const CLI_BIN: &str = cortadis_daemon_protocol::FLAVOR.cli_bin;
+
 /// The intro's frame time: about 40 fps.
 const FRAME: Duration = Duration::from_millis(25);
 
@@ -69,7 +71,12 @@ pub fn run(o: Opts) -> anyhow::Result<()> {
         let wake: live::Waker = std::sync::Arc::new(move || {
             let _ = daemon_tx.send(Wake::Daemon);
         });
-        Box::new(live::DaemonSource::new(socket, wake, o.account, o.server))
+        Box::new(live::DaemonSource::new(
+            socket,
+            wake,
+            o.account.clone(),
+            o.server.clone(),
+        ))
     };
     let mut app = view::App::new(src, theme);
 
@@ -123,6 +130,9 @@ pub fn run(o: Opts) -> anyhow::Result<()> {
                 if app.quit {
                     break;
                 }
+                if app.start_login {
+                    break;
+                }
             }
             if app
                 .src
@@ -135,11 +145,21 @@ pub fn run(o: Opts) -> anyhow::Result<()> {
                 app.src.tick();
                 last_tick = Instant::now();
             }
+            if app.start_login {
+                break;
+            }
         }
         Ok(())
     })();
     let _ = crossterm::execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
+    if result.is_ok() && app.start_login {
+        let bin = std::env::current_exe().unwrap_or_else(|_| CLI_BIN.into());
+        let _ = std::process::Command::new(bin).arg("login").status();
+        let mut o = o;
+        o.no_intro = true;
+        return run(o);
+    }
     result
 }
 

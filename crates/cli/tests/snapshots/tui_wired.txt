@@ -1,5 +1,5 @@
  ◆ cortadis   test-machine  daemon 0.1.0-fake  ● online                         ⚑ 1 decision waiting   ctrl+p commands
-
+ signed in as @ada on cortadis.test · connected
    AGENTS                           2 │  reviewer                                                      ● running · 10m
                                       │  claude-code  ·  /work/app  ·  #eng
    docs                 ○ stopped     │  process sandbox (seatbelt) · network allowlist · worktree off · restart no
@@ -20,7 +20,7 @@
    system   test-os · test-arch       │
    running  1 of 4 slots              │
    account  @ada                      │
-   server   api.cortadis.com          │
+   server   cortadis.test             │
    tokens   memory keychain           │
                                       │
                                       │
