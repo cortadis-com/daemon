@@ -143,6 +143,36 @@ pub fn decision() -> Decision {
     .unwrap()
 }
 
+/// A question as the daemon makes one from Claude Code's AskUserQuestion.
+pub fn question() -> Decision {
+    serde_json::from_value(json!({
+        "id": "dec-2", "agent": "reviewer", "session": 1, "kind": "question",
+        "prompt": "Which database should we use?", "asked_at": T0, "deadline": T0 + 3600, "recommended": "1",
+        "allow_text": true,
+        "options": [
+            {"id": "1", "label": "Postgres (Recommended)", "description": "Scales"},
+            {"id": "2", "label": "SQLite", "description": "One file"}
+        ],
+        "context": {"room": "#eng", "extra": {"harness": "claude-code", "tool_call_id": "toolu_1"}}
+    }))
+    .unwrap()
+}
+
+/// A plan as the daemon makes one from Claude Code's ExitPlanMode.
+pub fn plan() -> Decision {
+    serde_json::from_value(json!({
+        "id": "dec-3", "agent": "reviewer", "session": 1, "kind": "plan",
+        "prompt": "Approve this plan?", "asked_at": T0, "deadline": T0 + 3600, "allow_text": true,
+        "options": [
+            {"id": "yes", "label": "Yes, go ahead", "description": "Approve the plan; the agent starts on it"},
+            {"id": "no", "label": "No, keep planning", "description": "Reject the plan; the agent keeps planning"},
+            {"id": "changes", "label": "Change it", "description": "Reject with what to change (text); the agent revises the plan"}
+        ],
+        "context": {"detail": "1. Add a cache\n2. Test it", "extra": {"harness": "claude-code", "harness_options": {"yes": "exit-plan-default", "no": "reject"}}}
+    }))
+    .unwrap()
+}
+
 pub fn harnesses(disabled: &[String]) -> Vec<HarnessInfo> {
     let mut list: Vec<HarnessInfo> = serde_json::from_value(json!([
         {"name": "claude-code", "display_name": "Claude Code", "protocol": "acp", "cli": "claude", "command": ["claude-agent-acp"],

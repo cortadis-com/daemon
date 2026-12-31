@@ -7,6 +7,7 @@
 
 mod fake;
 
+use cortadis_daemon_protocol::events::Event;
 use fake::*;
 use serde_json::{Value, json};
 use std::io::Write;
@@ -827,6 +828,54 @@ fn decisions_render_options_and_recommendation() {
     assert!(text.contains("cortadis decide ID OPTION"), "{text}");
     // `approve` picks the allow_once option by kind.
     assert_eq!(f.json(&["approve", "dec-1"])["option"], "allow-once");
+}
+
+#[test]
+fn questions_and_plans_list_and_answer() {
+    let f = Fake::start();
+    f.emit(Event::DecisionRequested {
+        decision: fake::question(),
+    });
+    f.emit(Event::DecisionRequested {
+        decision: fake::plan(),
+    });
+    let list = f.json(&["decisions"]);
+    snapshot("decisions_question_plan", &json!([list[1], list[2]]));
+    let text = human(&f.run(&["decisions"]));
+    assert!(text.contains("dec-2  reviewer  question"), "{text}");
+    assert!(
+        text.contains("  1       Postgres (Recommended)  (Scales)  recommended\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  --text  or answer in your own words\n"),
+        "{text}"
+    );
+    assert!(text.contains("dec-3  reviewer  plan"), "{text}");
+    assert!(
+        text.contains("  | 1. Add a cache\n  | 2. Test it\n"),
+        "{text}"
+    );
+    assert!(text.contains("  changes  Change it"), "{text}");
+    // A question by text; a plan with changes; approve and deny on a plan pick yes and no.
+    let a = f.json(&["decide", "dec-2", "--text", "MySQL"]);
+    assert_eq!(
+        (a["option"].clone(), a["text"].clone()),
+        (Value::Null, json!("MySQL"))
+    );
+    let a = f.json(&["decide", "dec-3", "changes", "--text", "use Redis"]);
+    assert_eq!(
+        (a["option"].clone(), a["text"].clone()),
+        (json!("changes"), json!("use Redis"))
+    );
+    f.emit(Event::DecisionRequested {
+        decision: fake::plan(),
+    });
+    assert_eq!(f.json(&["approve", "dec-3"])["option"], "yes");
+    f.emit(Event::DecisionRequested {
+        decision: fake::plan(),
+    });
+    assert_eq!(f.json(&["deny", "dec-3"])["option"], "no");
 }
 
 #[test]

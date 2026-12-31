@@ -1042,19 +1042,46 @@ fn decision(d: &proto_decision::Decision, on_timeout: Option<OnTimeout>, t: u64)
             }
         }
     };
+    // A plan's `changes` option is the free-text button ("Request changes"), which
+    // sends the changes as text.
+    let options: Vec<&proto_decision::DecisionOption> = d
+        .options
+        .iter()
+        .filter(|o| {
+            !(kind == DecisionKind::Plan && d.allow_text && o.id == proto_decision::plan::CHANGES)
+        })
+        .collect();
+    // One of several questions the harness asked at once.
+    let prompt = match (
+        d.context
+            .extra
+            .pointer("/question/index")
+            .and_then(|v| v.as_u64()),
+        d.context
+            .extra
+            .pointer("/question/of")
+            .and_then(|v| v.as_u64()),
+    ) {
+        (Some(i), Some(n)) if n > 1 => format!("{} ({i} of {n})", d.prompt),
+        _ => d.prompt.clone(),
+    };
+    let free_text = d.allow_text.then(|| match kind {
+        DecisionKind::Plan => "Request changes".into(),
+        _ if options.is_empty() => "Answer".into(),
+        _ => "Something else".into(),
+    });
     Decision {
         id: d.id.clone(),
         agent: d.agent.clone(),
         kind,
-        prompt: d.prompt.clone(),
+        prompt,
         context: d
             .context
             .detail
             .as_deref()
             .map(|s| s.lines().map(str::to_owned).collect())
             .unwrap_or_default(),
-        choices: d
-            .options
+        choices: options
             .iter()
             .map(|o| Choice {
                 label: o.label.clone(),
@@ -1064,14 +1091,8 @@ fn decision(d: &proto_decision::Decision, on_timeout: Option<OnTimeout>, t: u64)
         recommended: d
             .recommended
             .as_ref()
-            .and_then(|r| d.options.iter().position(|o| o.id == *r)),
-        free_text: d.allow_text.then(|| {
-            if kind == DecisionKind::Plan {
-                "Request changes".into()
-            } else {
-                "Something else".into()
-            }
-        }),
+            .and_then(|r| options.iter().position(|o| o.id == *r)),
+        free_text,
         room: d.context.room.clone().unwrap_or_else(|| "no room".into()),
         asked_by: d
             .context
@@ -1560,6 +1581,100 @@ mod tests {
         assert!(all.contains(&format!("$ {CLI} daemon install")));
         assert!(all.contains(&format!("$ {} &", crate::daemon::DAEMON)));
         assert!(all.contains("r retry now"));
+    }
+
+    /// `woken`, for a source inside the app.
+    fn woken_app(app: &mut App, rx: &Receiver<()>) {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the daemon should wake the loop");
+        while rx.try_recv().is_ok() {}
+        std::thread::sleep(Duration::from_millis(30));
+        app.src.tick();
+    }
+
+    #[test]
+    fn questions_and_plans_in_the_decisions_overlay() {
+        let f = Fake::start();
+        running(&f, "reviewer", "/work/app");
+        let (src, rx) = source(&f);
+        let mut app = App::new(Box::new(src), Theme::DARK);
+        f.emit(Event::DecisionRequested {
+            decision: fake::question(),
+        });
+        woken_app(&mut app, &rx);
+        let mut plan = fake::plan();
+        plan.context.detail = Some(
+            (1..=40)
+                .map(|i| {
+                    format!(
+                        "{i}. step number {i} of the plan, which is long enough to wrap on a narrow screen"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        f.emit(Event::DecisionRequested { decision: plan });
+        woken_app(&mut app, &rx);
+
+        let s = app.src.snapshot();
+        let q = &s.decisions[1];
+        assert_eq!(
+            (q.kind, q.recommended, q.free_text.as_deref()),
+            (DecisionKind::Question, Some(0), Some("Something else"))
+        );
+        let p = &s.decisions[2];
+        let values: Vec<&str> = p.choices.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(values, ["yes", "no"], "changes is the free-text button");
+        assert_eq!(p.free_text.as_deref(), Some("Request changes"));
+
+        // The question: its options as buttons, the recommended one marked.
+        key(&mut app, KeyCode::Char('d'));
+        key(&mut app, KeyCode::Down);
+        let rows = render(&mut app, 120, 36);
+        show("decide-question", &rows);
+        let all = rows.join("\n");
+        assert!(all.contains("Which database should we use?"), "{all}");
+        assert!(
+            all.contains("1 Postgres (Recommended) · recommended")
+                && all.contains("2 SQLite")
+                && all.contains("3 Something else…"),
+            "{all}"
+        );
+
+        // The plan: wrapped, scrolls, and y approves it.
+        key(&mut app, KeyCode::Down);
+        let rows = render(&mut app, 120, 36);
+        show("decide-plan", &rows);
+        let all = rows.join("\n");
+        assert!(
+            all.contains("Approve this plan?") && all.contains("┃ 1. step number 1"),
+            "{all}"
+        );
+        assert!(all.contains("more lines below · pgup/pgdn"), "{all}");
+        assert!(
+            all.contains("1 Yes, go ahead")
+                && all.contains("3 Request changes…")
+                && !all.contains("Change it"),
+            "{all}"
+        );
+        assert!(!all.contains("┃ 30. step"), "{all}");
+        for _ in 0..20 {
+            key(&mut app, KeyCode::PageDown);
+            let _ = render(&mut app, 120, 36);
+        }
+        let all = render(&mut app, 120, 36).join("\n");
+        assert!(
+            all.contains("┃ 40. step") && all.contains("above · end"),
+            "{all}"
+        );
+        assert!(!all.contains("┃ 1. step number 1 "), "{all}");
+        key(&mut app, KeyCode::Char('y'));
+        woken_app(&mut app, &rx);
+        assert_eq!(
+            app.src.snapshot().decisions.len(),
+            2,
+            "the plan was answered"
+        );
     }
 
     #[test]

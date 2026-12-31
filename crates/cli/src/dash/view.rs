@@ -1019,6 +1019,17 @@ impl App {
         let pos = Position::new(m.column, m.row);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => self.click(pos),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if matches!(self.overlay, Overlay::Decisions(_)) =>
+            {
+                if let Overlay::Decisions(d) = &mut self.overlay {
+                    d.scroll_by(if m.kind == MouseEventKind::ScrollDown {
+                        3
+                    } else {
+                        -3
+                    });
+                }
+            }
             MouseEventKind::ScrollUp if self.areas.session.contains(pos) => self.log_scroll += 3,
             MouseEventKind::ScrollDown if self.areas.session.contains(pos) => {
                 self.log_scroll = self.log_scroll.saturating_sub(3)
