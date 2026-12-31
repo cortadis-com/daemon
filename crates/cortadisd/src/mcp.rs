@@ -134,8 +134,9 @@ pub const CODEX_KEEP_OURS: &str = "DISABLE_MCP_CONFIG_FILTERING";
 /// config entry of the same name, and refuses a `url` on a stdio server, so
 /// the session would fail instead of only missing the tools.
 pub fn harness_env(harness: &str, reach: &Reach) -> Vec<(&'static str, &'static str)> {
-    match (harness, reach) {
-        ("codex", Reach::Loopback | Reach::Http { .. }) => vec![(CODEX_KEEP_OURS, "true")],
+    let keep = crate::harness::builtin(harness).is_some_and(|d| d.mcp_keep_ours_http);
+    match (keep, reach) {
+        (true, Reach::Loopback | Reach::Http { .. }) => vec![(CODEX_KEEP_OURS, "true")],
         _ => Vec::new(),
     }
 }

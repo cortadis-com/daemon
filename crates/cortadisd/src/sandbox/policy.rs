@@ -49,34 +49,18 @@ const COMMON_STATE: &[&str] = &[
 /// State a harness keeps in HOME and must be able to write (sign-in,
 /// settings, session history). A trailing `*` is a name prefix.
 pub fn harness_state(harness: &str) -> &'static [&'static str] {
-    match harness {
-        "claude-code" => &[".claude", ".claude.json*", ".config/claude"],
-        "codex" => &[".codex"],
-        "gemini-cli" => &[".gemini"],
-        "opencode" => &[".config/opencode", ".local/share/opencode"],
-        // pi's agent folder (`~/.pi/agent`: auth, settings, sessions) and
-        // its ACP adapters' state (`~/.pi/pi-acp`).
-        "pi" => &[".pi"],
-        _ => &[],
-    }
+    crate::harness::builtin(harness)
+        .map(|d| d.state_rw)
+        .unwrap_or(&[])
 }
 
 /// Harness files that could run code outside the sandbox the next time
 /// the owner uses the harness directly (hooks, MCP servers, sandbox
 /// settings). Readable, not writable. Relative to HOME.
 pub fn harness_protected(harness: &str) -> &'static [&'static str] {
-    match harness {
-        "claude-code" => &[
-            ".claude/settings.json",
-            ".claude/settings.local.json",
-            ".claude/hooks",
-            ".claude/plugins",
-        ],
-        "codex" => &[".codex/config.toml"],
-        // Extensions run as pi the next time the owner starts it.
-        "pi" => &[".pi/agent/extensions"],
-        _ => &[],
-    }
+    crate::harness::builtin(harness)
+        .map(|d| d.state_ro)
+        .unwrap_or(&[])
 }
 
 /// Hosts every allowlisted agent may reach: code hosts and package registries.
@@ -96,32 +80,9 @@ const COMMON_HOSTS: &[&str] = &[
 
 /// The model API and sign-in hosts a harness needs.
 pub fn harness_hosts(harness: &str) -> &'static [&'static str] {
-    match harness {
-        "claude-code" => &[
-            "anthropic.com",
-            "*.anthropic.com",
-            "claude.ai",
-            "*.claude.ai",
-            "claude.com",
-            "*.claude.com",
-        ],
-        "codex" => &["openai.com", "*.openai.com", "chatgpt.com", "*.chatgpt.com"],
-        "gemini-cli" => &["*.googleapis.com", "accounts.google.com"],
-        // pi's built-in providers' APIs (Anthropic, OpenAI, Gemini,
-        // OpenRouter) and pi.dev (version check, recommended model).
-        "pi" => &[
-            "anthropic.com",
-            "*.anthropic.com",
-            "openai.com",
-            "*.openai.com",
-            "generativelanguage.googleapis.com",
-            "openrouter.ai",
-            "*.openrouter.ai",
-            "pi.dev",
-            "*.pi.dev",
-        ],
-        _ => &[],
-    }
+    crate::harness::builtin(harness)
+        .map(|d| d.model_hosts)
+        .unwrap_or(&[])
 }
 
 /// The default allowlist for a harness plus the spec's `network_allow`.

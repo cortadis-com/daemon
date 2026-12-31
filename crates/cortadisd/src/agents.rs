@@ -1205,7 +1205,11 @@ fn spawn_session(
                 .iter()
                 .map(|(k, _)| k.clone())
                 .chain(mode_env.iter().map(|(k, _)| k.to_string()))
-                .chain((spec.harness == "codex").then(|| crate::mcp::CODEX_KEEP_OURS.to_string()))
+                .chain(
+                    crate::harness::builtin(&spec.harness)
+                        .is_some_and(|d| d.mcp_keep_ours_http)
+                        .then(|| crate::mcp::CODEX_KEEP_OURS.to_string()),
+                )
                 .collect(),
             session: Some(session),
             ..Default::default()
