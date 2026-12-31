@@ -1409,7 +1409,7 @@ mod tests {
             s.logs.iter().any(|l| l.agent == "reviewer"
                 && l.kind == LogKind::System
                 && l.text == "session 1 started"),
-            "history from agent.logs"
+            "history from agent.logs (transcripts)"
         );
     }
 

@@ -54,10 +54,10 @@ Every command has `--help` with an example.
 | `cortadis stop NAME...` / `restart NAME...` | Stop, or stop and start. |
 | `cortadis cancel NAME` | Interrupt the turn the agent is working on (ACP `session/cancel`). The session keeps running and takes the next prompt; decisions it was waiting on are cancelled. |
 | `cortadis ps [-a]` | A header with who the daemon is signed in as and the link state, then name, state, harness, isolation, limits, status, rooms and folder. Status is the uptime (with `busy` while a turn runs and queued prompts), the last exit, or for a `paused` agent why it is paused (its harness version is outside the supported range; `cortadis run` checks again). |
-| `cortadis logs NAME [-f] [-n N]` | The session log; `-f` keeps streaming. Live output is styled by stream: agent text plain and printed as it streams in, thoughts dim and italic, tool calls and plan steps indented, the daemon's own lines and usage dim. |
+| `cortadis logs NAME [-f] [-n N]` | Lines from the agent's transcripts (the one history store); `-f` keeps streaming. Live output is styled by stream: agent text plain and printed as it streams in, thoughts dim and italic, tool calls and plan steps indented, the daemon's own lines and usage dim. Follow is event-driven: the daemon tails new transcript lines, it does not poll. |
 | `cortadis prompt NAME TEXT...` | Send a prompt, starting the session if needed. Reads stdin without TEXT. |
 | `cortadis exec [-i] [-t] NAME [-- CMD...]` | Run a command in the agent's sandbox, or a shell without CMD. `-it` gives it a terminal: raw mode, stdin forwarded, window resizes forwarded, terminal restored on exit. Exits with the command's code (128 + signal when killed). `--env K=V` adds variables. |
-| `cortadis attach NAME [--read-only]` | Follow the live session, styled like `logs -f`; each stdin line is sent as a prompt unless `--read-only`. Ctrl-D detaches and the agent keeps running. |
+| `cortadis attach NAME [--read-only]` | Follow the live session, styled like `logs -f`; each stdin line is sent as a prompt unless `--read-only`. On connect the last transcript lines replay, then new lines stream. Ctrl-D detaches and the agent keeps running. Editors that call `agent.attach` get the last ACP updates from the same transcript. |
 
 ### Decisions
 

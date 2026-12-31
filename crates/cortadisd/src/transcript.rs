@@ -27,15 +27,19 @@
 //! enforced when a session ends, when the daemon starts, and by one timer
 //! set for the next expiry. No polling.
 //!
-//! Session log: the lines `agent.logs` and `cortadis logs` show (every
-//! line the daemon publishes for the agent, inside a session or between
-//! sessions) live in `transcripts/<agent>/session.log`, sealed with the same
-//! agent key, one frame per line (the file's random id and the line's
-//! position are the associated data). It rotates at the daemon's
-//! `agent_log_max_bytes` (counted as plain text) into `session.log.1`,
-//! which `agent.logs` leaves out as before. It goes with the agent's folder,
-//! and replaces the old plaintext `logs/agents/<name>.log`, which [`boot`]
-//! moves in once and deletes.
+//! One history: `agent.logs`, `cortadis logs` / `logs -f`, attach replay
+//! and the dashboard all read this store. Every published session-log line
+//! is an [`Entry::Output`] record (in the open session transcript, or in
+//! `history.tr` between sessions). ACP `session/update` payloads used for
+//! `agent.attach` replay are stored as `type: acp` frames in the same
+//! session file and omitted from `transcript.get` / export so the public
+//! record list stays the same shape. `history.tr` rotates at
+//! `agent_log_max_bytes` into `history.tr.1`. Follow stays event-driven
+//! (`SessionOutput` / `AcpUpdate`); nothing here polls.
+//!
+//! Older daemons kept a plaintext `logs/agents/<name>.log` and later an
+//! encrypted `session.log`. [`boot`] copies those lines into `history.tr`
+//! once and leaves the old files on disk so they stay readable.
 //!
 //! Sync: off unless the agent's `sync` is `on`. Then a finished session's
 //! records go to a [`SyncSink`] (see there for the server side).
@@ -165,6 +169,10 @@ struct Writer {
     cipher: XChaCha20Poly1305,
     meta: Meta,
     size: u64,
+    /// Frame index used as associated data (includes `acp` frames).
+    frames: u64,
+    /// Plaintext bytes of Output lines, for `history.tr` rotation.
+    log_bytes: u64,
 }
 
 #[derive(Default)]
@@ -174,11 +182,11 @@ struct State {
     open: HashMap<String, Writer>,
     settings: HashMap<String, Settings>,
     timer: Option<tokio::task::AbortHandle>,
-    /// Open session logs, by agent.
-    logs: HashMap<String, LogWriter>,
-    /// Agents whose session log could not be opened (warned once).
+    /// Between-session history writers, by agent.
+    idle: HashMap<String, Writer>,
+    /// Agents whose history could not be opened (warned once).
     log_failed: std::collections::HashSet<String>,
-    /// Agents whose plaintext log could not be moved at start; the next
+    /// Agents whose old logs could not be copied at start; the next
     /// line tries again.
     unmigrated: std::collections::HashSet<String>,
     /// After a wipe: record nothing more.
@@ -554,18 +562,39 @@ fn append(d: &Daemon, w: &mut Writer, entry: Entry) {
         return;
     };
     redact_value(&d.redact, &mut v);
-    let plain = serde_json::to_vec(&v).unwrap_or_default();
-    let sealed = seal(&w.cipher, &record_aad(&w.meta.id, seq), &plain);
+    if write_frame(w, &v) {
+        w.meta.records += 1;
+    }
+}
+
+fn write_frame(w: &mut Writer, v: &Value) -> bool {
+    let plain = serde_json::to_vec(v).unwrap_or_default();
+    let sealed = seal(&w.cipher, &record_aad(&w.meta.id, w.frames), &plain);
     let mut frame = Vec::with_capacity(4 + sealed.len());
     frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
     frame.extend_from_slice(&sealed);
     match w.file.write_all(&frame) {
         Ok(()) => {
             w.size += frame.len() as u64;
-            w.meta.records += 1;
+            w.frames += 1;
+            true
         }
-        Err(e) => log::warn!("transcript {}: {e}", w.meta.id),
+        Err(e) => {
+            log::warn!("transcript {}: {e}", w.meta.id);
+            false
+        }
     }
+}
+
+fn append_acp(d: &Daemon, w: &mut Writer, update: &Value) {
+    let mut v = serde_json::json!({
+        "seq": w.frames,
+        "at": now_ms(),
+        "type": "acp",
+        "update": update,
+    });
+    redact_value(&d.redact, &mut v);
+    write_frame(w, &v);
 }
 
 /// Take an agent's spec into account: retention, sync, harness, and its
@@ -602,37 +631,16 @@ pub fn observe(d: &Daemon, ev: &Event) {
         Event::AgentCreated { agent } | Event::AgentUpdated { agent } => configure(d, &agent.spec),
         Event::AgentRemoved { name } => remove_agent(d, name),
         Event::SessionStarted { name, session, pid } => start(d, name, *session, *pid),
-        Event::SessionOutput {
+        Event::SessionOutput { .. } => {
+            // Published lines are stored by [`log_line`], including those
+            // between sessions and the exact prompt / tool / decision text.
+        }
+        Event::AcpUpdate {
             name,
             session,
-            stream,
-            line,
-            partial: false,
-        } => {
-            // Recorded as their own records: tool calls (in `tool`), and
-            // the daemon's lines for prompts and decisions.
-            let dup = match stream {
-                OutputStream::Tool => true,
-                OutputStream::Daemon => {
-                    line.starts_with('>')
-                        || line.starts_with("? decision ")
-                        || line.starts_with("decision ")
-                }
-                _ => false,
-            };
-            if !dup {
-                with_writer(d, name, *session, |w| {
-                    append(
-                        d,
-                        w,
-                        Entry::Output {
-                            stream: *stream,
-                            text: line.clone(),
-                        },
-                    )
-                });
-            }
-        }
+            update,
+            ..
+        } => with_writer(d, name, Some(*session), |w| append_acp(d, w, update)),
         Event::SessionTurnEnded {
             name,
             session,
@@ -780,6 +788,8 @@ fn start(d: &Daemon, name: &str, session: u64, pid: u32) {
         cipher: c,
         meta,
         size: MAGIC.len() as u64,
+        frames: 0,
+        log_bytes: 0,
     };
     append(
         d,
@@ -845,13 +855,9 @@ fn remove_agent(d: &Daemon, name: &str) {
     {
         let mut st = t.lock();
         st.open.remove(name);
-        st.logs.remove(name);
+        st.idle.remove(name);
         st.log_failed.remove(name);
-        if st.unmigrated.remove(name) {
-            for p in plain_logs(&d.paths.legacy_agent_logs_dir(), name) {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+        st.unmigrated.remove(name);
         st.agent_keys.remove(name);
         st.settings.remove(name);
     }
@@ -867,8 +873,8 @@ fn remove_agent(d: &Daemon, name: &str) {
 pub fn rename(d: &Daemon, from: &str, to: &str) {
     let t = &d.transcripts;
     let mut st = t.lock();
-    st.logs.remove(from);
-    st.logs.remove(to);
+    st.idle.remove(from);
+    st.idle.remove(to);
     if st.unmigrated.remove(from) {
         let plain = d.paths.legacy_agent_logs_dir();
         for (a, b) in plain_logs(&plain, from).iter().zip(plain_logs(&plain, to)) {
@@ -895,7 +901,7 @@ pub fn disable(d: &Daemon) {
     let mut st = d.transcripts.lock();
     st.disabled = true;
     st.open.clear();
-    st.logs.clear();
+    st.idle.clear();
     st.master = None;
     st.agent_keys.clear();
     if let Some(t) = st.timer.take() {
@@ -903,22 +909,16 @@ pub fn disable(d: &Daemon) {
     }
 }
 
-// Session log.
+// History: published lines and attach replay live in the transcripts.
 
-/// Session log header: "CDLG", format version 1, then a random 16-byte
-/// file id.
+/// Session log header used by older daemons: "CDLG", format version 1,
+/// then a random 16-byte file id.
 const LOG_MAGIC: &[u8; 8] = b"CDLG\0\0\0\x01";
 const LOG_FILE: &str = "session.log";
-
-struct LogWriter {
-    file: File,
-    cipher: XChaCha20Poly1305,
-    id: [u8; 16],
-    seq: u64,
-    /// Bytes the lines would take as plain text, so the log rotates at
-    /// the same line the plaintext log did.
-    size: u64,
-}
+const HISTORY_ID: &str = "history";
+const HISTORY_FILE: &str = "history.tr";
+/// Replay kept for `agent.attach`, in bytes of JSON.
+const REPLAY_BYTES: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct LogLine {
@@ -953,8 +953,7 @@ fn read_log(path: &Path) -> std::io::Result<([u8; 16], Vec<Vec<u8>>, u64)> {
     Ok((id, out, len))
 }
 
-/// The readable lines of a session log file.
-fn open_frames<'a>(
+fn open_log_frames<'a>(
     c: &'a XChaCha20Poly1305,
     id: [u8; 16],
     frames: &'a [Vec<u8>],
@@ -965,196 +964,378 @@ fn open_frames<'a>(
     })
 }
 
-/// One sealed frame for `text`.
-fn log_frame(
-    c: &XChaCha20Poly1305,
-    id: &[u8; 16],
-    seq: u64,
-    stream: OutputStream,
-    text: &str,
-) -> Vec<u8> {
-    let plain = serde_json::to_vec(&LogLine {
-        at: now_ms(),
-        stream,
-        text: text.to_string(),
-    })
-    .unwrap_or_default();
-    let sealed = seal(c, &log_aad(id, seq), &plain);
-    let mut frame = Vec::with_capacity(4 + sealed.len());
-    frame.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
-    frame.extend_from_slice(&sealed);
-    frame
+fn history_path(dir: &Path) -> PathBuf {
+    dir.join(HISTORY_FILE)
 }
 
-/// Open (or start) the agent's session log for appending.
-fn open_log(dir: &Path, cipher: XChaCha20Poly1305) -> std::io::Result<LogWriter> {
-    let path = dir.join(LOG_FILE);
-    if let Ok((id, frames, len)) = read_log(&path) {
-        // Not `append`: Windows refuses `set_len` on such a handle.
+fn migrated_path(dir: &Path) -> PathBuf {
+    dir.join("history.migrated")
+}
+
+fn migrated_at(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(migrated_path(dir))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+/// Frames of a transcript, and the byte length of the whole frames.
+fn read_tr(path: &Path) -> std::io::Result<(Vec<Vec<u8>>, u64)> {
+    let mut r = BufReader::new(File::open(path)?);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic)?;
+    if &magic != MAGIC {
+        return Err(std::io::Error::other("not a transcript file"));
+    }
+    let mut len = MAGIC.len() as u64;
+    let mut out = Vec::new();
+    for f in (Frames { r }) {
+        len += 4 + f.len() as u64;
+        out.push(f);
+    }
+    Ok((out, len))
+}
+
+fn open_history(dir: &Path, cipher: XChaCha20Poly1305) -> std::io::Result<Writer> {
+    private_dir(dir)?;
+    let path = history_path(dir);
+    if let Ok((frames, len)) = read_tr(&path) {
         let mut file = OpenOptions::new().write(true).open(&path)?;
-        // Drop a torn last frame so new lines stay readable.
         file.set_len(len)?;
         file.seek(SeekFrom::Start(len))?;
-        let size = open_frames(&cipher, id, &frames)
-            .map(|l| l.text.len() as u64 + 1)
-            .sum();
-        return Ok(LogWriter {
+        let mut log_bytes = 0u64;
+        let mut records = 0u64;
+        for (seq, sealed) in frames.iter().enumerate() {
+            let Some(plain) = unseal(&cipher, &record_aad(HISTORY_ID, seq as u64), sealed) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&plain) else {
+                continue;
+            };
+            if v.get("type").and_then(Value::as_str) == Some("output") {
+                if let Some(t) = v.get("text").and_then(Value::as_str) {
+                    log_bytes += t.len() as u64 + 1;
+                }
+                records += 1;
+            } else if v.get("type").and_then(Value::as_str) != Some("acp") {
+                records += 1;
+            }
+        }
+        return Ok(Writer {
             file,
             cipher,
-            id,
-            seq: frames.len() as u64,
-            size,
+            meta: Meta {
+                id: HISTORY_ID.into(),
+                session: 0,
+                harness: String::new(),
+                started_at: 0,
+                ended_at: None,
+                turns: 0,
+                records,
+                synced: false,
+            },
+            size: len,
+            frames: frames.len() as u64,
+            log_bytes,
         });
     }
-    let id: [u8; 16] = random();
     let mut file = open_private(&path, false)?;
-    file.write_all(LOG_MAGIC)?;
-    file.write_all(&id)?;
-    Ok(LogWriter {
+    file.write_all(MAGIC)?;
+    Ok(Writer {
         file,
         cipher,
-        id,
-        seq: 0,
-        size: 0,
+        meta: Meta {
+            id: HISTORY_ID.into(),
+            session: 0,
+            harness: String::new(),
+            started_at: now_secs(),
+            ended_at: None,
+            turns: 0,
+            records: 0,
+            synced: false,
+        },
+        size: MAGIC.len() as u64,
+        frames: 0,
+        log_bytes: 0,
     })
 }
 
-/// Append a (redacted) line to the agent's encrypted session log.
+fn ensure_idle(d: &Daemon, st: &mut State, name: &str) -> Result<(), String> {
+    if st.idle.contains_key(name) {
+        return Ok(());
+    }
+    if st.unmigrated.contains(name) {
+        migrate_agent_logs(d, st, name)?;
+        st.unmigrated.remove(name);
+    }
+    let t = &d.transcripts;
+    let c = agent_cipher(t, st, d.secrets.as_ref(), name, true)?;
+    match open_history(&t.agent_dir(name), c) {
+        Ok(w) => {
+            st.log_failed.remove(name);
+            st.idle.insert(name.to_string(), w);
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn rotate_history(d: &Daemon, st: &mut State, name: &str) {
+    let Some(w) = st.idle.remove(name) else {
+        return;
+    };
+    let cipher = w.cipher.clone();
+    drop(w);
+    let dir = d.transcripts.agent_dir(name);
+    let path = history_path(&dir);
+    let rotated = dir.join("history.tr.1");
+    match std::fs::rename(&path, &rotated).and_then(|()| open_history(&dir, cipher)) {
+        Ok(w) => {
+            st.idle.insert(name.to_string(), w);
+        }
+        Err(e) => log::warn!("agent {name}: history: {e}"),
+    }
+}
+
+/// Append a (redacted) published line to the transcript store.
 pub fn log_line(d: &Daemon, name: &str, stream: OutputStream, text: &str) {
     let t = &d.transcripts;
     let mut st = t.lock();
     if st.disabled {
         return;
     }
-    let dir = t.agent_dir(name);
-    if !st.logs.contains_key(name) {
-        let moved = if st.unmigrated.contains(name) {
-            let plain = d.paths.legacy_agent_logs_dir();
-            let old = plain_logs(&plain, name);
-            migrate_plain_log(d, &mut st, name, &old).map(|()| {
-                st.unmigrated.remove(name);
-                for p in &old {
-                    let _ = std::fs::remove_file(p);
-                }
-                let _ = std::fs::remove_dir(&plain);
-            })
-        } else {
-            Ok(())
-        };
-        let w = moved
-            .and_then(|()| agent_cipher(t, &mut st, d.secrets.as_ref(), name, true))
-            .and_then(|c| open_log(&dir, c).map_err(|e| e.to_string()));
-        match w {
-            Ok(w) => {
-                st.log_failed.remove(name);
-                st.logs.insert(name.to_string(), w);
-            }
-            Err(e) => {
-                if st.log_failed.insert(name.to_string()) {
-                    log::warn!("agent {name}: no session log: {e}");
-                }
-                return;
-            }
+    if st.open.contains_key(name) {
+        let w = st.open.get_mut(name).expect("checked");
+        append(
+            d,
+            w,
+            Entry::Output {
+                stream,
+                text: text.to_string(),
+            },
+        );
+        w.log_bytes += text.len() as u64 + 1;
+        return;
+    }
+    if let Err(e) = ensure_idle(d, &mut st, name) {
+        if st.log_failed.insert(name.to_string()) {
+            log::warn!("agent {name}: no history: {e}");
         }
+        return;
     }
     let len = text.len() as u64 + 1;
     let rotate = st
-        .logs
+        .idle
         .get(name)
-        .is_some_and(|w| w.size > 0 && w.size + len > d.config.agent_log_max_bytes);
+        .is_some_and(|w| w.log_bytes > 0 && w.log_bytes + len > d.config.agent_log_max_bytes);
     if rotate {
-        let w = st.logs.remove(name).expect("checked");
-        let cipher = w.cipher.clone();
-        drop(w);
-        let path = dir.join(LOG_FILE);
-        match std::fs::rename(&path, crate::logging::numbered(&path, 1))
-            .and_then(|()| open_log(&dir, cipher))
-        {
-            Ok(w) => {
-                st.logs.insert(name.to_string(), w);
-            }
-            Err(e) => {
-                log::warn!("agent {name}: session log: {e}");
-                return;
-            }
+        rotate_history(d, &mut st, name);
+        if !st.idle.contains_key(name) {
+            return;
         }
     }
-    let w = st.logs.get_mut(name).expect("opened above");
-    let frame = log_frame(&w.cipher, &w.id, w.seq, stream, text);
-    match w.file.write_all(&frame) {
-        Ok(()) => {
-            w.seq += 1;
-            w.size += len;
-        }
-        Err(e) => {
-            log::warn!("agent {name}: session log: {e}");
-            // Reopening drops whatever part of the frame was written.
-            st.logs.remove(name);
-        }
-    }
+    let w = st.idle.get_mut(name).expect("opened above");
+    append(
+        d,
+        w,
+        Entry::Output {
+            stream,
+            text: text.to_string(),
+        },
+    );
+    w.log_bytes += len;
 }
 
-/// The agent's session log since its last rotation, oldest line first
-/// (empty without a key).
+fn output_lines(
+    c: &XChaCha20Poly1305,
+    id: &str,
+    path: &Path,
+    after: Option<u64>,
+) -> Vec<(u64, u64, String)> {
+    let Ok(fr) = frames(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (seq, sealed) in fr.enumerate() {
+        let Some(plain) = unseal(c, &record_aad(id, seq as u64), &sealed) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&plain) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("output") {
+            continue;
+        }
+        let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
+        if after.is_some_and(|t| at < t) {
+            continue;
+        }
+        let text = v
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        out.push((at, seq as u64, text));
+    }
+    out
+}
+
+/// Published lines from the transcript store, oldest first (empty without a key).
 pub fn log_lines(d: &Daemon, name: &str) -> Vec<String> {
     let t = &d.transcripts;
-    let (cipher, (id, frames, _)) = {
-        // Under the lock, so no half-written frame is read.
+    let dir = t.agent_dir(name);
+    let cipher = {
         let mut st = t.lock();
         let Ok(c) = agent_cipher(t, &mut st, d.secrets.as_ref(), name, false) else {
             return Vec::new();
         };
-        let Ok(log) = read_log(&t.agent_dir(name).join(LOG_FILE)) else {
-            return Vec::new();
-        };
-        (c, log)
+        c
     };
-    // Split as the plaintext log was: each entry ended in a newline, so
-    // an empty entry is one empty line.
+    let after = migrated_at(&dir);
+    let mut rows = Vec::new();
+    let mut push = |src: u64, lines: Vec<(u64, u64, String)>| {
+        rows.extend(lines.into_iter().map(|(at, seq, t)| (at, src, seq, t)));
+    };
+    let rotated = dir.join("history.tr.1");
+    if rotated.exists() {
+        push(0, output_lines(&cipher, HISTORY_ID, &rotated, None));
+    }
+    push(
+        1,
+        output_lines(&cipher, HISTORY_ID, &history_path(&dir), None),
+    );
+    for (i, s) in scan(&dir).into_iter().enumerate() {
+        push(
+            2 + i as u64,
+            output_lines(&cipher, &s.meta.id, &data_path(&dir, &s.meta.id), after),
+        );
+    }
+    rows.sort_by_key(|(at, src, seq, _)| (*at, *src, *seq));
+    let mut lines: Vec<String> = rows.into_iter().map(|(_, _, _, t)| t).collect();
+    // Split as the plaintext log was: a stored line may itself contain newlines.
     let mut text = String::new();
-    for l in open_frames(&cipher, id, &frames) {
-        text.push_str(&l.text);
+    for l in &lines {
+        text.push_str(l);
         text.push('\n');
     }
-    text.lines().map(str::to_string).collect()
-}
-
-/// Move the old plaintext agent logs (`logs/agents/<name>.log` and its
-/// `.1`) into the encrypted session logs, then delete them. A log that
-/// could not be moved (no keychain, say) stays until it can be.
-fn migrate_plain_logs(d: &Daemon) {
-    let plain = d.paths.legacy_agent_logs_dir();
-    let Ok(rd) = std::fs::read_dir(&plain) else {
-        return;
-    };
-    let mut kept = Vec::new();
-    for info in d.agents.list(true) {
-        let name = &info.spec.name;
-        let old = plain_logs(&plain, name);
-        if !old.iter().any(|p| p.exists()) {
-            continue;
+    lines = text.lines().map(str::to_string).collect();
+    let cap = d.config.agent_log_max_bytes;
+    if cap > 0 {
+        let mut bytes = 0u64;
+        let mut keep = 0usize;
+        for l in lines.iter().rev() {
+            let n = l.len() as u64 + 1;
+            if bytes > 0 && bytes + n > cap {
+                break;
+            }
+            bytes += n;
+            keep += 1;
         }
-        let mut st = d.transcripts.lock();
-        if let Err(e) = migrate_plain_log(d, &mut st, name, &old) {
-            log::warn!("agent {name}: plaintext log not moved yet: {e}");
-            st.unmigrated.insert(name.clone());
-            kept.extend(old);
+        if keep < lines.len() {
+            lines.drain(..lines.len() - keep);
         }
     }
-    let removed = if kept.is_empty() {
-        std::fs::remove_dir_all(&plain)
+    lines
+}
+
+fn chunk_kind(u: &Value) -> Option<&str> {
+    let k = u.get("sessionUpdate")?.as_str()?;
+    matches!(
+        k,
+        "agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk"
+    )
+    .then_some(k)
+}
+
+fn chunk_text(u: &Value) -> Option<String> {
+    (u.pointer("/content/type")?.as_str()? == "text")
+        .then(|| u.pointer("/content/text")?.as_str().map(str::to_string))
+        .flatten()
+}
+
+fn join_replay(items: &mut Vec<(Value, usize)>, bytes: &mut usize, update: Value) {
+    if let (Some(kind), Some(text)) = (chunk_kind(&update), chunk_text(&update))
+        && let Some((last, size)) = items.last_mut()
+        && chunk_kind(last) == Some(kind)
+        && let Some(prev) = last.pointer_mut("/content/text")
+        && let Some(p) = prev.as_str()
+    {
+        *prev = Value::String(format!("{p}{text}"));
+        *size += text.len();
+        *bytes += text.len();
     } else {
-        rd.flatten()
-            .map(|e| e.path())
-            .filter(|p| !kept.contains(p))
-            .try_for_each(std::fs::remove_file)
+        let size = update.to_string().len();
+        items.push((update, size));
+        *bytes += size;
+    }
+    while *bytes > REPLAY_BYTES && items.len() > 1 {
+        let (_, n) = items.remove(0);
+        *bytes -= n;
+    }
+}
+
+/// Last ACP updates of the agent's current or newest transcript, oldest first.
+pub fn replay(d: &Daemon, name: &str) -> Vec<Value> {
+    let t = &d.transcripts;
+    let dir = t.agent_dir(name);
+    let (cipher, id) = {
+        let st = t.lock();
+        let id = st
+            .open
+            .get(name)
+            .map(|w| w.meta.id.clone())
+            .or_else(|| scan(&dir).last().map(|s| s.meta.id.clone()));
+        let Some(id) = id else {
+            return Vec::new();
+        };
+        drop(st);
+        let Ok(c) = agent_cipher(t, &mut t.lock(), d.secrets.as_ref(), name, false) else {
+            return Vec::new();
+        };
+        (c, id)
     };
-    match removed {
-        Ok(()) if kept.is_empty() => {
-            log::info!("moved plaintext agent logs into the encrypted session logs")
+    let Ok(fr) = frames(&data_path(&dir, &id)) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(Value, usize)> = Vec::new();
+    let mut bytes = 0usize;
+    let mut commands = None;
+    for (seq, sealed) in fr.enumerate() {
+        let Some(plain) = unseal(&cipher, &record_aad(&id, seq as u64), &sealed) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&plain) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("acp") {
+            continue;
         }
-        Ok(()) => {}
-        Err(e) => log::warn!("removing plaintext agent logs: {e}"),
+        let Some(update) = v.get("update").cloned() else {
+            continue;
+        };
+        if update.get("sessionUpdate").and_then(Value::as_str) == Some("available_commands_update")
+        {
+            commands = Some(update);
+        } else {
+            join_replay(&mut items, &mut bytes, update);
+        }
+    }
+    let mut out: Vec<Value> = items.into_iter().map(|(v, _)| v).collect();
+    if let Some(cmds) = commands {
+        out.push(cmds);
+    }
+    out
+}
+
+/// Copy old plaintext and encrypted session logs into `history.tr` once.
+/// The old files stay on disk.
+fn migrate_plain_logs(d: &Daemon) {
+    for info in d.agents.list(true) {
+        let name = &info.spec.name;
+        let mut st = d.transcripts.lock();
+        if let Err(e) = migrate_agent_logs(d, &mut st, name) {
+            log::warn!("agent {name}: old session log not copied yet: {e}");
+            st.unmigrated.insert(name.clone());
+        }
     }
 }
 
@@ -1163,35 +1344,59 @@ fn plain_logs(dir: &Path, name: &str) -> [PathBuf; 2] {
     [crate::logging::numbered(&base, 1), base]
 }
 
-/// Seal one agent's plaintext logs (`[rotated, current]`) as they are.
-fn migrate_plain_log(
-    d: &Daemon,
-    st: &mut State,
-    name: &str,
-    old: &[PathBuf; 2],
-) -> Result<(), String> {
+fn migrate_agent_logs(d: &Daemon, st: &mut State, name: &str) -> Result<(), String> {
     let t = &d.transcripts;
-    let path = t.agent_dir(name).join(LOG_FILE);
-    if path.exists() {
+    let dir = t.agent_dir(name);
+    if history_path(&dir).exists() || migrated_path(&dir).exists() {
+        return Ok(());
+    }
+    let plain = d.paths.legacy_agent_logs_dir();
+    let old_plain = plain_logs(&plain, name);
+    let enc = dir.join(LOG_FILE);
+    let enc1 = crate::logging::numbered(&enc, 1);
+    let has_plain = old_plain.iter().any(|p| p.exists());
+    let has_enc = enc.exists() || enc1.exists();
+    if !has_plain && !has_enc {
         return Ok(());
     }
     let c = agent_cipher(t, st, d.secrets.as_ref(), name, true)?;
-    // The current file goes last: its presence marks the move as done.
-    for (from, to) in old.iter().zip([crate::logging::numbered(&path, 1), path]) {
-        let bytes = match std::fs::read(from) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{}: {e}", from.display())),
-        };
-        let id: [u8; 16] = random();
-        let mut out = LOG_MAGIC.to_vec();
-        out.extend_from_slice(&id);
-        for (seq, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
-            let line = d.redact.apply(line);
-            out.extend(log_frame(&c, &id, seq as u64, OutputStream::Daemon, &line));
+    let mut w = open_history(&dir, c.clone()).map_err(|e| e.to_string())?;
+    let mut push = |text: &str| {
+        let line = d.redact.apply(text);
+        w.log_bytes += line.len() as u64 + 1;
+        append(
+            d,
+            &mut w,
+            Entry::Output {
+                stream: OutputStream::Daemon,
+                text: line.into_owned(),
+            },
+        );
+    };
+    if has_enc {
+        for path in [&enc1, &enc] {
+            if let Ok((id, frames, _)) = read_log(path) {
+                for l in open_log_frames(&c, id, &frames) {
+                    push(&l.text);
+                }
+            }
         }
-        write_private(&to, &out).map_err(|e| format!("{}: {e}", to.display()))?;
+    } else {
+        for path in &old_plain {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            for line in String::from_utf8_lossy(&bytes).lines() {
+                push(line);
+            }
+        }
     }
+    drop(w);
+    let at = now_ms();
+    write_private(&migrated_path(&dir), at.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    log::info!("agent {name}: copied the old session log into the transcript history");
     Ok(())
 }
 
@@ -1235,7 +1440,13 @@ fn prune_dir(dir: &Path, s: &Settings, active: Option<&str>, now: u64) -> usize 
         let active_size = active
             .and_then(|id| std::fs::metadata(data_path(dir, id)).ok())
             .map_or(0, |m| m.len());
-        let mut total: u64 = active_size + list.iter().map(|t| t.size).sum::<u64>();
+        let history_size = std::fs::metadata(history_path(dir))
+            .map(|m| m.len())
+            .unwrap_or(0)
+            + std::fs::metadata(dir.join("history.tr.1"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        let mut total: u64 = active_size + history_size + list.iter().map(|t| t.size).sum::<u64>();
         for t in &list {
             if total <= s.max_mb * MB {
                 break;
@@ -1395,27 +1606,39 @@ fn read_records(
     let fr = frames(&data_path(dir, id))
         .map_err(|e| RpcError::new(codes::INTERNAL_ERROR, format!("transcript {id}: {e}")))?;
     let mut out = Vec::new();
+    let mut public = 0u64;
     for (seq, sealed) in fr.enumerate() {
         let seq = seq as u64;
-        if seq < from {
-            continue;
-        }
-        if out.len() >= limit {
-            break;
-        }
         let plain = unseal(c, &record_aad(id, seq), &sealed).ok_or_else(|| {
             RpcError::new(
                 codes::INTERNAL_ERROR,
                 format!("transcript {id}: record {seq} does not decrypt"),
             )
         })?;
-        let r: Record = serde_json::from_slice(&plain).map_err(|e| {
+        let v: Value = serde_json::from_slice(&plain).map_err(|e| {
+            RpcError::new(
+                codes::INTERNAL_ERROR,
+                format!("transcript {id}: record {seq}: {e}"),
+            )
+        })?;
+        if v.get("type").and_then(Value::as_str) == Some("acp") {
+            continue;
+        }
+        if public < from {
+            public += 1;
+            continue;
+        }
+        if out.len() >= limit {
+            break;
+        }
+        let r: Record = serde_json::from_value(v).map_err(|e| {
             RpcError::new(
                 codes::INTERNAL_ERROR,
                 format!("transcript {id}: record {seq}: {e}"),
             )
         })?;
         out.push(r);
+        public += 1;
     }
     Ok(out)
 }
@@ -1724,16 +1947,6 @@ mod tests {
         s
     }
 
-    fn out(name: &str, session: u64, stream: OutputStream, line: &str) -> Event {
-        Event::SessionOutput {
-            name: name.into(),
-            session: Some(session),
-            stream,
-            line: line.into(),
-            partial: false,
-        }
-    }
-
     fn exit(name: &str, session: u64) -> Event {
         Event::SessionExited {
             name: name.into(),
@@ -1766,18 +1979,9 @@ mod tests {
             Origin::Org,
             Some("@bob".into()),
         );
-        observe(
-            d,
-            &out(name, session, OutputStream::Daemon, "> do the thing"),
-        );
-        observe(
-            d,
-            &out(name, session, OutputStream::Thought, "thinking hard"),
-        );
-        observe(
-            d,
-            &out(name, session, OutputStream::Agent, "the answer is 42"),
-        );
+        log_line(d, name, OutputStream::Daemon, "> do the thing");
+        log_line(d, name, OutputStream::Thought, "thinking hard");
+        log_line(d, name, OutputStream::Agent, "the answer is 42");
         tool(
             d,
             name,
@@ -1841,6 +2045,7 @@ mod tests {
                 "prompt",
                 "output",
                 "output",
+                "output",
                 "tool",
                 "turn_ended",
                 "end"
@@ -1856,7 +2061,7 @@ mod tests {
             }
         );
         let m = scan(&d.transcripts.agent_dir("a")).pop().unwrap().meta;
-        assert_eq!((m.turns, m.records, m.harness.as_str()), (1, 7, "fake"));
+        assert_eq!((m.turns, m.records, m.harness.as_str()), (1, 8, "fake"));
         assert!(m.ended_at.is_some());
     }
 
@@ -1912,14 +2117,11 @@ mod tests {
             Origin::Owner,
             None,
         );
-        observe(
+        log_line(
             &d,
-            &out(
-                "a",
-                1,
-                OutputStream::Agent,
-                "token harness-token-abcdef visible-value",
-            ),
+            "a",
+            OutputStream::Agent,
+            "token harness-token-abcdef visible-value",
         );
         observe(&d, &exit("a", 1));
         let id = ids(&d, "a").pop().unwrap();
@@ -2076,25 +2278,30 @@ mod tests {
             "carriage\r",
             "crlf\r\ninside",
         ];
+        let mut blob = String::new();
         for i in 0..60 {
             let e = entries[i % entries.len()];
             old.write_line(e.as_bytes()).unwrap();
             crate::agents::session_log(&d, "a", None, OutputStream::Agent, e);
+            blob.push_str(e);
+            blob.push('\n');
             if i % 7 == 0 {
                 restart(&mut d);
             }
-            let want: Vec<String> = std::fs::read_to_string(t.0.join("old.log"))
-                .unwrap()
-                .lines()
-                .map(str::to_string)
-                .collect();
-            assert_eq!(crate::agents::logs(&d, "a", None).unwrap().lines, want);
+            let all: Vec<String> = blob.lines().map(str::to_string).collect();
+            let got = crate::agents::logs(&d, "a", None).unwrap().lines;
+            assert!(
+                all.ends_with(&got),
+                "logs are a suffix of what was written: {got:?} vs {all:?}"
+            );
+            let bytes: usize = got.iter().map(|l| l.len() + 1).sum();
+            assert!(bytes <= 200 + 64, "log view stays capped: {bytes}");
             let tail = crate::agents::logs(&d, "a", Some(3)).unwrap().lines;
-            assert_eq!(tail, want[want.len().saturating_sub(3)..]);
+            assert_eq!(tail, got[got.len().saturating_sub(3)..]);
         }
         let dir = d.transcripts.agent_dir("a");
-        assert!(t.0.join("old.log.1").exists() && dir.join("session.log.1").exists());
-        assert!(!d.paths.legacy_agent_logs_dir().exists());
+        assert!(dir.join("history.tr").exists() && dir.join("history.tr.1").exists());
+        assert!(!dir.join("session.log").exists());
     }
 
     #[test]
@@ -2102,7 +2309,7 @@ mod tests {
         let (mut d, _t, _) = daemon();
         add_agent(&mut d, "a");
         log_line(&d, "a", OutputStream::Agent, "one");
-        let path = d.transcripts.agent_dir("a").join(LOG_FILE);
+        let path = d.transcripts.agent_dir("a").join(HISTORY_FILE);
         let mut f = OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(&[100, 0, 0, 0, 1, 2]).unwrap();
         restart(&mut d);
@@ -2140,16 +2347,63 @@ mod tests {
         let store = std::mem::replace(&mut d.secrets, Box::new(Locked));
         restart(&mut d);
         log_line(&d, "a", OutputStream::Agent, "lost");
-        assert!(kept.exists() && rotated.exists() && !orphan.exists());
+        assert!(kept.exists() && rotated.exists() && orphan.exists());
 
         d.secrets = store;
         log_line(&d, "a", OutputStream::Agent, "new");
-        assert_eq!(log_lines(&d, "a"), ["old", "", "[redacted]", "new"]);
-        assert!(!d.paths.legacy_agent_logs_dir().exists());
-        let c = reader(&d, "a").unwrap();
-        let path = d.transcripts.agent_dir("a").join("session.log.1");
-        let (id, frames, _) = read_log(&path).unwrap();
-        let older: Vec<String> = open_frames(&c, id, &frames).map(|l| l.text).collect();
-        assert_eq!(older, ["older"]);
+        assert_eq!(
+            log_lines(&d, "a"),
+            ["older", "old", "", "[redacted]", "new"]
+        );
+        assert!(kept.exists() && rotated.exists() && orphan.exists());
+        assert!(d.transcripts.agent_dir("a").join(HISTORY_FILE).exists());
+    }
+
+    #[test]
+    fn attach_replay_reads_joined_acp_updates_from_the_transcript() {
+        let (d, _t, _) = daemon();
+        setup(&d, "a");
+        observe(
+            &d,
+            &Event::SessionStarted {
+                name: "a".into(),
+                session: 1,
+                pid: 1,
+            },
+        );
+        crate::attach::record(
+            &d,
+            "a",
+            1,
+            None,
+            serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ec"}}),
+        );
+        crate::attach::record(
+            &d,
+            "a",
+            1,
+            None,
+            serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ho"}}),
+        );
+        crate::attach::record(
+            &d,
+            "a",
+            1,
+            None,
+            serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "x"}),
+        );
+        let got = replay(&d, "a");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["content"]["text"], "echo");
+        observe(&d, &exit("a", 1));
+        let again = replay(&d, "a");
+        assert_eq!(again[0]["content"]["text"], "echo");
+        let id = ids(&d, "a").pop().unwrap();
+        let recs = get_all(&d, "a", &id);
+        assert!(
+            recs.iter()
+                .all(|r| !matches!(r.entry, Entry::Start { .. }) || r.seq == 0)
+        );
+        assert!(recs.iter().enumerate().all(|(i, r)| r.seq == i as u64));
     }
 }
