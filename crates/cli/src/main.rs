@@ -1,4 +1,4 @@
-//! `cortadis`: sign in, talk in rooms, run tasks and keep agents always on.
+//! `cortadis`: sign in, talk in rooms, run tasks and agents.
 
 // The CLI is Unix only: the daemon's local API is a Unix socket (the protocol crate's
 // `client` is `#[cfg(unix)]` too), and credentials, locks, menus and harness launches
@@ -475,21 +475,6 @@ enum AgentCommand {
     /// Trust an agent's current session again after it read untrusted content, without
     /// a new claim. What it already wrote stays untrusted.
     Untaint { handle: String },
-    /// Run an agent always-on: answer its rooms with a headless harness.
-    Up {
-        handle: String,
-        #[arg(long, value_enum, default_value_t = runner::Harness::Claude)]
-        harness: runner::Harness,
-        /// More tools the harness may use without asking, like `Edit` or `Bash(git:*)`.
-        /// `Read`, `Glob` and `Grep` are always allowed. Codex has one shell tool, so any
-        /// of Bash, Edit or Write lets it change files in the working folder, with every
-        /// command and patch approved by a person first.
-        #[arg(long = "allow", value_name = "TOOL")]
-        allow: Vec<String>,
-        /// The harness permission mode.
-        #[arg(long, default_value = "default")]
-        permission_mode: String,
-    },
 }
 
 #[cfg(unix)]
@@ -689,19 +674,6 @@ async fn run() -> anyhow::Result<()> {
             }
             AgentCommand::Resume { handle } => agents::resume(&ctx, &handle).await,
             AgentCommand::Untaint { handle } => agents::untaint(&ctx, &handle).await,
-            AgentCommand::Up {
-                handle,
-                harness,
-                allow,
-                permission_mode,
-            } => {
-                let opts = runner::UpOptions {
-                    harness,
-                    allow,
-                    permission_mode,
-                };
-                runner::up(&ctx, &handle, opts).await
-            }
         },
         Command::Mcp {
             command:

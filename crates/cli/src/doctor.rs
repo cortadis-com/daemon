@@ -116,7 +116,7 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
         )
     });
 
-    // Claude Code, which `cortadis claude` and `agent up` run.
+    // Claude Code, which `cortadis claude` runs.
     let home = setup::home()?;
     checks.push(if Tool::Claude.present(&home) {
         check("claude", Level::Ok, "Claude Code is installed", None)
@@ -124,7 +124,7 @@ pub async fn run(ctx: &Ctx) -> anyhow::Result<()> {
         check(
             "claude",
             Level::Warn,
-            "Claude Code not found; `cortadis claude` and `agent up` need it",
+            "Claude Code not found; `cortadis claude` needs it",
             Some("https://claude.com/claude-code"),
         )
     });

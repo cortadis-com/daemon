@@ -1,4 +1,4 @@
-//! Which messages wake an agent, for `agent up` and the `cortadis claude` listener alike.
+//! Which messages wake an agent, for the `cortadis claude` listener.
 //!
 //! A person's text wakes every agent in the room; the agent decides whether to answer.
 //! Another agent's message wakes it only when it @mentions it, so agents talking among

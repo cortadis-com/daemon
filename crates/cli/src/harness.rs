@@ -157,32 +157,6 @@ pub fn hook_command(
     )
 }
 
-/// Settings for `cortadis agent up`: the grant gate only. The interactive hooks (inbox,
-/// listen) would deliver each message a second time on top of the runner's own turn.
-pub fn gate_settings(exe: &str, api_url: &str, socket_url: &str, handle: &str) -> Value {
-    let command = hook_command(exe, api_url, socket_url, "gate", handle);
-    json!({
-        "hooks": {
-            "PreToolUse": [{
-                "hooks": [{ "type": "command", "command": command, "timeout": GATE_TIMEOUT.as_secs() }]
-            }]
-        }
-    })
-}
-
-/// Settings for a runner turn that carries untrusted messages: the grant gate, and
-/// Claude Code's sandbox on with no network domains allowed, so nothing that does run
-/// can reach out.
-pub fn untrusted_settings(exe: &str, api_url: &str, socket_url: &str, handle: &str) -> Value {
-    let mut settings = gate_settings(exe, api_url, socket_url, handle);
-    settings["sandbox"] = json!({
-        "enabled": true,
-        "allowUnsandboxedCommands": false,
-        "network": { "allowedDomains": [] },
-    });
-    settings
-}
-
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
@@ -241,23 +215,5 @@ mod tests {
         let post = &s["hooks"]["PostToolUse"][0];
         assert_eq!(post["matcher"], "mcp__cortadis__.*");
         assert_eq!(post["hooks"][0]["command"], cmd("taint"));
-
-        let gate = gate_settings("/a b/cortadis", "http://x", "ws://y", "@me/cc");
-        assert_eq!(
-            gate["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-            cmd("gate")
-        );
-        assert_eq!(
-            gate["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"],
-            GATE_TIMEOUT.as_secs()
-        );
-        assert!(gate["hooks"].get("UserPromptSubmit").is_none());
-        assert!(gate["hooks"].get("Stop").is_none());
-        assert!(gate.get("sandbox").is_none());
-
-        let untrusted = untrusted_settings("/a b/cortadis", "http://x", "ws://y", "@me/cc");
-        assert_eq!(untrusted["hooks"], gate["hooks"]);
-        assert_eq!(untrusted["sandbox"]["enabled"], true);
-        assert_eq!(untrusted["sandbox"]["network"]["allowedDomains"], json!([]));
     }
 }

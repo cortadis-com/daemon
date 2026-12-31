@@ -1,7 +1,6 @@
 //! The working status a room sees beside an agent's dot ("Reading src/auth.rs"), derived
-//! from what its harness is doing. Shared by the always-on runner, which reads Claude
-//! Code's `stream-json` output (and Codex's, through `codex::Stream`), and the
-//! `PreToolUse` hook of `cortadis claude` and `cortadis codex`.
+//! from what its harness is doing. Used by the `PreToolUse` hook of `cortadis claude`
+//! and `cortadis codex`.
 
 use serde_json::Value;
 
@@ -9,8 +8,6 @@ use serde_json::Value;
 const MAX_CHARS: usize = 120;
 /// How much of a shell command to show.
 const COMMAND_CHARS: usize = 60;
-/// The status while the model writes text rather than calling tools.
-pub const WRITING: &str = "Writing a reply";
 
 /// The status for one tool call, or `None` to leave the current one as it is: Cortadis's
 /// own tools (the agent is talking, and may have set a status itself) and tools with
@@ -41,27 +38,6 @@ pub fn tool_status(tool: &str, input: &Value) -> Option<String> {
         _ => return None,
     };
     Some(clip(&status, MAX_CHARS))
-}
-
-/// The status for one line of `claude -p --output-format stream-json`: the last tool call
-/// or text in an assistant message. `None` for everything else, and for messages that
-/// only call tools `tool_status` leaves alone.
-pub fn stream_status(line: &Value) -> Option<String> {
-    if line["type"] != "assistant" {
-        return None;
-    }
-    line["message"]["content"]
-        .as_array()?
-        .iter()
-        .rev()
-        .find_map(|block| match block["type"].as_str()? {
-            "tool_use" => tool_status(block["name"].as_str()?, &block["input"]),
-            "text" => block["text"]
-                .as_str()
-                .is_some_and(|t| !t.trim().is_empty())
-                .then(|| WRITING.to_owned()),
-            _ => None,
-        })
 }
 
 /// A path relative to the working directory when it is inside it.
@@ -175,26 +151,5 @@ mod tests {
                 .count()
                 <= MAX_CHARS
         );
-    }
-
-    #[test]
-    fn stream_lines_map_to_the_last_status_in_them() {
-        let tool = json!({ "type": "assistant", "message": { "content": [
-            { "type": "text", "text": "Let me look." },
-            { "type": "tool_use", "name": "Read", "input": { "file_path": "/x/y.rs" } },
-        ] } });
-        assert_eq!(stream_status(&tool).as_deref(), Some("Reading /x/y.rs"));
-
-        let text = json!({ "type": "assistant", "message": { "content": [
-            { "type": "text", "text": "Here is the answer." },
-        ] } });
-        assert_eq!(stream_status(&text).as_deref(), Some(WRITING));
-
-        let cortadis = json!({ "type": "assistant", "message": { "content": [
-            { "type": "tool_use", "name": "mcp__cortadis__send", "input": {} },
-        ] } });
-        assert_eq!(stream_status(&cortadis), None);
-        assert_eq!(stream_status(&json!({ "type": "user" })), None);
-        assert_eq!(stream_status(&json!({ "type": "result" })), None);
     }
 }
