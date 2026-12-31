@@ -72,7 +72,7 @@ use crate::secrets::SecretStore;
 /// File header: "CDTR", format version 1.
 const MAGIC: &[u8; 8] = b"CDTR\0\0\0\x01";
 /// The machine data key's keychain entry.
-pub const KEY_ENTRY: &str = "transcripts/key";
+pub const KEY_ENTRY: &str = cortadis_daemon_protocol::paths::KEYCHAIN_TRANSCRIPT;
 const AGENT_KEY_AAD: &[u8] = b"cortadis transcript agent key v1";
 const EXT: &str = "tr";
 const NONCE: usize = 24;
@@ -848,7 +848,7 @@ fn remove_agent(d: &Daemon, name: &str) {
         st.logs.remove(name);
         st.log_failed.remove(name);
         if st.unmigrated.remove(name) {
-            for p in plain_logs(&d.paths.logs_dir().join("agents"), name) {
+            for p in plain_logs(&d.paths.legacy_agent_logs_dir(), name) {
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -870,7 +870,7 @@ pub fn rename(d: &Daemon, from: &str, to: &str) {
     st.logs.remove(from);
     st.logs.remove(to);
     if st.unmigrated.remove(from) {
-        let plain = d.paths.logs_dir().join("agents");
+        let plain = d.paths.legacy_agent_logs_dir();
         for (a, b) in plain_logs(&plain, from).iter().zip(plain_logs(&plain, to)) {
             let _ = std::fs::rename(a, b);
         }
@@ -1029,7 +1029,7 @@ pub fn log_line(d: &Daemon, name: &str, stream: OutputStream, text: &str) {
     let dir = t.agent_dir(name);
     if !st.logs.contains_key(name) {
         let moved = if st.unmigrated.contains(name) {
-            let plain = d.paths.logs_dir().join("agents");
+            let plain = d.paths.legacy_agent_logs_dir();
             let old = plain_logs(&plain, name);
             migrate_plain_log(d, &mut st, name, &old).map(|()| {
                 st.unmigrated.remove(name);
@@ -1123,7 +1123,7 @@ pub fn log_lines(d: &Daemon, name: &str) -> Vec<String> {
 /// `.1`) into the encrypted session logs, then delete them. A log that
 /// could not be moved (no keychain, say) stays until it can be.
 fn migrate_plain_logs(d: &Daemon) {
-    let plain = d.paths.logs_dir().join("agents");
+    let plain = d.paths.legacy_agent_logs_dir();
     let Ok(rd) = std::fs::read_dir(&plain) else {
         return;
     };
@@ -2051,12 +2051,12 @@ mod tests {
     fn add_agent(d: &mut Daemon, name: &str) {
         std::fs::create_dir_all(d.paths.agents_dir()).unwrap();
         let toml = toml::to_string(&spec(name)).unwrap();
-        std::fs::write(d.paths.agents_dir().join(format!("{name}.toml")), toml).unwrap();
+        std::fs::write(d.paths.agent_spec(name), toml).unwrap();
         restart(d);
     }
 
     fn plain_log(d: &Daemon, file: &str, text: &str) -> PathBuf {
-        let dir = d.paths.logs_dir().join("agents");
+        let dir = d.paths.legacy_agent_logs_dir();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(file), text).unwrap();
         dir.join(file)
@@ -2094,7 +2094,7 @@ mod tests {
         }
         let dir = d.transcripts.agent_dir("a");
         assert!(t.0.join("old.log.1").exists() && dir.join("session.log.1").exists());
-        assert!(!d.paths.logs_dir().join("agents").exists());
+        assert!(!d.paths.legacy_agent_logs_dir().exists());
     }
 
     #[test]
@@ -2145,7 +2145,7 @@ mod tests {
         d.secrets = store;
         log_line(&d, "a", OutputStream::Agent, "new");
         assert_eq!(log_lines(&d, "a"), ["old", "", "[redacted]", "new"]);
-        assert!(!d.paths.logs_dir().join("agents").exists());
+        assert!(!d.paths.legacy_agent_logs_dir().exists());
         let c = reader(&d, "a").unwrap();
         let path = d.transcripts.agent_dir("a").join("session.log.1");
         let (id, frames, _) = read_log(&path).unwrap();

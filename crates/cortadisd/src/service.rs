@@ -215,24 +215,13 @@ impl ServiceEnv {
     }
 
     pub fn unit_path(&self) -> PathBuf {
-        match self.manager {
-            ServiceManager::Launchd => self
-                .home
-                .join("Library/LaunchAgents")
-                .join(format!("{LAUNCHD_LABEL}.plist")),
-            ServiceManager::Systemd => self
-                .xdg_config_home
-                .clone()
-                .unwrap_or_else(|| self.home.join(".config"))
-                .join("systemd/user")
-                .join(SYSTEMD_UNIT),
-            ServiceManager::Windows => self.paths.root.join("service.xml"),
-        }
+        self.paths
+            .service_unit_path(&self.home, self.xdg_config_home.as_deref(), self.manager)
     }
 
     /// The service's own stdout and stderr (panics, early errors).
     pub fn log_path(&self) -> PathBuf {
-        self.paths.logs_dir().join("service.log")
+        self.paths.service_log()
     }
 
     /// Environment the unit sets, so the service uses this daemon's folder.
@@ -609,19 +598,7 @@ pub fn uninstall(
 /// What a wipe deletes in the daemon's folder. Only these, so a
 /// `CORTADIS_HOME` pointing at a shared folder loses nothing else; the
 /// folder itself goes if it is empty then.
-const DATA_ENTRIES: &[&str] = &[
-    "agents",
-    "logs",
-    "state",
-    "transcripts",
-    "worktrees",
-    "gitguard",
-    "vm",
-    "daemon.toml",
-    "service.xml",
-    "daemon.lock",
-    "daemon.sock",
-];
+const DATA_ENTRIES: &[&str] = cortadis_daemon_protocol::paths::DATA_ENTRIES;
 
 /// `service.uninstall` with `wipe`: delete all daemon data for this
 /// flavor: the keychain entries (the transcript key, harness tokens, the

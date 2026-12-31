@@ -244,7 +244,7 @@ fn bad(fi: &FieldInfo, msg: impl Into<String>) -> Failure {
 /// A path made absolute against the current folder (symlinks kept).
 pub fn absolute(p: &str) -> String {
     let path = if let Some(rest) = p.strip_prefix("~/") {
-        dirs::home_dir()
+        cortadis_daemon_protocol::paths::home_dir()
             .map(|h| h.join(rest))
             .unwrap_or_else(|| PathBuf::from(p))
     } else {

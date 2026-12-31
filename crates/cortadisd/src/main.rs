@@ -210,6 +210,7 @@ fn service_cmd(args: &[String]) -> ExitCode {
 fn run(in_service: bool) -> Result<(), String> {
     let paths = Paths::from_env().ok_or("cannot find a home directory; set CORTADIS_HOME")?;
     create_private_dir(&paths.root)?;
+    cortadis_daemon_protocol::paths::migrate(&paths)?;
     let config = Config::load(&paths.config_file())?;
 
     let lock = if in_service {
@@ -246,7 +247,7 @@ fn run(in_service: bool) -> Result<(), String> {
         None
     };
     logging::init(
-        &paths.logs_dir(),
+        &paths.daemon_log(),
         &config.log_level,
         config.log_max_bytes,
         config.log_files,

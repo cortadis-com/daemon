@@ -43,7 +43,6 @@ ratatui-image = { version = "8", default-features = false, features = ["crosster
 unicode-width = "0.2"
 # The sandbox shell pane: a terminal screen for the PTY output of `agent.exec`.
 vt100 = "0.15"
-dirs = "6"
 futures-util = "0.3"
 libc = "0.2"
 reqwest.workspace = true

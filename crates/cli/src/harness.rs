@@ -30,10 +30,8 @@ pub async fn claude(ctx: &Ctx, raw_handle: &str, args: &[String]) -> anyhow::Res
     let lock = lock::acquire(&handle, "cortadis claude")?;
     lock.keep_across_exec()?;
     let mcp_path = write_mcp_config(&ctx.api_url, &handle, &cred.token)?;
-    let settings_path = creds::config_dir()?.join("claude").join(format!(
-        "{}.settings.json",
-        handle.trim_start_matches('@').replace('/', "-")
-    ));
+    let settings_path =
+        cortadis_daemon_protocol::paths::cli_claude_settings(&creds::config_dir()?, &handle);
     let exe = std::env::current_exe().context("can't find the cortadis binary")?;
     creds::write_private(
         &settings_path,

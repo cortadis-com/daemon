@@ -43,8 +43,17 @@ pub struct Settings {
 impl Settings {
     /// None when the link is off (`enabled = false` or `CORTADIS_LINK=off`).
     pub fn from_config(c: &Config) -> Option<Self> {
-        let off = std::env::var("CORTADIS_LINK").is_ok_and(|v| v == "off" || v == "0");
-        if off || !c.cortadis.enabled {
+        let env_off =
+            cortadis_daemon_protocol::paths::env_str(cortadis_daemon_protocol::paths::ENV_LINK)
+                .is_some_and(|v| v == "off" || v == "0");
+        let enabled = cortadis_daemon_protocol::paths::pick(
+            None,
+            env_off.then_some(false),
+            Some(c.cortadis.enabled),
+            None,
+            true,
+        );
+        if !enabled {
             return None;
         }
         let api_url = c

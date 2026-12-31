@@ -165,11 +165,11 @@ fn fnv(b: &[u8]) -> u64 {
 }
 
 fn record_path(d: &Daemon, agent: &str) -> PathBuf {
-    d.paths.root.join("gitguard").join(agent)
+    d.paths.gitguard_record(agent)
 }
 
 fn hooks_dir(d: &Daemon, agent: &str) -> PathBuf {
-    d.paths.root.join("gitguard").join(format!("{agent}.d"))
+    d.paths.gitguard_hooks(agent)
 }
 
 /// What the owner's git would run in `workdir`, or None when it is not

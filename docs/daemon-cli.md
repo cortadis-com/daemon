@@ -8,7 +8,7 @@ The CLI speaks daemon protocol 10 (minimum 2). A daemon that only speaks 1 (or a
 
 ## Finding the daemon
 
-The socket is `daemon.sock` in the daemon's folder: `$CORTADIS_HOME`, else `$XDG_CONFIG_HOME/cortadis`, else `~/.config/cortadis`. Override it with `--daemon-socket PATH` or `CORTADIS_DAEMON_SOCKET`. `CORTADIS_SOCKET` (the daemon's own override) is honored too, unless it holds a URL (the CLI uses it for the WebSocket URL).
+The socket is `daemon.sock` in the daemon's folder: `$CORTADIS_HOME`, else `$XDG_CONFIG_HOME/cortadis`, else `~/.config/cortadis`. Override it with `--daemon-socket PATH` or `CORTADIS_DAEMON_SOCKET`. `CORTADIS_SOCKET` (the daemon's own override) is honored too, unless it holds a URL (the CLI uses it for the WebSocket URL). The full tree, both flavors, precedence, secrets and migrations are in [config-layout.md](config-layout.md).
 
 ## Commands
 

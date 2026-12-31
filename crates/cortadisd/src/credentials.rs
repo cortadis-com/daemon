@@ -77,7 +77,7 @@ pub fn hint(harness: &str) -> String {
 }
 
 fn key(harness: &str) -> String {
-    format!("harness/{harness}")
+    cortadis_daemon_protocol::paths::keychain_harness(harness)
 }
 
 /// Every keychain entry the daemon may hold for harness tokens.

@@ -299,7 +299,7 @@ fn vm_prepare(
         gid,
         os,
         state_dir: leased.state_dir.clone(),
-        image_dir: d.paths.root.join("vm").join("image"),
+        image_dir: d.paths.vm_image_dir(),
         container: leased.container.clone(),
         label: vm::label(&d.paths.root),
         upstream: leased.upstream.clone(),
@@ -400,7 +400,7 @@ fn vm_reach(
     };
     match (&sel.kind, os) {
         (vm::Kind::Docker { runtime: None }, vm::Os::Linux) => {
-            let dir = crate::mcp::agent_dir(&d.paths.root, &spec.name);
+            let dir = d.paths.mcp_agent_dir(&spec.name);
             if let Err(e) = make_private_dir(&dir) {
                 return unavailable(&format!("{}: {e}", dir.display()));
             }
@@ -499,12 +499,14 @@ fn process(
         (Network::None, Some(session)) => {
             let root = &d.paths.root;
             if crate::mcp::socket_fits(root, &spec.name, session) {
-                let sock = crate::mcp::session_dir(root, &spec.name, session)
+                let sock = d
+                    .paths
+                    .mcp_session_dir(&spec.name, session)
                     .join(crate::mcp::SOCKET_NAME);
                 pol.unix_sockets
                     .push(policy::canon(root).join(sock.strip_prefix(root).unwrap_or(&sock)));
                 Reach::Socket {
-                    inside: crate::mcp::agent_dir(root, &spec.name),
+                    inside: d.paths.mcp_agent_dir(&spec.name),
                     shim: vec![
                         std::env::current_exe()
                             .map(|e| e.display().to_string())

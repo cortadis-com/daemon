@@ -14,7 +14,11 @@ pub struct AgentLock(File);
 /// Take the agent's lock, saying what holds it (`"cortadis claude"`, `"cortadis codex"`),
 /// or fail naming the copy that already runs.
 pub fn acquire(handle: &str, what: &str) -> anyhow::Result<AgentLock> {
-    acquire_in(&creds::config_dir()?.join("locks"), handle, what)
+    acquire_in(
+        &cortadis_daemon_protocol::paths::cli_locks_dir(&creds::config_dir()?),
+        handle,
+        what,
+    )
 }
 
 fn acquire_in(dir: &Path, handle: &str, what: &str) -> anyhow::Result<AgentLock> {

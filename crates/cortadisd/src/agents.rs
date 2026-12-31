@@ -200,11 +200,10 @@ impl Agents {
     /// Read agent specs and saved state from disk.
     pub fn load(d_paths: &cortadis_daemon_protocol::paths::Paths, machine: &str) -> Self {
         let mut inner = Inner::default();
-        let state: BTreeMap<String, Persisted> =
-            std::fs::read_to_string(d_paths.state_dir().join("agents.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+        let state: BTreeMap<String, Persisted> = std::fs::read_to_string(d_paths.agents_state())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         if let Ok(rd) = std::fs::read_dir(d_paths.agents_dir()) {
             for ent in rd.flatten() {
                 let path = ent.path();
@@ -312,7 +311,7 @@ fn load_spec(path: &Path) -> Result<AgentSpec, String> {
 // Disk.
 
 fn spec_path(d: &Daemon, name: &str) -> PathBuf {
-    d.paths.agents_dir().join(format!("{name}.toml"))
+    d.paths.agent_spec(name)
 }
 
 /// Write via a temp file and rename, user-only (env values may be private).
@@ -357,7 +356,7 @@ fn persist(d: &Daemon, g: &Inner) {
         })
         .collect();
     let s = serde_json::to_string_pretty(&state).unwrap_or_default();
-    if let Err(e) = write_private(&d.paths.state_dir().join("agents.json"), &s) {
+    if let Err(e) = write_private(&d.paths.agents_state(), &s) {
         log::error!("saving agent state: {e}");
     }
 }
@@ -439,7 +438,7 @@ fn resolve_workdir(d: &Daemon, spec: &AgentSpec) -> Result<String, RpcError> {
     if spec.worktree == WorktreeMode::Off {
         return Ok(dir.display().to_string());
     }
-    let wt = d.paths.root.join("worktrees").join(&spec.name);
+    let wt = d.paths.worktree(&spec.name);
     if !wt.join(".git").exists() {
         let wt_err = |m: String| spec_err(SpecError::new("worktree", m));
         std::fs::create_dir_all(wt.parent().unwrap_or(Path::new("."))).map_err(internal)?;

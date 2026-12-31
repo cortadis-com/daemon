@@ -85,7 +85,7 @@ fn link_word(state: cortadis_daemon_protocol::daemon::LinkState) -> &'static str
 }
 
 fn log_file(paths: &Paths) -> PathBuf {
-    paths.logs_dir().join("daemon.log")
+    paths.daemon_log()
 }
 
 fn human_log(line: &str) -> String {

@@ -388,7 +388,7 @@ pub struct DemoSource {
 
 /// A folder under the home folder, so it reads as `~/...` on any machine.
 fn home(rel: &str) -> String {
-    dirs::home_dir()
+    cortadis_daemon_protocol::paths::home_dir()
         .unwrap_or_else(|| "/home/you".into())
         .join(rel)
         .display()

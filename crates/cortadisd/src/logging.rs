@@ -114,13 +114,14 @@ fn level_name(l: Level) -> &'static str {
     }
 }
 
-pub fn init(dir: &Path, level: &str, max_bytes: u64, files: u32) -> Result<(), String> {
+pub fn init(log_file: &Path, level: &str, max_bytes: u64, files: u32) -> Result<(), String> {
     let level: LevelFilter = level
         .parse()
         .map_err(|_| format!("bad log level {level:?}"))?;
+    let dir = log_file.parent().unwrap_or(log_file);
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let out = RotatingFile::open(dir.join("daemon.log"), max_bytes, files)
-        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let out = RotatingFile::open(log_file.to_path_buf(), max_bytes, files)
+        .map_err(|e| format!("{}: {e}", log_file.display()))?;
     let logger = Logger {
         level,
         out: Mutex::new(out),

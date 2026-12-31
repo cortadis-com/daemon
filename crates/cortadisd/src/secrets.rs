@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// "cortadis", or "cortadis-dev" in a `dev` build.
-pub const SERVICE: &str = cortadis_daemon_protocol::FLAVOR.keychain_service;
+pub const SERVICE: &str = cortadis_daemon_protocol::paths::keychain_service();
 
 #[derive(Debug)]
 pub struct SecretError(pub String);

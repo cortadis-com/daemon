@@ -114,12 +114,22 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        if let Ok(v) = std::env::var("CORTADIS_LOG") {
-            cfg.log_level = v;
-        }
-        if let Ok(v) = std::env::var("CORTADIS_KEYCHAIN") {
-            cfg.keychain = v;
-        }
+        use cortadis_daemon_protocol::paths::{self, pick};
+        let defaults = Config::default();
+        cfg.log_level = pick(
+            None,
+            paths::env_str(paths::ENV_LOG),
+            Some(cfg.log_level),
+            None,
+            defaults.log_level,
+        );
+        cfg.keychain = pick(
+            None,
+            paths::env_str(paths::ENV_KEYCHAIN),
+            Some(cfg.keychain),
+            None,
+            defaults.keychain,
+        );
         if cfg.log_max_bytes < 4096 {
             return Err("log_max_bytes must be at least 4096".into());
         }
