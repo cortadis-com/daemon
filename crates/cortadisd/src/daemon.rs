@@ -37,6 +37,8 @@ pub struct Daemon {
     pub service_runner: Box<dyn Runner>,
     /// Started by the login service (`--service`).
     pub in_service: bool,
+    /// Who the daemon is signed in as, and whether the Cortadis link is up.
+    pub account: crate::link::account::Store,
     events: broadcast::Sender<Event>,
     next_id: AtomicU64,
 }
@@ -50,6 +52,7 @@ impl Daemon {
             paths.transcripts_dir(),
             crate::transcript::sink_from_env(),
         );
+        let account = crate::link::account::Store::new(&config);
         Self {
             paths,
             disabled_harnesses: Mutex::new(config.disabled()),
@@ -65,6 +68,7 @@ impl Daemon {
             attach: Default::default(),
             service_runner: Box::new(SystemRunner),
             in_service: false,
+            account,
             events,
             next_id: AtomicU64::new(1),
         }

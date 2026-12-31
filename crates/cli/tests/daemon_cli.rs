@@ -260,6 +260,36 @@ fn create_needs_sign_in_and_move_for_another_machines_agent() {
     );
     assert!(f.state.lock().unwrap().agents.is_empty());
 
+    let status = f.run(&["daemon", "status"]);
+    assert_eq!(status.status.code(), Some(15));
+    let text = String::from_utf8_lossy(&status.stderr);
+    assert!(
+        text.contains("your sign-in expired") && text.contains("login"),
+        "{text}"
+    );
+    let status_json = f.run(&["--json", "daemon", "status"]);
+    assert_eq!(status_json.status.code(), Some(15));
+    let body: Value = serde_json::from_slice(&status_json.stdout).unwrap();
+    assert_eq!(body["link"]["state"], "signed_out");
+    assert_eq!(body["link"]["reason"], "expired");
+
+    {
+        let mut s = f.state.lock().unwrap();
+        s.signed_out = false;
+    }
+    create_reviewer(&f);
+    f.state.lock().unwrap().signed_out = true;
+    let join = f.run(&["agent", "join", "reviewer", "#ops"]);
+    assert_eq!(join.status.code(), Some(15));
+    let run = f.run(&["run", "reviewer"]);
+    assert_eq!(run.status.code(), Some(15));
+    let ps = f.run(&["ps"]);
+    let ps_text = String::from_utf8_lossy(&ps.stdout);
+    assert!(
+        ps_text.contains("your sign-in expired") && ps_text.contains("login"),
+        "{ps_text}"
+    );
+
     // Signed in: an agent of that name on another machine needs --move.
     {
         let mut s = f.state.lock().unwrap();
@@ -525,6 +555,11 @@ fn human_tables_line_up() {
     let out = f.run(&["ps"]);
     let text = String::from_utf8(out.stdout).unwrap();
     let mut lines = text.lines();
+    let account = lines.next().unwrap();
+    assert!(
+        account.contains("signed in as @ada on cortadis.test") && account.contains("connected"),
+        "{text}"
+    );
     let head = lines.next().unwrap();
     let row = lines.next().unwrap();
     assert!(head.starts_with("NAME      STATE"), "{text}");

@@ -169,6 +169,32 @@ pub fn status(a: &AgentInfo) -> String {
     "-".into()
 }
 
+/// Account and link, above `ps` and on `daemon status`.
+pub fn account_header(s: &cortadis_daemon_protocol::daemon::DaemonStatus) {
+    use cortadis_daemon_protocol::daemon::LinkState;
+    let line = match (&s.account, s.link.state) {
+        (_, LinkState::SignedOut) => s.link.signed_out_message(),
+        (Some(a), state) => format!("{} · {}", a.line(), link_word(state)),
+        (None, state) => link_word(state).to_string(),
+    };
+    let style = match s.link.state {
+        LinkState::Connected => ui::OK,
+        LinkState::SignedOut => ui::ERR,
+        LinkState::Reconnecting => ui::WARN,
+        LinkState::Offline => ui::MUTED,
+    };
+    crate::out!("{}", ui::paint(style, line));
+}
+
+fn link_word(state: cortadis_daemon_protocol::daemon::LinkState) -> &'static str {
+    match state {
+        cortadis_daemon_protocol::daemon::LinkState::Connected => "connected",
+        cortadis_daemon_protocol::daemon::LinkState::Reconnecting => "reconnecting",
+        cortadis_daemon_protocol::daemon::LinkState::Offline => "offline",
+        cortadis_daemon_protocol::daemon::LinkState::SignedOut => "signed out",
+    }
+}
+
 pub fn ps(agents: &[AgentInfo], all: bool) {
     if agents.is_empty() {
         let msg = if all {

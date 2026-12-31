@@ -728,10 +728,15 @@ fn print_git_change(c: &GitChange) {
 }
 
 fn ps(ctx: &Ctx, all: bool) -> Result<()> {
-    let list = open(ctx)?.call::<methods::AgentList>(&ListParams { all }, None)?;
+    let mut c = open(ctx)?;
+    let status = c.call::<methods::DaemonStatus>(&(), None).ok();
+    let list = c.call::<methods::AgentList>(&ListParams { all }, None)?;
     if ctx.json {
         print_json(&list);
     } else {
+        if let Some(s) = &status {
+            view::account_header(s);
+        }
         view::ps(&list, all);
     }
     Ok(())

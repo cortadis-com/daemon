@@ -211,6 +211,16 @@ fn err(code: i32, msg: &str) -> RpcError {
     RpcError::new(code, msg)
 }
 
+fn signed_out_message() -> String {
+    cortadis_daemon_protocol::daemon::LinkStatus {
+        state: cortadis_daemon_protocol::daemon::LinkState::SignedOut,
+        since: 0,
+        last_error: None,
+        reason: Some(cortadis_daemon_protocol::daemon::SignOutReason::Expired),
+    }
+    .signed_out_message()
+}
+
 fn p<T: DeserializeOwned>(v: Value) -> Result<T, RpcError> {
     serde_json::from_value(v).map_err(|e| err(codes::INVALID_PARAMS, &e.to_string()))
 }
@@ -381,6 +391,26 @@ fn handle(
             agents_queued: 0,
             max_running: 4,
             keychain: "memory".into(),
+            account: if s.signed_out {
+                None
+            } else {
+                Some(cortadis_daemon_protocol::daemon::Account {
+                    handle: "ada".into(),
+                    server: "cortadis.test".into(),
+                })
+            },
+            link: cortadis_daemon_protocol::daemon::LinkStatus {
+                state: if s.signed_out {
+                    cortadis_daemon_protocol::daemon::LinkState::SignedOut
+                } else {
+                    cortadis_daemon_protocol::daemon::LinkState::Connected
+                },
+                since: T0,
+                last_error: s.signed_out.then(|| "HTTP 401".into()),
+                reason: s
+                    .signed_out
+                    .then_some(cortadis_daemon_protocol::daemon::SignOutReason::Expired),
+            },
         }),
         methods::AgentCreate::NAME => {
             let c: CreateParams = p(params)?;
@@ -392,10 +422,7 @@ fn handle(
                 ));
             }
             if s.signed_out {
-                return Err(err(
-                    codes::NOT_SIGNED_IN,
-                    "not signed in to Cortadis (https://api.cortadis.test): run `cortadis login` first; every agent is a Cortadis agent",
-                ));
+                return Err(err(codes::NOT_SIGNED_IN, &signed_out_message()));
             }
             if let Some(m) = s
                 .remote
@@ -492,6 +519,17 @@ fn handle(
         }
         methods::AgentRun::NAME => {
             let r: RunParams = p(params)?;
+            if s.signed_out {
+                let rooms = r
+                    .spec
+                    .as_ref()
+                    .map(|spec| !spec.rooms.is_empty())
+                    .or_else(|| s.agents.get(&r.name).map(|a| !a.spec.rooms.is_empty()))
+                    .unwrap_or(false);
+                if rooms {
+                    return Err(err(codes::NOT_SIGNED_IN, &signed_out_message()));
+                }
+            }
             if let Some(spec) = r.spec {
                 spec.validate().map_err(spec_err)?;
                 s.agents.insert(spec.name.clone(), info(spec));
@@ -653,6 +691,9 @@ fn handle(
         }
         methods::AgentJoin::NAME | methods::AgentLeave::NAME => {
             let r: RoomParams = p(params)?;
+            if s.signed_out && method == methods::AgentJoin::NAME {
+                return Err(err(codes::NOT_SIGNED_IN, &signed_out_message()));
+            }
             let a = agent(&mut s, &r.name)?;
             if method == methods::AgentJoin::NAME {
                 a.spec.rooms.push(r.room);

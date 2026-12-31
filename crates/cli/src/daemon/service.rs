@@ -21,6 +21,13 @@ pub fn status(ctx: &Ctx, paths: &Paths) -> Result<(), Failure> {
     let s = c.call::<methods::DaemonStatus>(&(), None)?;
     if ctx.json {
         crate::out!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
+        if s.link.state == cortadis_daemon_protocol::daemon::LinkState::SignedOut {
+            return Err(Failure::new(
+                "NOT_SIGNED_IN",
+                fail::exit::SIGNED_OUT,
+                s.link.signed_out_message(),
+            ));
+        }
         return Ok(());
     }
     crate::out!(
@@ -36,7 +43,13 @@ pub fn status(ctx: &Ctx, paths: &Paths) -> Result<(), Failure> {
             ))
         ))
     );
+    let account = match (&s.account, s.link.state) {
+        (_, cortadis_daemon_protocol::daemon::LinkState::SignedOut) => s.link.signed_out_message(),
+        (Some(a), _) => format!("{}  {}", a.line(), link_word(s.link.state)),
+        (None, state) => link_word(state).to_string(),
+    };
     let rows = [
+        ("account", account),
         ("machine", s.machine.clone()),
         (
             "agents",
@@ -52,7 +65,23 @@ pub fn status(ctx: &Ctx, paths: &Paths) -> Result<(), Failure> {
     for (k, v) in rows {
         crate::out!("  {}  {v}", ui::muted(format!("{k:<8}")));
     }
+    if s.link.state == cortadis_daemon_protocol::daemon::LinkState::SignedOut {
+        return Err(Failure::new(
+            "NOT_SIGNED_IN",
+            fail::exit::SIGNED_OUT,
+            s.link.signed_out_message(),
+        ));
+    }
     Ok(())
+}
+
+fn link_word(state: cortadis_daemon_protocol::daemon::LinkState) -> &'static str {
+    match state {
+        cortadis_daemon_protocol::daemon::LinkState::Connected => "connected",
+        cortadis_daemon_protocol::daemon::LinkState::Reconnecting => "reconnecting",
+        cortadis_daemon_protocol::daemon::LinkState::Offline => "offline",
+        cortadis_daemon_protocol::daemon::LinkState::SignedOut => "signed out",
+    }
 }
 
 fn log_file(paths: &Paths) -> PathBuf {

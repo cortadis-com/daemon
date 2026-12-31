@@ -420,6 +420,8 @@ impl DaemonSource {
                     online: false,
                     signed_in_as: String::new(),
                     server: String::new(),
+                    link: String::new(),
+                    signed_out: None,
                     cores: 0,
                     max_running: 0,
                     keychain: String::new(),
@@ -629,6 +631,12 @@ impl DaemonSource {
     fn event(&mut self, ev: Event) {
         match ev {
             Event::DaemonShuttingDown => self.go_down("the daemon is shutting down".into()),
+            Event::LinkChanged { account, link } => {
+                if let Some(s) = self.status.as_mut() {
+                    s.account = account;
+                    s.link = link;
+                }
+            }
             Event::AgentCreated { agent } => {
                 let name = agent.spec.name.clone();
                 if !self.agents.iter().any(|a| a.spec.name == name) {
@@ -710,8 +718,42 @@ impl DaemonSource {
             os: self.os.clone(),
             daemon_version: st.map(|s| s.version.clone()).unwrap_or_default(),
             online: self.conn.is_some(),
-            signed_in_as: self.account.clone(),
-            server: self.server.clone(),
+            signed_in_as: st
+                .and_then(|s| s.account.as_ref())
+                .map(|a| {
+                    if a.handle.is_empty() {
+                        "signed in".into()
+                    } else {
+                        format!("@{}", a.handle)
+                    }
+                })
+                .unwrap_or_else(|| {
+                    if st.is_some_and(|s| {
+                        s.link.state == cortadis_daemon_protocol::daemon::LinkState::SignedOut
+                    }) {
+                        "signed out".into()
+                    } else {
+                        self.account.clone()
+                    }
+                }),
+            server: st
+                .and_then(|s| s.account.as_ref())
+                .map(|a| a.server.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| self.server.clone()),
+            link: st
+                .map(|s| match s.link.state {
+                    cortadis_daemon_protocol::daemon::LinkState::Connected => "connected",
+                    cortadis_daemon_protocol::daemon::LinkState::Reconnecting => "reconnecting",
+                    cortadis_daemon_protocol::daemon::LinkState::Offline => "offline",
+                    cortadis_daemon_protocol::daemon::LinkState::SignedOut => "signed out",
+                })
+                .unwrap_or("offline")
+                .into(),
+            signed_out: st.and_then(|s| {
+                (s.link.state == cortadis_daemon_protocol::daemon::LinkState::SignedOut)
+                    .then(|| s.link.signed_out_message())
+            }),
             cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u32)
                 .unwrap_or(0),
@@ -1829,6 +1871,10 @@ mod tests {
         let rows = render(&mut app, 120, 36);
         show("wired", &rows);
         let text = (rows.join("\n") + "\n").replace(&format!("{CLI} "), "cortadis ");
+        assert!(
+            text.contains("signed in as @ada on cortadis.test") && text.contains("connected"),
+            "{text}"
+        );
         let path =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/tui_wired.txt");
         if std::env::var_os("UPDATE_SNAPSHOTS").is_some() || !path.exists() {
@@ -1844,5 +1890,28 @@ mod tests {
             text, want,
             "the wired screen changed; rerun with UPDATE_SNAPSHOTS=1 if that is intended"
         );
+    }
+
+    #[test]
+    fn signed_out_header_and_banner() {
+        let f = Fake::start();
+        f.state.lock().unwrap().signed_out = true;
+        let (mut src, _rx) = source(&f);
+        src.os = "test-os · test-arch".into();
+        src.rebuild();
+        let snap = src.snapshot();
+        let msg = format!(
+            "your sign-in expired, run {} login",
+            cortadis_daemon_protocol::FLAVOR.cli_bin
+        );
+        assert_eq!(snap.machine.signed_out.as_deref(), Some(msg.as_str()));
+        assert_eq!(snap.machine.link, "signed out");
+        let mut app = App::new(Box::new(src), Theme::DARK);
+        let rows = render(&mut app, 120, 36);
+        let all = rows.join("\n");
+        assert!(all.contains(&msg), "{all}");
+        assert!(all.contains("L login"), "{all}");
+        key(&mut app, KeyCode::Char('L'));
+        assert!(app.start_login);
     }
 }

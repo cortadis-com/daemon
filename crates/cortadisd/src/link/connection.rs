@@ -105,33 +105,7 @@ pub fn is_dev(api: &str) -> bool {
 /// The owner's session token from the CLI's credentials file for this server.
 /// Read on every connect, so signing in later is picked up; never stored.
 pub fn person_token(api: &str) -> Option<String> {
-    let dir = match std::env::var_os("CORTADIS_CONFIG_DIR").filter(|d| !d.is_empty()) {
-        Some(d) => std::path::PathBuf::from(d),
-        // The CLI's folder: `dev.cortadis`, `dev.cortadis-dev` in a dev build.
-        None => dirs::config_dir()?.join(format!("dev.{}", FLAVOR.dir_name)),
-    };
-    let file = if is_dev(api) {
-        dir.join("credentials.toml")
-    } else {
-        let key: String = host_of(api)
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        dir.join("servers").join(format!("{key}.toml"))
-    };
-    let text = std::fs::read_to_string(file).ok()?;
-    let table: toml::Table = toml::from_str(&text).ok()?;
-    table
-        .get("token")
-        .and_then(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
+    super::account::sign_in(api).map(|s| s.token)
 }
 
 pub(super) async fn next_ws(ws: &mut Option<Ws>) -> Option<Result<Message, String>> {
@@ -209,6 +183,17 @@ impl Link {
         })
         .await
         .map_err(|e| e.to_string())?
+        .inspect_err(|e| {
+            if crate::link::account::is_unauthorized(e) {
+                let token = crate::link::account::sign_in(&self.s.api_url).map(|s| s.token);
+                self.d.account.set_signed_out(
+                    &self.d,
+                    Some(crate::link::account::sign_out_reason(e)),
+                    e.clone(),
+                    token,
+                );
+            }
+        })
     }
 
     pub(super) async fn send(&self, ws: &mut Option<Ws>, frame: Value) {
@@ -227,8 +212,12 @@ impl Link {
     }
 
     pub(super) async fn connect(&mut self) -> Result<Ws, String> {
-        let person = person_token(&self.s.api_url)
-            .ok_or_else(|| format!("{NOT_SIGNED_IN}: run `cortadis login` for this server"))?;
+        let person = person_token(&self.s.api_url).ok_or_else(|| {
+            format!(
+                "{NOT_SIGNED_IN}: run `{} login` for this server",
+                FLAVOR.cli_bin
+            )
+        })?;
         let mut req = self
             .s
             .socket_url
@@ -239,9 +228,22 @@ impl Link {
             "authorization",
             HeaderValue::from_str(&format!("Bearer {person}")).map_err(|e| e.to_string())?,
         );
-        let (mut ws, _) = tokio_tungstenite::connect_async(req)
-            .await
-            .map_err(|e| format!("connecting to {}: {e}", self.s.socket_url))?;
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.map_err(|e| {
+            if let tokio_tungstenite::tungstenite::Error::Http(resp) = &e
+                && resp.status().as_u16() == 401
+            {
+                let body = resp
+                    .body()
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                return format!(
+                    "connecting to {}: HTTP 401 Unauthorized {body}",
+                    self.s.socket_url
+                );
+            }
+            format!("connecting to {}: {e}", self.s.socket_url)
+        })?;
         let hello = MachineClientFrame::Hello(wire::Hello {
             machine: wire::MachineInfo {
                 name: self.machine_name.clone(),

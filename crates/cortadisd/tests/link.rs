@@ -20,10 +20,12 @@ use cortadis_daemon_protocol::agent::{
     AgentInfo, AgentPatch, AgentSpec, AgentState, CreateParams, ListParams, Listen, LogsParams,
     NameParams, PromptParams, RmParams, RoomParams, RunParams, TrustAction, UpdateParams,
 };
+use cortadis_daemon_protocol::daemon::LinkState;
 use cortadis_daemon_protocol::decision::{DecisionAnswerParams, DecisionListParams};
 use cortadis_daemon_protocol::methods::{
     AgentCancel, AgentCreate, AgentDirectory, AgentGet, AgentJoin, AgentLeave, AgentList,
-    AgentLogs, AgentPrompt, AgentRm, AgentRun, AgentUpdate, DecisionAnswer, DecisionList,
+    AgentLogs, AgentPrompt, AgentRm, AgentRun, AgentUpdate, DaemonStatus, DecisionAnswer,
+    DecisionList,
 };
 use cortadis_daemon_protocol::rpc::codes;
 use futures_util::{SinkExt, StreamExt};
@@ -54,6 +56,8 @@ struct Fake {
     /// Frames from the daemon.
     frames: Vec<Value>,
     connections: u32,
+    /// WebSocket handshakes, including those refused with 401.
+    ws_tries: u32,
     seq: i64,
     /// The last decision card's message id, as the fake handed it out.
     card: Option<String>,
@@ -76,6 +80,10 @@ struct Fake {
     /// (sender handle, words) replayed in #ops before its `subscribed`.
     /// Joining #ops may resubscribe #eng first, which must not take it.
     history: Vec<(String, String)>,
+    /// Person token is refused with 401 (expired or revoked sign-in).
+    reject_auth: bool,
+    /// 401 bodies say the token was revoked.
+    revoked: bool,
 }
 
 impl Fake {
@@ -196,8 +204,21 @@ async fn serve_http(shared: Shared, listener: TcpListener) {
 fn route(shared: &Shared, method: &str, path: &str, auth: &str, body: Value) -> (u16, Value) {
     let mut f = shared.lock().unwrap();
     f.http.push((method.into(), path.into(), body.clone()));
-    let person = auth == format!("Bearer {PERSON}");
+    let person = auth == format!("Bearer {PERSON}") && !f.reject_auth;
     let agent = auth == format!("Bearer {AGENT_TOKEN}");
+    if f.reject_auth && auth == format!("Bearer {PERSON}") {
+        let code = if f.revoked {
+            "revoked"
+        } else {
+            "unauthenticated"
+        };
+        let message = if f.revoked {
+            "token revoked"
+        } else {
+            "token expired"
+        };
+        return (401, json!({"error": {"code": code, "message": message}}));
+    }
     let parts: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
     match (method, parts.as_slice()) {
         ("GET", ["agents"]) if person => {
@@ -333,11 +354,15 @@ async fn serve_ws(shared: Shared, listener: TcpListener) {
         };
         let shared = shared.clone();
         tokio::spawn(async move {
-            let check = |req: &Request, resp: Response| {
-                let ok = req
-                    .headers()
-                    .get("authorization")
-                    .is_some_and(|v| v == format!("Bearer {PERSON}").as_str());
+            shared.lock().unwrap().ws_tries += 1;
+            let shared_check = shared.clone();
+            let check = move |req: &Request, resp: Response| {
+                let reject = shared_check.lock().unwrap().reject_auth;
+                let ok = !reject
+                    && req
+                        .headers()
+                        .get("authorization")
+                        .is_some_and(|v| v == format!("Bearer {PERSON}").as_str());
                 if ok {
                     Ok(resp)
                 } else {
@@ -2536,4 +2561,132 @@ fn plans_and_questions_are_answered_in_the_room_once() {
             .contains(r#"answer: accept {"env":"Prod","size":"Large"}"#)
             .then_some(())
     });
+}
+
+#[test]
+fn unauthorized_signs_out_until_credentials_change() {
+    let (shared, http_port, ws_port) = start_fake();
+    let home = Home::new();
+    let creds = home.0.join("cli");
+    std::fs::create_dir_all(&creds).unwrap();
+    std::fs::write(
+        creds.join("credentials.toml"),
+        format!("token = \"{PERSON}\"\nhandle = \"ada\"\n"),
+    )
+    .unwrap();
+    home.write(
+        "daemon.toml",
+        &fake_config(&format!(
+            "machine = \"ada-mbp\"\n[cortadis]\napi_url = \"http://127.0.0.1:{http_port}\"\nsocket_url = \"ws://127.0.0.1:{ws_port}/v1/socket\"\nreconnect_min_ms = 200\nreconnect_max_ms = 500\n"
+        )),
+    );
+    let creds_s = creds.display().to_string();
+    let d = TestDaemon::start_with(
+        home,
+        &[("CORTADIS_LINK", "on"), ("CORTADIS_CONFIG_DIR", &creds_s)],
+    );
+    wait_for(20, || {
+        (shared.lock().unwrap().connections >= 1).then_some(())
+    });
+    let mut spec = AgentSpec::new("rev", "fake", d.project("rev"));
+    spec.rooms = vec!["#eng".into()];
+    d.client()
+        .call::<AgentCreate>(&CreateParams {
+            spec,
+            move_here: false,
+        })
+        .unwrap();
+    wait_for(20, || {
+        (!frames(&shared, "subscribe").is_empty()).then_some(())
+    });
+    let st = d.client().call::<DaemonStatus>(&()).unwrap();
+    assert_eq!(st.link.state, LinkState::Connected, "{st:?}");
+    let account = st.account.as_ref().expect("signed in");
+    assert_eq!(account.handle, "ada");
+    assert_eq!(account.server, format!("127.0.0.1:{http_port}"));
+    let json = serde_json::to_value(&st).unwrap();
+    assert_eq!(json["account"]["handle"], "ada");
+    assert_eq!(json["link"]["state"], "connected");
+
+    {
+        let mut f = shared.lock().unwrap();
+        f.reject_auth = true;
+        let _ = f.to_daemon.take().unwrap().send(Message::Close(None));
+    }
+    wait_for(20, || {
+        let st = d.client().call::<DaemonStatus>(&()).ok()?;
+        (st.link.state == LinkState::SignedOut).then_some(st)
+    });
+    let st = d.client().call::<DaemonStatus>(&()).unwrap();
+    assert_eq!(
+        st.link.reason,
+        Some(cortadis_daemon_protocol::daemon::SignOutReason::Expired)
+    );
+    assert!(st.account.is_none());
+    let tries = shared.lock().unwrap().ws_tries;
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(
+        shared.lock().unwrap().ws_tries,
+        tries,
+        "signed out: no more reconnect attempts"
+    );
+    assert_eq!(
+        d.client().call::<DaemonStatus>(&()).unwrap().link.state,
+        LinkState::SignedOut
+    );
+
+    let expired = "your sign-in expired";
+    let e = d
+        .client()
+        .call::<AgentCreate>(&CreateParams {
+            spec: AgentSpec::new("solo", "fake", d.project("solo")),
+            move_here: false,
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::NOT_SIGNED_IN), "{e}");
+    assert!(e.to_string().contains(expired), "{e}");
+    let e = d
+        .client()
+        .call::<AgentJoin>(&RoomParams {
+            name: "rev".into(),
+            room: "#ops".into(),
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::NOT_SIGNED_IN), "{e}");
+    assert!(e.to_string().contains(expired), "{e}");
+    let e = d
+        .client()
+        .call::<AgentRun>(&RunParams {
+            name: "rev".into(),
+            spec: None,
+            rm: false,
+            queue: false,
+            prompt: None,
+            fresh: false,
+        })
+        .unwrap_err();
+    assert_eq!(e.code(), Some(codes::NOT_SIGNED_IN), "{e}");
+    assert!(e.to_string().contains(expired), "{e}");
+
+    shared.lock().unwrap().reject_auth = false;
+    std::fs::write(
+        creds.join("credentials.toml"),
+        format!("token = \"{PERSON}\"\nhandle = \"ada\"\n# refreshed\n"),
+    )
+    .unwrap();
+    wait_for(20, || {
+        (d.client()
+            .call::<DaemonStatus>(&())
+            .ok()
+            .is_some_and(|s| s.link.state == LinkState::Connected))
+        .then_some(())
+    });
+    let st = d.client().call::<DaemonStatus>(&()).unwrap();
+    assert_eq!(st.account.as_ref().unwrap().handle, "ada");
+    d.client()
+        .call::<AgentJoin>(&RoomParams {
+            name: "rev".into(),
+            room: "#ops".into(),
+        })
+        .unwrap();
 }

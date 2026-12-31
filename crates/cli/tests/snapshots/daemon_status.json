@@ -1,9 +1,17 @@
 {
+  "account": {
+    "handle": "ada",
+    "server": "cortadis.test"
+  },
   "agents_queued": 0,
   "agents_running": 0,
   "agents_total": 0,
   "config_dir": "/fake",
   "keychain": "memory",
+  "link": {
+    "since": 1798473600,
+    "state": "connected"
+  },
   "machine": "test-machine",
   "max_running": 4,
   "pid": 4242,

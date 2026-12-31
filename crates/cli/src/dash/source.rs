@@ -19,6 +19,10 @@ pub struct Machine {
     pub online: bool,
     pub signed_in_as: String,
     pub server: String,
+    /// connected / reconnecting / offline / signed out.
+    pub link: String,
+    /// Set when the Cortadis sign-in expired or was revoked.
+    pub signed_out: Option<String>,
     /// 0 when not known.
     pub cores: u32,
     /// How many agents may run at once.
@@ -536,7 +540,9 @@ impl DemoSource {
                 daemon_version: "0.1.0".into(),
                 online: true,
                 signed_in_as: "@nidheesh-m-vakharia".into(),
-                server: "api.cortadis.com".into(),
+                server: "cortadis.com".into(),
+                link: "connected".into(),
+                signed_out: None,
                 cores: 10,
                 max_running: 6,
                 keychain: "os".into(),

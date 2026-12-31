@@ -47,13 +47,16 @@ use serde::{Deserialize, Serialize};
 ///
 /// 9: `agent.git_diff` and `agent.trust_git` (review and accept a git-guard
 /// change). Additive.
-pub const PROTOCOL_VERSION: u32 = 9;
+///
+/// 10: `account` and `link` on `daemon.status`, and the `link_changed`
+/// daemon event. Additive.
+pub const PROTOCOL_VERSION: u32 = 10;
 /// Lowest protocol version this crate still speaks.
 ///
 /// 2: the daemon sends the version 2 shapes on every connection, and a
 /// version 1 client fails to decode the new enum variants, so it is told
 /// to upgrade at the handshake instead of breaking mid-stream. Versions 3
-/// to 9 only add fields and methods, which version 2 clients skip.
+/// to 10 only add fields and methods, which version 2 clients skip.
 pub const MIN_PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -165,7 +168,7 @@ mod tests {
 
     #[test]
     fn current_range() {
-        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 9));
+        assert_eq!((MIN_PROTOCOL_VERSION, PROTOCOL_VERSION), (2, 10));
         // A version 1 client (before paused states and ACP streams) is told to upgrade.
         let e = negotiate(1, 1, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION).unwrap_err();
         assert!(!e.daemon_too_old());
