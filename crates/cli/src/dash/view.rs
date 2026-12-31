@@ -327,6 +327,12 @@ impl App {
                 Some(format!("{CLI} agent rm {q}")),
                 Cmd::Remove,
             ));
+            items.push(item(
+                format!("Trust git settings for {n}"),
+                "",
+                Some(format!("{CLI} agent trust-git {q}")),
+                Cmd::TrustGit(n.clone()),
+            ));
         }
         if let Some(o) = self.other() {
             let n = o.name.clone();
@@ -421,6 +427,7 @@ impl App {
             Cmd::Remove => self.confirm_remove(),
             Cmd::Login(h) => self.open_login(&h),
             Cmd::RunHere(n) => self.confirm_run_here(&n),
+            Cmd::TrustGit(n) => self.confirm_trust_git(&n),
         }
     }
 
@@ -581,6 +588,49 @@ impl App {
                 text,
                 action: Action::Remove(name),
             });
+        }
+    }
+
+    fn confirm_trust_git(&mut self, name: &str) {
+        match self.src.git_diff(name) {
+            Ok(diff) => {
+                let mut text = if diff.changes.is_empty() {
+                    format!("No git settings changed for {name}. Refresh the baseline?")
+                } else {
+                    format!("Accept these git settings for {name}?")
+                };
+                for c in &diff.changes {
+                    text.push('\n');
+                    match c.kind.as_str() {
+                        "key" => {
+                            let key = c.key.as_deref().unwrap_or("?");
+                            let old = c.old.as_deref().unwrap_or("(unset)");
+                            let new = c.new.as_deref().unwrap_or("(unset)");
+                            text.push_str(&format!("{key}: {old} -> {new}"));
+                        }
+                        "hook" => {
+                            let what = match (&c.old, &c.new) {
+                                (None, Some(_)) => "added",
+                                (Some(_), None) => "removed",
+                                _ => "changed",
+                            };
+                            text.push_str(&format!("hook {what}: {}", c.path));
+                            if let Some(d) = &c.diff {
+                                for line in d.lines().take(8) {
+                                    text.push('\n');
+                                    text.push_str(line);
+                                }
+                            }
+                        }
+                        _ => text.push_str(&format!("{}: {:?} -> {:?}", c.path, c.old, c.new)),
+                    }
+                }
+                self.overlay = Overlay::Confirm(Confirm {
+                    text,
+                    action: Action::TrustGit(name.to_owned()),
+                });
+            }
+            Err(why) => self.say(why, true),
         }
     }
 
@@ -969,6 +1019,17 @@ impl App {
         let pos = Position::new(m.column, m.row);
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => self.click(pos),
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if matches!(self.overlay, Overlay::Decisions(_)) =>
+            {
+                if let Overlay::Decisions(d) = &mut self.overlay {
+                    d.scroll_by(if m.kind == MouseEventKind::ScrollDown {
+                        3
+                    } else {
+                        -3
+                    });
+                }
+            }
             MouseEventKind::ScrollUp if self.areas.session.contains(pos) => self.log_scroll += 3,
             MouseEventKind::ScrollDown if self.areas.session.contains(pos) => {
                 self.log_scroll = self.log_scroll.saturating_sub(3)
@@ -2432,20 +2493,23 @@ fn draw_token(frame: &mut Frame, t: &Theme, area: Rect, p: &TokenPrompt) {
 }
 
 fn draw_confirm(frame: &mut Frame, t: &Theme, area: Rect, c: &Confirm) {
-    let box_area = centered(area, 72, 7);
+    let text_lines: Vec<&str> = c.text.lines().collect();
+    let h = (text_lines.len() as u16 + 6).clamp(7, area.height.saturating_sub(2));
+    let box_area = centered(area, 72, h);
     frame.render_widget(Clear, box_area);
     let block = modal(t, "Are you sure?")
         .title_bottom(hints(t, &[("y / enter", "yes"), ("n / esc", "no")]));
     let inner = block.inner(box_area);
     frame.render_widget(block, box_area);
-    let lines = vec![
-        Line::from(Span::styled(c.text.clone(), Style::new().fg(t.text))),
-        Line::default(),
-        Line::from(Span::styled(
-            format!("$ {}", c.action.command()),
-            Style::new().fg(t.accent),
-        )),
-    ];
+    let mut lines: Vec<Line> = text_lines
+        .into_iter()
+        .map(|l| Line::from(Span::styled(l.to_string(), Style::new().fg(t.text))))
+        .collect();
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!("$ {}", c.action.command()),
+        Style::new().fg(t.accent),
+    )));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -2476,6 +2540,7 @@ const HELP: &[(&str, Keys)] = &[
             ("a", "attach to the live session"),
             ("x", "shell in its sandbox"),
             ("D", "delete the agent"),
+            ("ctrl+p", "trust git settings (and every other command)"),
             ("enter on a dimmed one", "run it here"),
         ],
     ),
